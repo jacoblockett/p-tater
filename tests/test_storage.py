@@ -16,11 +16,18 @@ def test_config_roundtrip(tmp_path):
     assert loaded.idle_unload_minutes == 5
 
 
-def test_config_defaults_preload_and_idle_timeout():
+def test_config_defaults_and_ignores_legacy_keys(tmp_path):
     defaults = AppConfig()
     assert defaults.preload_whisper is True
-    assert defaults.preload_cleaner is True
-    assert defaults.idle_unload_minutes == 30
+    assert defaults.idle_unload_minutes == 0
+
+    legacy_path = tmp_path / "legacy_config.json"
+    legacy_path.write_text(
+        '{"hotkey_key": "rctrl", "cleanup_model": "Qwen/Qwen3-4B-Instruct-2507", "preload_cleaner": true}',
+        encoding="utf-8",
+    )
+    loaded = load_config(legacy_path)
+    assert loaded.hotkey_key == "rctrl"
 
 
 def test_history_store_crud(tmp_path):

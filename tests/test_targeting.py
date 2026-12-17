@@ -1,6 +1,12 @@
 """Unit tests and Windows UIA probe test for targeting."""
 
-from ptater.targeting import TargetSnapshot, capture_focused_target, is_same_target
+from ptater.targeting import (
+    TargetSnapshot,
+    capture_focused_target,
+    get_cursor_monitor_work_rect,
+    is_same_target,
+    is_target_alive,
+)
 
 
 def test_display_label_prefers_control_name_with_app():
@@ -62,8 +68,27 @@ def test_is_same_target_uses_hwnd_and_runtime_id():
 
 
 def test_live_capture_focused_target_does_not_crash():
-    # Smoke test that Win32 + COM UIA binding runs without raising.
+    # Smoke test that Win32 + bounded COM UIA binding runs without raising.
     snap = capture_focused_target()
     if snap is not None:
         assert isinstance(snap.display_label, str)
         assert snap.hwnd != 0
+        if snap.monitor_work_rect is not None:
+            l, t, r, b = snap.monitor_work_rect
+            assert r > l and b > t
+
+
+def test_is_target_alive_never_touches_cross_process_com():
+    class _ForbiddenCOM:
+        def __getattr__(self, name):
+            raise AssertionError(f"COM property {name} must not be accessed in is_target_alive")
+
+    snap = TargetSnapshot(
+        hwnd=999999999,
+        process_name="explorer.exe",
+        app_name="File Explorer",
+        window_title="Documents",
+        uia_element=_ForbiddenCOM(),
+    )
+    assert is_target_alive(snap) is False
+    assert get_cursor_monitor_work_rect() is not None
