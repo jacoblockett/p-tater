@@ -238,8 +238,10 @@ class PurposeBuiltCleaner:
                     or self._has_direct_punct_neighbor(tokens, i + 1, 1, {",", ".", "...", "…", "—"})
                     or (i + 2 < n and tokens[i + 2].idx in pause_before_char)
                 )
-                has_obj = any(ch.dep_ in {"obj", "dobj"} for ch in tokens[i + 1].children)
-                if (comma_before or comma_after) and not (has_obj and next_w in {"it", "that", "this", "what"}):
+                has_obj = any(ch.dep_ in {"obj", "dobj", "ccomp"} for ch in tokens[i + 1].children)
+                if (comma_before or comma_after) and not (
+                    not comma_after and (has_obj or next_w in {"it", "that", "this", "what"})
+                ):
                     drop[i] = True
                     drop[i + 1] = True
 
