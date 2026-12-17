@@ -1,11 +1,16 @@
 """Unit tests and Windows UIA probe test for targeting."""
 
+import subprocess
+import sys
+
 from ptater.targeting import (
     TargetSnapshot,
+    _read_clipboard_text,
     capture_focused_target,
     get_cursor_monitor_work_rect,
     is_same_target,
     is_target_alive,
+    write_clipboard_text,
 )
 
 
@@ -92,3 +97,26 @@ def test_is_target_alive_never_touches_cross_process_com():
     )
     assert is_target_alive(snap) is False
     assert get_cursor_monitor_work_rect() is not None
+
+
+def test_clipboard_roundtrip_and_fresh_process_64bit_read():
+    prior = _read_clipboard_text()
+    sentinel = "ptater-64bit-clipboard-check-123"
+    try:
+        assert write_clipboard_text(sentinel)
+        assert _read_clipboard_text() == sentinel
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from ptater.targeting import _read_clipboard_text; print(_read_clipboard_text())",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout.strip() == sentinel
+    finally:
+        if prior is not None:
+            write_clipboard_text(prior)
