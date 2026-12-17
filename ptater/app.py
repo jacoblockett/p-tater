@@ -454,8 +454,25 @@ class PTaterApp(QObject):
             self._cleaner.unload()
 
 
+def _acquire_single_instance_mutex() -> int | None:
+    if os.name != "nt":
+        return 1
+    import ctypes
+
+    ERROR_ALREADY_EXISTS = 183
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.CreateMutexW(None, True, "Local\\PTaterDictationSingleInstance")
+    if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    return int(handle) if handle else 1
+
+
 def run_tray_app() -> int:
     os.environ["PYTHONNOUSERSITE"] = "1"
+    mutex_handle = _acquire_single_instance_mutex()
+    if mutex_handle is None:
+        return 0
     qt_app = QApplication(sys.argv)
     qt_app.setQuitOnLastWindowClosed(False)
     controller = PTaterApp(qt_app)
