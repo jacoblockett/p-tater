@@ -1,0 +1,42 @@
+# Python bytecode and packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Compiled binaries and build artifacts
+*.exe
+*.o
+*.obj
+*.res
+*.pdb
+*.lib
+*.exp
+build/
+dist/
+
+# Local databases, logs, and downloaded AI models
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+models/
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Environment and IDE files
+.env
+.env.*
+.venv/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
