@@ -29,13 +29,11 @@ class AppConfig:
     double_tap_ms: int = 380
     cleanup_enabled: bool = True
     whisper_model: str = "large-v3-turbo"
-    cleanup_model: str = "Qwen/Qwen3-4B-Instruct-2507"
     input_device: int | str | None = None
     pause_threshold_s: float = 0.85
     long_pause_threshold_s: float = 1.8
-    idle_unload_minutes: int = 30
+    idle_unload_minutes: int = 0
     preload_whisper: bool = True
-    preload_cleaner: bool = True
     overlay_pos: list[int] | None = None
     start_with_windows: bool = False
 

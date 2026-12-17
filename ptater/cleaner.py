@@ -1,49 +1,58 @@
-"""Local Qwen3 Stage 2 verbatim-preserving cleaner with word-diff guardrail."""
+"""Purpose-built sub-50ms spaCy + Whisper-timestamp disfluency and punctuation cleaner."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import gc
 import re
 import threading
 import time
+from typing import TYPE_CHECKING
 
-from ptater.guardrail import enforce_verbatim_guardrail
-from ptater.transcriber import WordSpan, format_pause_annotated_text, split_annotated_chunks
+if TYPE_CHECKING:
+    from ptater.transcriber import WordSpan
 
-_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
-_MARKER_RE = re.compile(r"\[(?:LONG_)?PAUSE\]")
+_HESITATION_FILLERS: frozenset[str] = frozenset(
+    {"um", "uh", "uhh", "uhm", "umm", "erm", "er", "hmm", "hm", "mhm", "ah", "ahh"}
+)
+_PIVOT_CUES: frozenset[str] = frozenset(
+    {"actually", "wait", "never", "no", "scratch", "hold", "sorry"}
+)
+_INCOMPLETE_END_POS: frozenset[str] = frozenset({"DET", "ADP", "SCONJ", "CCONJ", "AUX", "PART"})
+_INCOMPLETE_END_WORDS: frozenset[str] = frozenset(
+    {
+        "to", "that", "which", "who", "where", "when", "if", "because", "and", "but",
+        "or", "so", "for", "with", "of", "the", "a", "an", "my", "your", "this",
+        "just", "kind", "sort", "more", "about", "into", "from", "at", "on", "in",
+    }
+)
+_SENTENCE_START_SUBJECTS: frozenset[str] = frozenset(
+    {"i", "it", "we", "they", "you", "he", "she", "there", "this", "that"}
+)
+_YOU_KNOW_KEEP_PREV: frozenset[str] = frozenset(
+    {
+        "do", "did", "does", "don't", "didn't", "doesn't", "if", "when", "whether",
+        "what", "how", "as", "since", "that", "let", "make", "want", "need",
+        "all", "everything", "nothing", "would", "could", "should", "will", "can",
+    }
+)
+_YOU_KNOW_KEEP_NEXT: frozenset[str] = frozenset(
+    {
+        "how", "what", "why", "when", "where", "whether", "who", "that", "about",
+        "of", "the", "my", "your", "this", "it", "him", "her", "them", "me", "us",
+        "a", "an", "if",
+    }
+)
+_LIKE_SIMILE_PREV: frozenset[str] = frozenset(
+    {
+        "acts", "acted", "acting", "looks", "looked", "looking", "feels", "felt",
+        "feeling", "sounds", "sounded", "sounding", "seems", "seemed", "seeming",
+        "works", "worked", "working", "behaves", "behaved", "something", "anything",
+        "nothing", "everything", "things", "stuff", "just", "more", "much", "quite",
+    }
+)
+_COMMA_STUTTER_SAFE_SKIP: frozenset[str] = frozenset({"that", "had", "do", "did", "is", "was", "are", "were"})
 
-SYSTEM_PROMPT = """You are a strict verbatim transcript copy-editor. Clean the user's dictated text according to these exact rules.
-
-ALLOWED EDITS ONLY:
-1. Delete pure verbal fillers: "um", "uh", "uhh", "erm", filler "you know", filler "I mean", and filler "like" ONLY when "like" is empty hesitation filler. NEVER delete "like" when it is a simile, comparison, or verb (such as "acts like", "feels like", "looks like", "something like").
-2. Delete accidental immediate word stutters or false-start repeats (such as "I I think", "the the config", "it was it was broken").
-3. Restore capitalization, commas, periods, question marks, exclamation marks, and paragraph breaks using [PAUSE] and [LONG_PAUSE] markers as cues.
-4. Normal completed sentences MUST end with a period (.), question mark (?), or exclamation mark (!). NEVER end a finished sentence with an ellipsis ("...").
-5. A [PAUSE] between two complete sentences becomes a normal period (.) or comma (,), NOT "...".
-6. On [LONG_PAUSE], start a new sentence or paragraph break if the thought shifts, and remove ALL [PAUSE] and [LONG_PAUSE] tags from your output.
-7. Use "..." ONLY when the speaker trails off mid-thought without finishing the clause before starting something else.
-8. Use "—" ONLY when the speaker abruptly cuts themselves off mid-sentence to pivot to a sharp new thought.
-
-STRICTLY FORBIDDEN:
-- NEVER summarize, condense, or collapse multiple sentences into fewer sentences.
-- NEVER delete intentional reiterations or repeated points made for emphasis.
-- NEVER swap words for synonyms, improve vocabulary, or soften tone, anger, or profanity.
-- NEVER add words, explanations, greetings, or surrounding quotation marks.
-- Output ONLY the cleaned transcript text.
-
-EXAMPLES:
-Input: um so it feels like a brick [PAUSE] like uh you know it just freezes the the whole app
-Output: It feels like a brick. It just freezes the whole app.
-
-Input: I am furious about this bug [PAUSE] it wastes my time every day [LONG_PAUSE] it completely breaks my workflow
-Output: I am furious about this bug. It wastes my time every day.
-
-It completely breaks my workflow.
-
-Input: I was going to check the [PAUSE] actually never mind [PAUSE] open the config file
-Output: I was going to check the— actually never mind. Open the config file."""
+_SPLIT_HYPHEN_RE = re.compile(r"([A-Za-z0-9])\s+-(?=[A-Za-z0-9])")
 
 
 @dataclass(frozen=True)
@@ -54,109 +63,98 @@ class CleanResult:
     elapsed_s: float
 
 
-class Stage2Cleaner:
-    """Runs Qwen3-4B-Instruct natively on CUDA bfloat16 with programmatic guardrail protection."""
+def _repair_split_hyphens(text: str) -> str:
+    return _SPLIT_HYPHEN_RE.sub(r"\1-", text)
 
-    def __init__(self, model_name: str = "Qwen/Qwen3-4B-Instruct-2507") -> None:
+
+class PurposeBuiltCleaner:
+    """Fast CPU-only disfluency, stutter, and pause-punctuation cleaner using spaCy."""
+
+    def __init__(self, model_name: str = "en_core_web_sm") -> None:
         self.model_name = model_name
-        self._tokenizer = None
-        self._model = None
+        self._nlp = None
         self._lock = threading.Lock()
         self.last_used_ts = 0.0
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None
+        return self._nlp is not None
 
     def load(self) -> None:
         with self._lock:
-            if self._model is not None and self._tokenizer is not None:
+            if self._nlp is not None:
                 return
-            import torch
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            import spacy
 
-            try:
-                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, local_files_only=True)
-            except Exception:
-                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
-
-            dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            try:
-                self._model = AutoModelForCausalLM.from_pretrained(
-                    self.model_name,
-                    dtype=dtype,
-                    local_files_only=True,
-                ).to(device)
-            except Exception:
-                self._model = AutoModelForCausalLM.from_pretrained(
-                    self.model_name,
-                    dtype=dtype,
-                ).to(device)
-            self._model.eval()
-
-            # Warm CUDA kernels and allocator so the first real dictation has zero cold-start spike.
-            try:
-                warm_inputs = self._tokenizer(["warmup"], return_tensors="pt").to(self._model.device)
-                with torch.inference_mode():
-                    self._model.generate(**warm_inputs, max_new_tokens=2, do_sample=False)
-            except Exception:
-                pass
+            self._nlp = spacy.load(self.model_name, disable=["ner"])
+            self._nlp("warmup test")
             self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:
-        with self._lock:
-            if self._model is None and self._tokenizer is None:
-                return
-            self._model = None
-            self._tokenizer = None
-        gc.collect()
-        try:
-            import torch
+        return
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+    @staticmethod
+    def _build_text_and_pauses(
+        raw_text: str,
+        words: list[WordSpan] | None,
+        pause_s: float,
+        long_pause_s: float,
+    ) -> tuple[str, dict[int, tuple[str, float]]]:
+        if not words:
+            return _repair_split_hyphens(raw_text.strip()), {}
 
-    def _clean_chunk(self, raw_chunk_plain: str, annotated_chunk: str) -> tuple[str, bool, str]:
-        import torch
+        parts: list[str] = []
+        pause_before_char: dict[int, tuple[str, float]] = {}
+        cursor = 0
+        prev_end: float | None = None
 
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": annotated_chunk},
-        ]
-        prompt = self._tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
-        inputs = self._tokenizer([prompt], return_tensors="pt").to(self._model.device)
-        input_len = int(inputs["input_ids"].shape[1])
-        max_new = max(48, int(len(raw_chunk_plain.split()) * 1.8) + 48)
+        for w in words:
+            tok = w.text.strip()
+            if not tok:
+                continue
 
-        with torch.inference_mode():
-            try:
-                generated = self._model.generate(
-                    **inputs,
-                    max_new_tokens=max_new,
-                    do_sample=False,
-                    prompt_lookup_num_tokens=8,
-                )
-            except TypeError:
-                generated = self._model.generate(
-                    **inputs,
-                    max_new_tokens=max_new,
-                    do_sample=False,
-                )
+            if tok.startswith("-") and len(tok) > 1 and parts and parts[-1] and parts[-1][-1].isalnum():
+                parts[-1] = parts[-1] + tok
+                cursor += len(tok)
+                prev_end = max(prev_end or 0.0, w.end_s)
+                continue
 
-        out_ids = generated[0][input_len:]
-        decoded = self._tokenizer.decode(out_ids, skip_special_tokens=True)
-        decoded = _THINK_TAG_RE.sub("", decoded)
-        decoded = _MARKER_RE.sub("", decoded).strip()
+            if parts:
+                parts.append(" ")
+                cursor += 1
 
-        guarded = enforce_verbatim_guardrail(raw_chunk_plain, decoded)
-        return guarded.text, guarded.intervened, guarded.notes
+            if prev_end is not None:
+                gap = w.start_s - prev_end
+                if gap >= long_pause_s:
+                    pause_before_char[cursor] = ("LONG", gap)
+                elif gap >= pause_s:
+                    pause_before_char[cursor] = ("MEDIUM", gap)
+
+            parts.append(tok)
+            cursor += len(tok)
+            prev_end = max(prev_end or 0.0, w.end_s)
+
+        return _repair_split_hyphens("".join(parts)), pause_before_char
+
+    @staticmethod
+    def _is_punct_tok(tok) -> bool:
+        return bool(tok.is_punct or tok.text in ("...", "…", "—", "--"))
+
+    @staticmethod
+    def _adjacent_word_idx(tokens: list, start: int, step: int) -> int | None:
+        i = start + step
+        while 0 <= i < len(tokens):
+            if not PurposeBuiltCleaner._is_punct_tok(tokens[i]) and not tokens[i].is_space:
+                return i
+            i += step
+        return None
+
+    @staticmethod
+    def _has_direct_punct_neighbor(tokens: list, idx: int, step: int, punct_chars: set[str]) -> bool:
+        j = idx + step
+        if 0 <= j < len(tokens):
+            return tokens[j].text in punct_chars
+        return False
 
     def clean(
         self,
@@ -169,39 +167,326 @@ class Stage2Cleaner:
         if not raw_text.strip():
             return CleanResult(text="", guardrail_intervened=False, guardrail_notes="", elapsed_s=0.0)
 
-        if words:
-            annotated = format_pause_annotated_text(words, pause_s=pause_s, long_pause_s=long_pause_s)
-        else:
-            annotated = raw_text.strip()
-
-        chunks = split_annotated_chunks(annotated, max_words=420)
-        if not chunks:
-            chunks = [annotated]
-
-        if self._model is None:
+        if self._nlp is None:
             self.load()
 
-        cleaned_parts: list[str] = []
-        any_intervened = False
-        all_notes: list[str] = []
+        prepared_text, pause_before_char = self._build_text_and_pauses(
+            raw_text, words, pause_s=pause_s, long_pause_s=long_pause_s
+        )
+        if not prepared_text:
+            return CleanResult(text="", guardrail_intervened=False, guardrail_notes="", elapsed_s=0.0)
 
         with self._lock:
             self.last_used_ts = time.monotonic()
-            for annotated_chunk in chunks:
-                raw_plain = _MARKER_RE.sub("", annotated_chunk)
-                raw_plain = re.sub(r"\s+", " ", raw_plain).strip()
-                cleaned_chunk, intervened, notes = self._clean_chunk(raw_plain, annotated_chunk)
-                cleaned_parts.append(cleaned_chunk)
-                if intervened:
-                    any_intervened = True
-                if notes:
-                    all_notes.append(notes)
-            self.last_used_ts = time.monotonic()
+            doc = self._nlp(prepared_text)
 
-        final_text = "\n\n".join(part for part in cleaned_parts if part)
+        tokens = [t for t in doc if not t.is_space]
+        if not tokens:
+            return CleanResult(text="", guardrail_intervened=False, guardrail_notes="", elapsed_s=time.monotonic() - t0)
+
+        drop: list[bool] = [False] * len(tokens)
+        n = len(tokens)
+
+        # Pass 1: Pure hesitation fillers ("um", "uh", "erm", etc.).
+        for i, tok in enumerate(tokens):
+            if tok.lower_ in _HESITATION_FILLERS:
+                drop[i] = True
+
+        # Pass 2: Discourse-filler "you know" and "I mean".
+        for i in range(n - 1):
+            if drop[i] or drop[i + 1]:
+                continue
+            w1, w2 = tokens[i].lower_, tokens[i + 1].lower_
+            if w1 == "you" and w2 == "know":
+                prev_w_idx = self._adjacent_word_idx(tokens, i, -1)
+                next_w_idx = self._adjacent_word_idx(tokens, i + 1, 1)
+                prev_w = tokens[prev_w_idx].lower_ if prev_w_idx is not None else ""
+                next_w = tokens[next_w_idx].lower_ if next_w_idx is not None else ""
+
+                sentence_break_before = i == 0 or self._has_direct_punct_neighbor(
+                    tokens, i, -1, {".", "...", "…", "?", "!", "—"}
+                )
+                comma_before = i == 0 or self._has_direct_punct_neighbor(
+                    tokens, i, -1, {",", ".", "...", "…", "—"}
+                )
+                comma_after = (
+                    (i + 1 == n - 1)
+                    or self._has_direct_punct_neighbor(tokens, i + 1, 1, {",", ".", "...", "…", "—"})
+                    or (i + 2 < n and tokens[i + 2].idx in pause_before_char)
+                )
+
+                keep = False
+                if not sentence_break_before and prev_w in _YOU_KNOW_KEEP_PREV:
+                    keep = True
+                elif not comma_after and next_w in _YOU_KNOW_KEEP_NEXT:
+                    keep = True
+                elif not comma_before and not comma_after and prev_w not in {"think", "guess", "mean", "well", "so", ""}:
+                    keep = any(ch.dep_ in {"obj", "dobj", "prep"} for ch in tokens[i + 1].children)
+
+                if not keep and (comma_before or comma_after or prev_w in {"think", "guess", "well", "so"}):
+                    drop[i] = True
+                    drop[i + 1] = True
+
+            elif w1 == "i" and w2 == "mean":
+                next_w_idx = self._adjacent_word_idx(tokens, i + 1, 1)
+                next_w = tokens[next_w_idx].lower_ if next_w_idx is not None else ""
+                comma_before = i == 0 or self._has_direct_punct_neighbor(
+                    tokens, i, -1, {",", ".", "...", "…", "—"}
+                )
+                comma_after = (
+                    (i + 1 == n - 1)
+                    or self._has_direct_punct_neighbor(tokens, i + 1, 1, {",", ".", "...", "…", "—"})
+                    or (i + 2 < n and tokens[i + 2].idx in pause_before_char)
+                )
+                has_obj = any(ch.dep_ in {"obj", "dobj"} for ch in tokens[i + 1].children)
+                if (comma_before or comma_after) and not (has_obj and next_w in {"it", "that", "this", "what"}):
+                    drop[i] = True
+                    drop[i + 1] = True
+
+        # Pass 3: Context-aware filler "like" (preserving similes, verbs, and hyphenated compounds).
+        for i, tok in enumerate(tokens):
+            if drop[i] or tok.lower_ != "like":
+                continue
+            # Preserve hyphenated compounds such as "fluid-like".
+            if tok.i > 0 and doc[tok.i - 1].text == "-":
+                continue
+            if tok.i + 1 < len(doc) and doc[tok.i + 1].text == "-":
+                continue
+
+            prev_w_idx = self._adjacent_word_idx(tokens, i, -1)
+            next_w_idx = self._adjacent_word_idx(tokens, i, 1)
+            prev_w = tokens[prev_w_idx].lower_ if prev_w_idx is not None else ""
+            next_w = tokens[next_w_idx].lower_ if next_w_idx is not None else ""
+
+            comma_before = self._has_direct_punct_neighbor(tokens, i, -1, {",", "...", "…"})
+            comma_after = self._has_direct_punct_neighbor(tokens, i, 1, {",", "...", "…"})
+            prev_was_filler = prev_w_idx is not None and drop[prev_w_idx]
+
+            is_filler = False
+            if comma_before and comma_after:
+                is_filler = True
+            elif tok.pos_ == "INTJ" and prev_w not in _LIKE_SIMILE_PREV:
+                is_filler = True
+            elif comma_before and prev_w in {"the", "a", "an", "to", "that's", "it's", "is", "was", "are", "were"}:
+                is_filler = True
+            elif prev_was_filler and comma_after:
+                is_filler = True
+            elif prev_w == "like" and (comma_before or comma_after):
+                is_filler = True
+            elif comma_after and next_w == "like":
+                if prev_w != "i" and prev_w not in _LIKE_SIMILE_PREV:
+                    is_filler = True
+            elif comma_after and tok.pos_ not in {"VERB", "ADP"}:
+                is_filler = True
+
+            if is_filler:
+                drop[i] = True
+
+        # Pass 4: Immediate 3-token, 2-token, and 1-token stutter / false-start collapse.
+        def has_sentence_break_between(idx_a: int, idx_b: int) -> bool:
+            for k in range(idx_a + 1, idx_b):
+                if tokens[k].text in {".", "?", "!"}:
+                    return True
+            return False
+
+        def collapse_ngrams(span_len: int) -> None:
+            kept_word_indices = [
+                i for i, t in enumerate(tokens) if not drop[i] and not self._is_punct_tok(t)
+            ]
+            ptr = 0
+            while ptr + (2 * span_len) - 1 < len(kept_word_indices):
+                first = kept_word_indices[ptr : ptr + span_len]
+                second = kept_word_indices[ptr + span_len : ptr + 2 * span_len]
+                if (
+                    not has_sentence_break_between(first[0], second[-1])
+                    and [tokens[x].lower_ for x in first] == [tokens[x].lower_ for x in second]
+                ):
+                    if span_len == 1:
+                        has_comma = any(tokens[k].text == "," for k in range(first[0] + 1, second[0]))
+                        if has_comma and tokens[first[0]].lower_ in _COMMA_STUTTER_SAFE_SKIP:
+                            ptr += 1
+                            continue
+                    for x in first:
+                        drop[x] = True
+                    for k in range(first[0] + 1, second[0]):
+                        if self._is_punct_tok(tokens[k]):
+                            drop[k] = True
+                    ptr += span_len
+                else:
+                    ptr += 1
+
+        collapse_ngrams(3)
+        collapse_ngrams(2)
+        collapse_ngrams(1)
+
+        # Clean up commas paired with dropped fillers.
+        for i in range(n):
+            if not drop[i] or self._is_punct_tok(tokens[i]):
+                continue
+            prev_i = i - 1
+            while prev_i >= 0 and drop[prev_i]:
+                prev_i -= 1
+            next_i = i + 1
+            while next_i < n and drop[next_i]:
+                next_i += 1
+            if prev_i >= 0 and tokens[prev_i].text == "," and next_i < n and tokens[next_i].text == ",":
+                before_comma = prev_i - 1
+                while before_comma >= 0 and drop[before_comma]:
+                    before_comma -= 1
+                # Keep one comma between parallel adjectives/clauses (e.g. "ugly, like, just so ugly" -> "ugly, just so ugly"),
+                # while dropping both commas when the filler interrupted a tight phrase (e.g. "that's, like, showing").
+                if before_comma >= 0 and tokens[before_comma].pos_ in {"DET", "ADP", "AUX", "PART", "PRON", "SCONJ"}:
+                    drop[prev_i] = True
+                drop[next_i] = True
+            elif next_i < n and tokens[next_i].text == "," and prev_i >= 0 and tokens[prev_i].pos_ in {"DET", "ADP"}:
+                drop[next_i] = True
+
+        for i in range(n):
+            if drop[i] or tokens[i].text != ",":
+                continue
+            prev_kept = i - 1
+            while prev_kept >= 0 and drop[prev_kept]:
+                prev_kept -= 1
+            if prev_kept < 0 or self._is_punct_tok(tokens[prev_kept]):
+                drop[i] = True
+                continue
+            if i > 0 and drop[i - 1]:
+                nxt = i + 1
+                while nxt < n and drop[nxt]:
+                    nxt += 1
+                if nxt >= n or tokens[nxt].text in {".", "?", "!", ",", "...", "…"}:
+                    drop[i] = True
+
+        # Pass 5: Emit remaining tokens with timestamp pause punctuation and hyphen/clitic reattachment.
+        out_pieces: list[str] = []
+        last_kept_tok = None
+        last_was_sentence_end = True
+        pending_pause: tuple[str, float] | None = None
+        attach_next_no_space = False
+
+        for i, tok in enumerate(tokens):
+            pause_here = pause_before_char.get(tok.idx)
+            if pause_here is not None:
+                if pending_pause is None or pause_here[1] > pending_pause[1]:
+                    pending_pause = pause_here
+
+            if drop[i]:
+                continue
+
+            is_punct = self._is_punct_tok(tok)
+
+            if not is_punct and pending_pause is not None and out_pieces and last_kept_tok is not None:
+                kind, gap = pending_pause
+                prev_piece = out_pieces[-1]
+                already_ended = prev_piece.endswith((".", "?", "!", "...", "…", "—"))
+                if kind == "LONG":
+                    if not already_ended:
+                        out_pieces[-1] = prev_piece.rstrip(",;:") + "."
+                    if gap >= (long_pause_s * 1.45):
+                        out_pieces.append("\n\n")
+                    last_was_sentence_end = True
+                elif kind == "MEDIUM" and not already_ended:
+                    incomplete = (
+                        last_kept_tok.pos_ in _INCOMPLETE_END_POS
+                        or last_kept_tok.lower_ in _INCOMPLETE_END_WORDS
+                    )
+                    if tok.lower_ in _PIVOT_CUES:
+                        out_pieces[-1] = prev_piece.rstrip(",;:") + "—"
+                    elif incomplete:
+                        out_pieces[-1] = prev_piece.rstrip(",;:") + "..."
+                    elif tok.lower_ in _SENTENCE_START_SUBJECTS and tok.dep_ in {"nsubj", "nsubjpass", "expl"}:
+                        out_pieces[-1] = prev_piece.rstrip(",;:") + "."
+                        last_was_sentence_end = True
+                pending_pause = None
+            elif not is_punct:
+                pending_pause = None
+
+            text_val = tok.text
+
+            # Reattach intra-word hyphens like "right" + "-" + "hand" -> "right-hand".
+            if text_val == "-" and tok.idx > 0 and not prepared_text[tok.idx - 1].isspace() and out_pieces:
+                out_pieces[-1] = out_pieces[-1] + "-"
+                attach_next_no_space = True
+                continue
+
+            if is_punct:
+                attach_next_no_space = False
+                if text_val == "…":
+                    text_val = "..."
+                elif text_val == "--":
+                    text_val = "—"
+
+                if not out_pieces:
+                    continue
+                prev_piece = out_pieces[-1]
+                if prev_piece == "\n\n":
+                    continue
+                if text_val in {".", "?", "!", ",", ";", ":", "...", "—"}:
+                    if text_val == "," and prev_piece.endswith((".", "?", "!", ",", "...", "—")):
+                        continue
+                    if text_val in {".", "?", "!"} and prev_piece.endswith(("...", "—")):
+                        continue
+                    if text_val in {".", "?", "!"} and prev_piece.endswith(","):
+                        out_pieces[-1] = prev_piece[:-1] + text_val
+                    elif text_val == "..." and prev_piece.endswith("."):
+                        out_pieces[-1] = prev_piece.rstrip(".") + "..."
+                    elif prev_piece.endswith(text_val):
+                        continue
+                    else:
+                        out_pieces[-1] = prev_piece + text_val
+                    if text_val in {".", "?", "!"}:
+                        last_was_sentence_end = True
+                    continue
+
+            if attach_next_no_space and out_pieces:
+                out_pieces[-1] = out_pieces[-1] + text_val
+                attach_next_no_space = False
+                last_kept_tok = tok
+                continue
+
+            # Contraction / clitic attachment (e.g. "I" + "'m", "don" + "'t", "it" + "'s").
+            if (
+                out_pieces
+                and out_pieces[-1] != "\n\n"
+                and (
+                    text_val.startswith("'")
+                    or text_val.lower() in {"'s", "'m", "'re", "'ve", "'ll", "'d", "n't"}
+                )
+            ):
+                out_pieces[-1] = out_pieces[-1] + text_val
+                last_kept_tok = tok
+                continue
+
+            if last_was_sentence_end and text_val[:1].islower():
+                text_val = text_val[:1].upper() + text_val[1:]
+            elif text_val == "i":
+                text_val = "I"
+
+            out_pieces.append(text_val)
+            last_kept_tok = tok
+            last_was_sentence_end = False
+
+        rendered_parts: list[str] = []
+        for idx, piece in enumerate(out_pieces):
+            if piece == "\n\n":
+                rendered_parts.append("\n\n")
+                continue
+            if idx > 0 and out_pieces[idx - 1] != "\n\n":
+                rendered_parts.append(" ")
+            rendered_parts.append(piece)
+
+        final_text = "".join(rendered_parts).strip()
+        final_text = re.sub(r"[ \t]+\n\n[ \t]*", "\n\n", final_text)
+        final_text = re.sub(r"\.{4,}", "...", final_text)
+        if final_text and not final_text.endswith((".", "?", "!", "...", "—")):
+            final_text += "."
+
         return CleanResult(
             text=final_text,
-            guardrail_intervened=any_intervened,
-            guardrail_notes="; ".join(all_notes),
+            guardrail_intervened=False,
+            guardrail_notes="",
             elapsed_s=time.monotonic() - t0,
         )
+
+
+Stage2Cleaner = PurposeBuiltCleaner

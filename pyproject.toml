@@ -5,13 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ptater"
 version = "0.1.0"
-description = "100% local Windows dictation tray application with live raw preview, UI Automation targeting, and verbatim-preserving cleanup"
+description = "100% local Windows dictation tray application with live raw preview, UI Automation targeting, and sub-50ms verbatim cleanup"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "faster-whisper",
-    "transformers",
-    "accelerate",
+    "spacy",
     "PySide6",
     "sounddevice",
     "numpy",

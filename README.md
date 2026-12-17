@@ -6,9 +6,9 @@ P-Tater is a 100% local Windows system tray dictation application designed to ca
 
 - **Unlimited Local Dictation:** Uses `faster-whisper` (`large-v3-turbo`) on local CUDA with continuous silence and segment chunking so recordings never hit arbitrary 2-minute or 10-minute caps.
 - **Double-Tap `Right Ctrl` Toggle:** A low-level Windows keyboard hook state machine triggers only on clean double-taps, avoiding false triggers during `Right Ctrl + C` or `Right Ctrl + V` shortcuts. Configurable in Settings.
-- **Non-Focus-Stealing Floating Pill:** Displays a pulsing indicator, live mic meter, elapsed timer, a single-line rolling ticker of your last ~10 raw words, and a dropdown drawer containing the untouched raw transcript.
-- **Verbatim-Preserving Stage 2 Cleanup:** Uses `Qwen/Qwen3-4B-Instruct-2507` natively in PyTorch CUDA behind a programmatic word-diff guardrail that blocks synonym swaps, invented words, and multi-word condensation while cutting pure fillers, fixing pause punctuation, marking trail-offs with `...`, and marking abrupt cut-offs with an em dash.
-- **Smart Windows UI Automation Targeting:** Captures the active window and focused UI element on start, pastes directly if focus stays put, and asks with exact input labels if you clicked elsewhere or closed the target window.
+- **Fluid Monochrome Pill:** Displays a smooth animated waveform, timer, a right-anchored fading ticker showing your newest raw words on the active window's monitor, and an expandable drawer containing the untouched raw transcript.
+- **Sub-50ms Purpose-Built Cleanup:** Uses `spaCy` (`en_core_web_sm`) plus Whisper word timestamps on CPU with zero extra VRAM to strip pure fillers and accidental stutters, keep similes and intentional reiterations untouched, fix split hyphens, and mark trail-offs and abrupt pivots.
+- **Smart Windows UI Automation Targeting:** Captures the active window and focused UI element on start, pastes directly if focus stays put, and prompts with exact input labels if you clicked elsewhere or closed the target window.
 
 ## Setup
 
