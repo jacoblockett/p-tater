@@ -17,19 +17,33 @@ _MARKER_RE = re.compile(r"\[(?:LONG_)?PAUSE\]")
 SYSTEM_PROMPT = """You are a strict verbatim transcript copy-editor. Clean the user's dictated text according to these exact rules.
 
 ALLOWED EDITS ONLY:
-1. Delete pure verbal fillers: "um", "uh", "uhh", "erm", filler "you know", filler "I mean", and filler "like" ONLY when "like" is empty hesitation filler. NEVER delete "like" when it is a simile, comparison, or verb (for example: "acts like", "feels like", "looks like", "something like").
-2. Delete accidental immediate word stutters or false-start repeats (for example: "I I think", "it was it was broken").
+1. Delete pure verbal fillers: "um", "uh", "uhh", "erm", filler "you know", filler "I mean", and filler "like" ONLY when "like" is empty hesitation filler. NEVER delete "like" when it is a simile, comparison, or verb (such as "acts like", "feels like", "looks like", "something like").
+2. Delete accidental immediate word stutters or false-start repeats (such as "I I think", "the the config", "it was it was broken").
 3. Restore capitalization, commas, periods, question marks, exclamation marks, and paragraph breaks using [PAUSE] and [LONG_PAUSE] markers as cues.
-4. When the speaker trails off into another thought, end the unfinished phrase with an ellipsis ("...") before continuing.
-5. When the speaker cuts off abruptly mid-sentence to pivot to a sharp new thought, mark the cut-off with an em dash ("—").
-6. On [LONG_PAUSE], start a new sentence or paragraph break if the thought shifts, and remove all [PAUSE] and [LONG_PAUSE] tags from your final output.
+4. Normal completed sentences MUST end with a period (.), question mark (?), or exclamation mark (!). NEVER end a finished sentence with an ellipsis ("...").
+5. A [PAUSE] between two complete sentences becomes a normal period (.) or comma (,), NOT "...".
+6. On [LONG_PAUSE], start a new sentence or paragraph break if the thought shifts, and remove ALL [PAUSE] and [LONG_PAUSE] tags from your output.
+7. Use "..." ONLY when the speaker trails off mid-thought without finishing the clause before starting something else.
+8. Use "—" ONLY when the speaker abruptly cuts themselves off mid-sentence to pivot to a sharp new thought.
 
 STRICTLY FORBIDDEN:
 - NEVER summarize, condense, or collapse multiple sentences into fewer sentences.
 - NEVER delete intentional reiterations or repeated points made for emphasis.
 - NEVER swap words for synonyms, improve vocabulary, or soften tone, anger, or profanity.
 - NEVER add words, explanations, greetings, or surrounding quotation marks.
-- Output ONLY the cleaned transcript text."""
+- Output ONLY the cleaned transcript text.
+
+EXAMPLES:
+Input: um so it feels like a brick [PAUSE] like uh you know it just freezes the the whole app
+Output: It feels like a brick. It just freezes the whole app.
+
+Input: I am furious about this bug [PAUSE] it wastes my time every day [LONG_PAUSE] it completely breaks my workflow
+Output: I am furious about this bug. It wastes my time every day.
+
+It completely breaks my workflow.
+
+Input: I was going to check the [PAUSE] actually never mind [PAUSE] open the config file
+Output: I was going to check the— actually never mind. Open the config file."""
 
 
 @dataclass(frozen=True)
