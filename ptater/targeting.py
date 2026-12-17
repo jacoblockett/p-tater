@@ -1,4 +1,4 @@
-"""Windows UI Automation and Win32 target detection, focus restoration, and clipboard-preserving paste."""
+"""Windows UI Automation and Win32 target detection, monitor resolution, and clipboard-safe paste."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+import queue
+import threading
 import time
 
 
@@ -50,6 +52,7 @@ class TargetSnapshot:
     automation_id: str = ""
     runtime_id: tuple[int, ...] | None = None
     uia_element: object | None = None
+    monitor_work_rect: tuple[int, int, int, int] | None = None
 
     @property
     def display_label(self) -> str:
@@ -82,31 +85,6 @@ def is_same_target(a: TargetSnapshot | None, b: TargetSnapshot | None) -> bool:
     )
 
 
-_UIA_CLIENT = None
-
-
-def _get_uia_client():
-    global _UIA_CLIENT
-    if _UIA_CLIENT is not None:
-        return _UIA_CLIENT
-    try:
-        import comtypes
-        import comtypes.client
-
-        try:
-            comtypes.CoInitialize()
-        except OSError:
-            pass
-        uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
-        _UIA_CLIENT = comtypes.client.CreateObject(
-            uia_mod.CUIAutomation,
-            interface=uia_mod.IUIAutomation,
-        )
-        return _UIA_CLIENT
-    except Exception:
-        return None
-
-
 _UIA_CONTROL_TYPE_NAMES: dict[int, str] = {
     50004: "Edit",
     50030: "Document",
@@ -120,6 +98,111 @@ _UIA_CONTROL_TYPE_NAMES: dict[int, str] = {
     50024: "ToolBar",
     50019: "TabItem",
 }
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def get_monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return (left, top, right, bottom) of the monitor work area containing hwnd."""
+    if not hwnd:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcWork
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def get_cursor_monitor_work_rect() -> tuple[int, int, int, int] | None:
+    """Return (left, top, right, bottom) of the monitor work area under the mouse cursor."""
+    try:
+        user32 = ctypes.windll.user32
+        pt = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+        MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcWork
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+class _BoundedUIAWorker:
+    """Runs cross-process UI Automation COM calls on a dedicated STA thread with strict timeouts."""
+
+    def __init__(self) -> None:
+        self._q: queue.Queue[tuple[object, threading.Event, dict[str, object]]] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._uia_client = None
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._run, name="PTaterUIAWorker", daemon=True)
+            self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            import comtypes
+            import comtypes.client
+
+            try:
+                comtypes.CoInitialize()
+            except OSError:
+                pass
+            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            self._uia_client = comtypes.client.CreateObject(
+                uia_mod.CUIAutomation,
+                interface=uia_mod.IUIAutomation,
+            )
+        except Exception:
+            self._uia_client = None
+
+        while True:
+            task, done_evt, box = self._q.get()
+            try:
+                box["result"] = task(self._uia_client)
+            except Exception:
+                box["result"] = None
+            finally:
+                done_evt.set()
+
+    def call(self, fn, timeout_s: float = 0.18):
+        self._ensure_started()
+        done_evt = threading.Event()
+        box: dict[str, object] = {}
+        self._q.put((fn, done_evt, box))
+        if not done_evt.wait(timeout=timeout_s):
+            return None
+        return box.get("result")
+
+
+_UIA_WORKER = _BoundedUIAWorker()
 
 
 def _get_window_title(hwnd: int) -> str:
@@ -154,7 +237,7 @@ def _get_process_name(hwnd: int) -> str:
 
 
 def capture_focused_target() -> TargetSnapshot | None:
-    """Capture the active Win32 window and focused UI Automation element."""
+    """Capture the active Win32 window, monitor work area, and focused UIA element safely."""
     user32 = ctypes.windll.user32
     hwnd = int(user32.GetForegroundWindow() or 0)
     if not hwnd:
@@ -163,40 +246,48 @@ def capture_focused_target() -> TargetSnapshot | None:
     process_name = _get_process_name(hwnd)
     app_name = friendly_app_name(process_name)
     window_title = _get_window_title(hwnd)
+    monitor_rect = get_monitor_work_rect(hwnd)
 
-    control_type = ""
-    control_name = ""
-    automation_id = ""
-    runtime_id: tuple[int, ...] | None = None
-    uia_element = None
-
-    uia = _get_uia_client()
-    if uia is not None:
+    def _query_uia(uia):
+        if uia is None:
+            return None
+        elem = uia.GetFocusedElement()
+        if elem is None:
+            return None
+        ct = ""
+        cname = ""
+        aid = ""
+        rid = None
         try:
-            elem = uia.GetFocusedElement()
-            if elem is not None:
-                uia_element = elem
-                try:
-                    ct_id = int(elem.CurrentControlType)
-                    control_type = _UIA_CONTROL_TYPE_NAMES.get(ct_id, str(ct_id))
-                except Exception:
-                    pass
-                try:
-                    control_name = str(elem.CurrentName or "").strip()
-                except Exception:
-                    pass
-                try:
-                    automation_id = str(elem.CurrentAutomationId or "").strip()
-                except Exception:
-                    pass
-                try:
-                    rid = elem.GetRuntimeId()
-                    if rid:
-                        runtime_id = tuple(int(x) for x in rid)
-                except Exception:
-                    pass
+            ct_id = int(elem.CurrentControlType)
+            ct = _UIA_CONTROL_TYPE_NAMES.get(ct_id, str(ct_id))
         except Exception:
             pass
+        try:
+            cname = str(elem.CurrentName or "").strip()
+        except Exception:
+            pass
+        try:
+            aid = str(elem.CurrentAutomationId or "").strip()
+        except Exception:
+            pass
+        try:
+            raw_rid = elem.GetRuntimeId()
+            if raw_rid:
+                rid = tuple(int(x) for x in raw_rid)
+        except Exception:
+            pass
+        return (ct, cname, aid, rid, elem)
+
+    uia_res = _UIA_WORKER.call(_query_uia, timeout_s=0.18)
+    if uia_res:
+        control_type, control_name, automation_id, runtime_id, uia_element = uia_res
+    else:
+        control_type = ""
+        control_name = ""
+        automation_id = ""
+        runtime_id = None
+        uia_element = None
 
     return TargetSnapshot(
         hwnd=hwnd,
@@ -208,26 +299,19 @@ def capture_focused_target() -> TargetSnapshot | None:
         automation_id=automation_id,
         runtime_id=runtime_id,
         uia_element=uia_element,
+        monitor_work_rect=monitor_rect,
     )
 
 
 def is_target_alive(snapshot: TargetSnapshot | None) -> bool:
-    """Return True if the captured window and UIA element are still alive."""
+    """Instant non-blocking Win32 window liveness check (never touches cross-process COM)."""
     if snapshot is None or not snapshot.hwnd:
         return False
-    user32 = ctypes.windll.user32
-    if not user32.IsWindow(snapshot.hwnd):
-        return False
-    if snapshot.uia_element is not None:
-        try:
-            _ = snapshot.uia_element.CurrentProcessId
-        except Exception:
-            return False
-    return True
+    return bool(ctypes.windll.user32.IsWindow(snapshot.hwnd))
 
 
 def refocus_target(snapshot: TargetSnapshot) -> bool:
-    """Bring the target window to the foreground and restore focus to the captured element."""
+    """Bring the target window to the foreground and restore focus cleanly without UIA stalls."""
     if not is_target_alive(snapshot):
         return False
     user32 = ctypes.windll.user32
@@ -259,10 +343,8 @@ def refocus_target(snapshot: TargetSnapshot) -> bool:
             user32.AttachThreadInput(cur_tid, fg_tid, False)
 
     if snapshot.uia_element is not None:
-        try:
-            snapshot.uia_element.SetFocus()
-        except Exception:
-            pass
+        elem = snapshot.uia_element
+        _UIA_WORKER.call(lambda _uia: elem.SetFocus(), timeout_s=0.15)
 
     time.sleep(0.05)
     return int(user32.GetForegroundWindow() or 0) == snapshot.hwnd
