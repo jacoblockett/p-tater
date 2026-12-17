@@ -67,7 +67,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("P-Tater Settings")
         if icon_path and icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.resize(470, 420)
+        self.resize(470, 390)
         self._build_ui()
         self._populate()
 
@@ -91,7 +91,7 @@ class SettingsDialog(QDialog):
         self._double_tap_ms.setSuffix(" ms")
         form.addRow("Double-tap Window:", self._double_tap_ms)
 
-        self._cleanup_enabled = QCheckBox("Enable Stage 2 Verbatim Cleanup (Qwen3)", self)
+        self._cleanup_enabled = QCheckBox("Enable Stage 2 Verbatim Cleanup (spaCy fast disfluency cleaner)", self)
         form.addRow("Cleanup Mode:", self._cleanup_enabled)
 
         self._mic_combo = QComboBox(self)
@@ -112,19 +112,13 @@ class SettingsDialog(QDialog):
         self._idle_unload_min = QSpinBox(self)
         self._idle_unload_min.setRange(0, 120)
         self._idle_unload_min.setSuffix(" min (0 = keep loaded)")
-        form.addRow("Unload Cleaner VRAM After:", self._idle_unload_min)
+        form.addRow("Unload Whisper VRAM After:", self._idle_unload_min)
 
         self._whisper_model = QLineEdit(self)
         form.addRow("Whisper Model:", self._whisper_model)
 
-        self._cleanup_model = QLineEdit(self)
-        form.addRow("Cleanup Model:", self._cleanup_model)
-
         self._preload_whisper = QCheckBox("Preload Whisper into VRAM at startup", self)
         form.addRow("", self._preload_whisper)
-
-        self._preload_cleaner = QCheckBox("Preload Stage 2 cleanup model into VRAM at startup", self)
-        form.addRow("", self._preload_cleaner)
 
         self._start_with_windows = QCheckBox("Launch P-Tater at Windows sign-in", self)
         form.addRow("", self._start_with_windows)
@@ -174,9 +168,7 @@ class SettingsDialog(QDialog):
         self._long_pause_s.setValue(self._config.long_pause_threshold_s)
         self._idle_unload_min.setValue(self._config.idle_unload_minutes)
         self._whisper_model.setText(self._config.whisper_model)
-        self._cleanup_model.setText(self._config.cleanup_model)
         self._preload_whisper.setChecked(self._config.preload_whisper)
-        self._preload_cleaner.setChecked(self._config.preload_cleaner)
         self._start_with_windows.setChecked(self._config.start_with_windows)
 
     def _on_save(self) -> None:
@@ -189,9 +181,7 @@ class SettingsDialog(QDialog):
         self._config.long_pause_threshold_s = float(self._long_pause_s.value())
         self._config.idle_unload_minutes = int(self._idle_unload_min.value())
         self._config.whisper_model = self._whisper_model.text().strip() or "large-v3-turbo"
-        self._config.cleanup_model = self._cleanup_model.text().strip() or "Qwen/Qwen3-4B-Instruct-2507"
         self._config.preload_whisper = bool(self._preload_whisper.isChecked())
-        self._config.preload_cleaner = bool(self._preload_cleaner.isChecked())
         self._config.start_with_windows = bool(self._start_with_windows.isChecked())
 
         try:

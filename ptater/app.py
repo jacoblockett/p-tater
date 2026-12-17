@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import queue
 import sys
 import threading
 import time
@@ -14,20 +13,21 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater.audio import AudioRecorder
-from ptater.cleaner import Stage2Cleaner
+from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import AppConfig, load_config, save_config
 from ptater.hotkey import GlobalHotkeyListener
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TargetSnapshot,
     capture_focused_target,
+    get_cursor_monitor_work_rect,
     is_same_target,
     is_target_alive,
     paste_text_preserving_clipboard,
     refocus_target,
     write_clipboard_text,
 )
-from ptater.transcriber import StreamingSession, WhisperEngine, WordSpan, words_to_plain_text
+from ptater.transcriber import StreamingSession, WhisperEngine
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
@@ -64,7 +64,7 @@ def _make_tray_icon(base_png: Path, badge_color: str | None = None) -> QIcon:
 
 
 class PTaterApp(QObject):
-    """Coordinates global hotkey, audio stream, Whisper, Qwen3 Stage 2, UIA targeting, and UI."""
+    """Coordinates global hotkey, audio stream, Whisper, spaCy cleaner, UIA targeting, and UI."""
 
     _sig_hotkey = Signal()
     _sig_audio_level = Signal(float, float)
@@ -85,7 +85,7 @@ class PTaterApp(QObject):
         self._config: AppConfig = load_config()
         self._store = HistoryStore()
         self._whisper = WhisperEngine(self._config.whisper_model)
-        self._cleaner = Stage2Cleaner(self._config.cleanup_model)
+        self._cleaner = PurposeBuiltCleaner()
 
         self._state = "idle"  # idle | listening | processing
         self._models_loading = False
@@ -93,9 +93,6 @@ class PTaterApp(QObject):
         self._session: StreamingSession | None = None
         self._start_target: TargetSnapshot | None = None
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
-        self._preclean_queue: queue.Queue[list[WordSpan] | None] | None = None
-        self._preclean_thread: threading.Thread | None = None
-        self._preclean_cancelled = False
 
         self._overlay = FloatingOverlay(icon_path=self._pill_logo_path)
         self._history_dialog: HistoryDialog | None = None
@@ -134,6 +131,7 @@ class PTaterApp(QObject):
         self._overlay.paste_original_requested.connect(self._deliver_to_original)
         self._overlay.paste_current_requested.connect(self._deliver_to_current)
         self._overlay.copy_requested.connect(self._copy_pending)
+        self._overlay.copy_raw_requested.connect(self._copy_raw_text)
         self._overlay.dismiss_requested.connect(self._dismiss_pending)
         self._overlay.position_changed.connect(self._on_overlay_moved)
 
@@ -180,8 +178,8 @@ class PTaterApp(QObject):
             self._toggle_action.setText("Stop Dictation")
         elif self._state == "processing":
             self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#F59E0B"))
-            self._tray.setToolTip("P-Tater - Processing")
-            self._toggle_action.setText("Processing...")
+            self._tray.setToolTip("P-Tater - Finalizing")
+            self._toggle_action.setText("Finalizing...")
         else:
             self._tray.setIcon(_make_tray_icon(self._tray_base_png, None))
             hotkey_label = (
@@ -202,22 +200,20 @@ class PTaterApp(QObject):
     def start(self) -> None:
         self._hotkey.start()
         self._idle_timer.start()
+        self._models_loading = True
+        self._update_tray_visuals()
+
         need_whisper = self._config.preload_whisper
-        need_cleaner = self._config.preload_cleaner and self._config.cleanup_enabled
-        if need_whisper or need_cleaner:
-            self._models_loading = True
-            self._update_tray_visuals()
 
-            def preload_worker() -> None:
-                try:
-                    if need_whisper:
-                        self._whisper.load()
-                    if need_cleaner:
-                        self._cleaner.load()
-                finally:
-                    self._sig_models_ready.emit()
+        def preload_worker() -> None:
+            try:
+                self._cleaner.load()
+                if need_whisper:
+                    self._whisper.load()
+            finally:
+                self._sig_models_ready.emit()
 
-            threading.Thread(target=preload_worker, name="PTaterPreloadModels", daemon=True).start()
+        threading.Thread(target=preload_worker, name="PTaterPreloadModels", daemon=True).start()
 
     def shutdown(self) -> None:
         self._idle_timer.stop()
@@ -243,58 +239,11 @@ class PTaterApp(QObject):
     def _start_dictation(self) -> None:
         self._pending_delivery = None
         self._start_target = capture_focused_target()
-
-        preclean_q: queue.Queue[list[WordSpan] | None] = queue.Queue()
-        preclean_blocks: list[str] = []
-        preclean_notes: list[str] = []
-        committed_all: list[WordSpan] = []
-        dispatched_count = 0
-        self._preclean_cancelled = False
-        self._preclean_queue = preclean_q
-        self._preclean_blocks = preclean_blocks
-        self._preclean_notes = preclean_notes
-        self._preclean_dispatched_ref = [0]
-
-        pause_s = self._config.pause_threshold_s
-        long_pause_s = self._config.long_pause_threshold_s
-
-        def preclean_worker() -> None:
-            while True:
-                batch = preclean_q.get()
-                if batch is None or self._preclean_cancelled:
-                    break
-                raw_batch = words_to_plain_text(batch)
-                if not raw_batch.strip():
-                    continue
-                res = self._cleaner.clean(
-                    raw_batch,
-                    words=batch,
-                    pause_s=pause_s,
-                    long_pause_s=long_pause_s,
-                )
-                if res.text:
-                    preclean_blocks.append(res.text)
-                if res.guardrail_notes:
-                    preclean_notes.append(res.guardrail_notes)
-
-        if self._config.cleanup_enabled:
-            self._preclean_thread = threading.Thread(
-                target=preclean_worker, name="PTaterPreclean", daemon=True
-            )
-            self._preclean_thread.start()
-        else:
-            self._preclean_thread = None
-
-        def on_committed_words(new_words: list[WordSpan]) -> None:
-            nonlocal dispatched_count
-            committed_all.extend(new_words)
-            if not self._config.cleanup_enabled or self._preclean_cancelled:
-                return
-            if (len(committed_all) - dispatched_count) >= 360:
-                batch = committed_all[dispatched_count:]
-                dispatched_count = len(committed_all)
-                self._preclean_dispatched_ref[0] = dispatched_count
-                preclean_q.put(batch)
+        monitor_rect = (
+            self._start_target.monitor_work_rect
+            if self._start_target and self._start_target.monitor_work_rect
+            else get_cursor_monitor_work_rect()
+        )
 
         self._recorder = AudioRecorder(
             device=self._config.input_device,
@@ -304,13 +253,10 @@ class PTaterApp(QObject):
             recorder=self._recorder,
             engine=self._whisper,
             on_partial=self._sig_partial_text.emit,
-            on_committed_words=on_committed_words,
         )
         try:
             self._recorder.start()
         except Exception as exc:
-            self._preclean_cancelled = True
-            preclean_q.put(None)
             self._state = "idle"
             self._update_tray_visuals()
             self._overlay.show_status_flash(f"Mic error: {exc}", duration_ms=2200)
@@ -319,7 +265,7 @@ class PTaterApp(QObject):
         self._session.start()
         self._state = "listening"
         self._update_tray_visuals()
-        self._overlay.show_listening(self._config.overlay_pos)
+        self._overlay.show_listening(monitor_rect=monitor_rect, saved_pos=self._config.overlay_pos)
 
     def _stop_dictation(self) -> None:
         if self._state != "listening" or self._session is None:
@@ -334,47 +280,26 @@ class PTaterApp(QObject):
         cleanup_enabled = self._config.cleanup_enabled
         pause_s = self._config.pause_threshold_s
         long_pause_s = self._config.long_pause_threshold_s
-        preclean_q = self._preclean_queue
-        preclean_thread = self._preclean_thread
-        preclean_blocks = getattr(self, "_preclean_blocks", [])
-        preclean_notes = getattr(self, "_preclean_notes", [])
-        dispatched_ref = getattr(self, "_preclean_dispatched_ref", [0])
 
         def worker() -> None:
             try:
                 raw_text, words, duration_s = session.finalize()
-                if preclean_q is not None:
-                    preclean_q.put(None)
-                if preclean_thread is not None and preclean_thread.is_alive():
-                    preclean_thread.join(timeout=30.0)
-
                 if not raw_text.strip():
                     self._sig_finalize_done.emit("", "", duration_s, "empty", "")
                     return
                 if cleanup_enabled:
-                    dispatched = dispatched_ref[0]
-                    tail_words = words[dispatched:]
-                    all_blocks = list(preclean_blocks)
-                    all_notes = list(preclean_notes)
-                    if tail_words:
-                        tail_raw = words_to_plain_text(tail_words)
-                        clean_res = self._cleaner.clean(
-                            tail_raw,
-                            words=tail_words,
-                            pause_s=pause_s,
-                            long_pause_s=long_pause_s,
-                        )
-                        if clean_res.text:
-                            all_blocks.append(clean_res.text)
-                        if clean_res.guardrail_notes:
-                            all_notes.append(clean_res.guardrail_notes)
-                    final_cleaned = "\n\n".join(all_blocks).strip() or raw_text
+                    clean_res = self._cleaner.clean(
+                        raw_text,
+                        words=words,
+                        pause_s=pause_s,
+                        long_pause_s=long_pause_s,
+                    )
                     self._sig_finalize_done.emit(
                         raw_text,
-                        final_cleaned,
+                        clean_res.text,
                         duration_s,
                         "cleaned",
-                        "; ".join(all_notes),
+                        clean_res.guardrail_notes,
                     )
                 else:
                     self._sig_finalize_done.emit(raw_text, raw_text, duration_s, "raw", "")
@@ -386,9 +311,6 @@ class PTaterApp(QObject):
     def _cancel_dictation(self) -> None:
         if self._state != "listening":
             return
-        self._preclean_cancelled = True
-        if self._preclean_queue is not None:
-            self._preclean_queue.put(None)
         session = self._session
         self._session = None
         self._state = "idle"
@@ -477,14 +399,18 @@ class PTaterApp(QObject):
             return
         text, _, saved_curr = self._pending_delivery
         self._pending_delivery = None
-        live_curr = capture_focused_target()
-        # Avoid pasting into P-Tater itself if our own dialog became active.
-        if live_curr and live_curr.process_name.lower() in ("python.exe", "pythonw.exe", "p-tater.exe"):
-            if saved_curr and is_target_alive(saved_curr):
-                refocus_target(saved_curr)
-        if paste_text_preserving_clipboard(text):
-            label = live_curr.display_label if live_curr else "active input"
-            self._overlay.show_status_flash(f"Pasted to {label}")
+
+        # Because confirm mode allows focus so Ctrl+C works, refocus saved_curr before pasting.
+        target = saved_curr
+        if target is None or not is_target_alive(target):
+            live_curr = capture_focused_target()
+            if live_curr and int(live_curr.hwnd) != int(self._overlay.winId()):
+                target = live_curr
+
+        if target and refocus_target(target) and paste_text_preserving_clipboard(text):
+            self._overlay.show_status_flash(f"Pasted to {target.display_label}")
+        elif paste_text_preserving_clipboard(text):
+            self._overlay.show_status_flash("Pasted to active input")
         else:
             write_clipboard_text(text)
             self._overlay.show_status_flash("Copied to clipboard")
@@ -496,6 +422,10 @@ class PTaterApp(QObject):
         self._pending_delivery = None
         write_clipboard_text(text)
         self._overlay.show_status_flash("Copied to clipboard")
+
+    def _copy_raw_text(self, raw_text: str) -> None:
+        if raw_text.strip():
+            write_clipboard_text(raw_text)
 
     def _dismiss_pending(self) -> None:
         self._pending_delivery = None
@@ -540,23 +470,20 @@ class PTaterApp(QObject):
         if self._whisper.model_name != self._config.whisper_model:
             self._whisper.unload()
             self._whisper = WhisperEngine(self._config.whisper_model)
-        if self._cleaner.model_name != self._config.cleanup_model:
-            self._cleaner.unload()
-            self._cleaner = Stage2Cleaner(self._config.cleanup_model)
         self._update_tray_visuals()
 
     def _unload_models_now(self) -> None:
         if self._state != "idle":
             return
-        self._cleaner.unload()
-        self._tray.showMessage("P-Tater", "Stage 2 GPU memory unloaded.", QSystemTrayIcon.MessageIcon.Information, 1800)
+        self._whisper.unload()
+        self._tray.showMessage("P-Tater", "Whisper GPU memory unloaded.", QSystemTrayIcon.MessageIcon.Information, 1800)
 
     def _check_idle_unload(self) -> None:
         mins = self._config.idle_unload_minutes
-        if mins <= 0 or self._state != "idle" or not self._cleaner.is_loaded:
+        if mins <= 0 or self._state != "idle" or not self._whisper.is_loaded:
             return
-        if (time.monotonic() - self._cleaner.last_used_ts) >= (mins * 60):
-            self._cleaner.unload()
+        if (time.monotonic() - self._whisper.last_used_ts) >= (mins * 60):
+            self._whisper.unload()
 
 
 def _acquire_single_instance_mutex() -> int | None:
