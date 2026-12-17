@@ -10,8 +10,11 @@
 #include <stdio.h>
 #include <wchar.h>
 
-static const wchar_t *kPythonGui = L"C:\\Users\\jacob\\.conda\\envs\\p-tater\\pythonw.exe";
-static const wchar_t *kPythonConsole = L"C:\\Users\\jacob\\.conda\\envs\\p-tater\\python.exe";
+#ifdef PTATER_CONSOLE
+static const wchar_t *kPythonExe = L"C:\\Users\\jacob\\.conda\\envs\\p-tater\\python.exe";
+#else
+static const wchar_t *kPythonExe = L"C:\\Users\\jacob\\.conda\\envs\\p-tater\\pythonw.exe";
+#endif
 static const wchar_t *kMutexName = L"Local\\PTaterDictationSingleInstance";
 
 static void get_exe_dir(wchar_t *out, DWORD cap) {
@@ -67,11 +70,7 @@ static int run_launcher(int argc, wchar_t **argv) {
     wchar_t extra_args[4096];
     build_quoted_args(extra_args, 4096, argc, argv);
 
-#ifdef PTATER_CONSOLE
-    const wchar_t *py_exe = kPythonConsole;
-#else
-    const wchar_t *py_exe = kPythonGui;
-#endif
+    const wchar_t *py_exe = kPythonExe;
 
     wchar_t cmdline[8192];
     swprintf_s(cmdline, 8192, L"\"%ls\" -m ptater%ls", py_exe, extra_args);
