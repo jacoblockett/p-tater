@@ -229,9 +229,9 @@ class StreamingSession:
     """Chunks an open recording stream in real time so recordings have no duration limit."""
 
     SILENCE_RMS_THRESHOLD = 0.009
-    SEAL_AFTER_SILENCE_S = 0.78
-    MAX_ACTIVE_CHUNK_S = 22.0
-    PARTIAL_INTERVAL_S = 0.65
+    SEAL_AFTER_SILENCE_S = 2.5
+    MAX_ACTIVE_CHUNK_S = 24.0
+    PARTIAL_INTERVAL_S = 0.55
 
     def __init__(
         self,

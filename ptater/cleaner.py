@@ -1,4 +1,4 @@
-"""Purpose-built sub-50ms spaCy + Whisper-timestamp disfluency and punctuation cleaner."""
+"""Purpose-built sub-50ms spaCy + Whisper-timestamp single-stream disfluency cleaner."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from ptater.transcriber import WordSpan
 
 _HESITATION_FILLERS: frozenset[str] = frozenset(
-    {"um", "uh", "uhh", "uhm", "umm", "erm", "er", "hmm", "hm", "mhm", "ah", "ahh"}
+    {"um", "uh", "uhh", "uhm", "umm", "erm", "er", "hmm", "hm", "mhm", "ah", "ahh", "ooh"}
 )
 _PIVOT_CUES: frozenset[str] = frozenset(
     {"actually", "wait", "never", "no", "scratch", "hold", "sorry"}
@@ -51,6 +51,8 @@ _LIKE_SIMILE_PREV: frozenset[str] = frozenset(
     }
 )
 _COMMA_STUTTER_SAFE_SKIP: frozenset[str] = frozenset({"that", "had", "do", "did", "is", "was", "are", "were"})
+_JOIN_CONTRACTED_SUFFIXES: frozenset[str] = frozenset({"na", "ta"})
+_JOIN_CONTRACTED_PREFIXES: frozenset[str] = frozenset({"gon", "wan", "got"})
 
 _SPLIT_HYPHEN_RE = re.compile(r"([A-Za-z0-9])\s+-(?=[A-Za-z0-9])")
 
@@ -67,8 +69,39 @@ def _repair_split_hyphens(text: str) -> str:
     return _SPLIT_HYPHEN_RE.sub(r"\1-", text)
 
 
+def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
+    """Adjust leading spacing and casing so pasted text joins cleanly with text before the caret."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if not char_before_caret or char_before_caret.isspace():
+        return cleaned
+    if char_before_caret in ".,?!;:)]}\"'—…-":
+        return " " + cleaned
+
+    if char_before_caret.isalnum():
+        first_word = cleaned.split()[0].strip(".,?!;:()[]{}\"'")
+        keep_cap = (
+            first_word == "I"
+            or first_word.startswith("I'")
+            or (len(first_word) > 1 and first_word.isupper())
+        )
+        if not keep_cap and nlp is not None:
+            try:
+                doc = nlp(first_word)
+                if len(doc) > 0 and doc[0].pos_ == "PROPN":
+                    keep_cap = True
+            except Exception:
+                pass
+        if not keep_cap and cleaned[0].isupper():
+            cleaned = cleaned[0].lower() + cleaned[1:]
+        return " " + cleaned
+
+    return " " + cleaned
+
+
 class PurposeBuiltCleaner:
-    """Fast CPU-only disfluency, stutter, and pause-punctuation cleaner using spaCy."""
+    """Fast CPU-only disfluency, stutter, and single-stream punctuation cleaner using spaCy."""
 
     def __init__(self, model_name: str = "en_core_web_sm") -> None:
         self.model_name = model_name
@@ -92,6 +125,9 @@ class PurposeBuiltCleaner:
 
     def unload(self) -> None:
         return
+
+    def format_for_caret(self, text: str, char_before_caret: str) -> str:
+        return apply_caret_spacing(text, char_before_caret, nlp=self._nlp)
 
     @staticmethod
     def _build_text_and_pauses(
@@ -185,12 +221,16 @@ class PurposeBuiltCleaner:
             return CleanResult(text="", guardrail_intervened=False, guardrail_notes="", elapsed_s=time.monotonic() - t0)
 
         drop: list[bool] = [False] * len(tokens)
+        stripped_ellipsis_indices: set[int] = set()
         n = len(tokens)
 
-        # Pass 1: Pure hesitation fillers ("um", "uh", "erm", etc.).
+        # Pass 1: Pure hesitation fillers ("um", "uh", "erm", "ooh", etc.) and Whisper pause ellipses.
         for i, tok in enumerate(tokens):
             if tok.lower_ in _HESITATION_FILLERS:
                 drop[i] = True
+            elif tok.text in ("...", "…"):
+                drop[i] = True
+                stripped_ellipsis_indices.add(i)
 
         # Pass 2: Discourse-filler "you know" and "I mean".
         for i in range(n - 1):
@@ -233,10 +273,8 @@ class PurposeBuiltCleaner:
                 comma_before = i == 0 or self._has_direct_punct_neighbor(
                     tokens, i, -1, {",", ".", "...", "…", "—"}
                 )
-                comma_after = (
-                    (i + 1 == n - 1)
-                    or self._has_direct_punct_neighbor(tokens, i + 1, 1, {",", ".", "...", "…", "—"})
-                    or (i + 2 < n and tokens[i + 2].idx in pause_before_char)
+                comma_after = (i + 1 == n - 1) or self._has_direct_punct_neighbor(
+                    tokens, i + 1, 1, {",", ".", "...", "…", "—"}
                 )
                 has_obj = any(ch.dep_ in {"obj", "dobj", "ccomp"} for ch in tokens[i + 1].children)
                 if (comma_before or comma_after) and not (
@@ -249,7 +287,6 @@ class PurposeBuiltCleaner:
         for i, tok in enumerate(tokens):
             if drop[i] or tok.lower_ != "like":
                 continue
-            # Preserve hyphenated compounds such as "fluid-like".
             if tok.i > 0 and doc[tok.i - 1].text == "-":
                 continue
             if tok.i + 1 < len(doc) and doc[tok.i + 1].text == "-":
@@ -321,7 +358,7 @@ class PurposeBuiltCleaner:
         collapse_ngrams(2)
         collapse_ngrams(1)
 
-        # Clean up commas paired with dropped fillers.
+        # Clean up commas paired with dropped fillers (excluding stripped pause ellipses).
         for i in range(n):
             if not drop[i] or self._is_punct_tok(tokens[i]):
                 continue
@@ -335,8 +372,6 @@ class PurposeBuiltCleaner:
                 before_comma = prev_i - 1
                 while before_comma >= 0 and drop[before_comma]:
                     before_comma -= 1
-                # Keep one comma between parallel adjectives/clauses (e.g. "ugly, like, just so ugly" -> "ugly, just so ugly"),
-                # while dropping both commas when the filler interrupted a tight phrase (e.g. "that's, like, showing").
                 if before_comma >= 0 and tokens[before_comma].pos_ in {"DET", "ADP", "AUX", "PART", "PRON", "SCONJ"}:
                     drop[prev_i] = True
                 drop[next_i] = True
@@ -352,18 +387,19 @@ class PurposeBuiltCleaner:
             if prev_kept < 0 or self._is_punct_tok(tokens[prev_kept]):
                 drop[i] = True
                 continue
-            if i > 0 and drop[i - 1]:
+            if i > 0 and drop[i - 1] and (i - 1) not in stripped_ellipsis_indices:
                 nxt = i + 1
                 while nxt < n and drop[nxt]:
                     nxt += 1
-                if nxt >= n or tokens[nxt].text in {".", "?", "!", ",", "...", "…"}:
+                if nxt >= n or tokens[nxt].text in {".", "?", "!", ","}:
                     drop[i] = True
 
-        # Pass 5: Emit remaining tokens with timestamp pause punctuation and hyphen/clitic reattachment.
+        # Pass 5: Emit single-stream tokens with zero paragraph breaks and zero pause ellipses.
         out_pieces: list[str] = []
         last_kept_tok = None
         last_was_sentence_end = True
         pending_pause: tuple[str, float] | None = None
+        saw_stripped_ellipsis = False
         attach_next_no_space = False
 
         for i, tok in enumerate(tokens):
@@ -373,30 +409,28 @@ class PurposeBuiltCleaner:
                     pending_pause = pause_here
 
             if drop[i]:
+                if i in stripped_ellipsis_indices:
+                    saw_stripped_ellipsis = True
                 continue
 
             is_punct = self._is_punct_tok(tok)
 
             if not is_punct and pending_pause is not None and out_pieces and last_kept_tok is not None:
-                kind, gap = pending_pause
+                kind, _gap = pending_pause
                 prev_piece = out_pieces[-1]
-                already_ended = prev_piece.endswith((".", "?", "!", "...", "…", "—"))
+                already_ended = prev_piece.endswith((".", "?", "!", "—"))
                 if kind == "LONG":
                     if not already_ended:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "."
-                    if gap >= (long_pause_s * 1.45):
-                        out_pieces.append("\n\n")
                     last_was_sentence_end = True
                 elif kind == "MEDIUM" and not already_ended:
                     incomplete = (
                         last_kept_tok.pos_ in _INCOMPLETE_END_POS
                         or last_kept_tok.lower_ in _INCOMPLETE_END_WORDS
                     )
-                    if tok.lower_ in _PIVOT_CUES:
+                    if incomplete and tok.lower_ in _PIVOT_CUES:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "—"
-                    elif incomplete:
-                        out_pieces[-1] = prev_piece.rstrip(",;:") + "..."
-                    elif tok.lower_ in _SENTENCE_START_SUBJECTS and tok.dep_ in {"nsubj", "nsubjpass", "expl"}:
+                    elif not incomplete and tok.lower_ in _SENTENCE_START_SUBJECTS and tok.dep_ in {"nsubj", "nsubjpass", "expl"}:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "."
                         last_was_sentence_end = True
                 pending_pause = None
@@ -409,29 +443,25 @@ class PurposeBuiltCleaner:
             if text_val == "-" and tok.idx > 0 and not prepared_text[tok.idx - 1].isspace() and out_pieces:
                 out_pieces[-1] = out_pieces[-1] + "-"
                 attach_next_no_space = True
+                saw_stripped_ellipsis = False
                 continue
 
             if is_punct:
                 attach_next_no_space = False
-                if text_val == "…":
-                    text_val = "..."
-                elif text_val == "--":
+                saw_stripped_ellipsis = False
+                if text_val == "--":
                     text_val = "—"
 
                 if not out_pieces:
                     continue
                 prev_piece = out_pieces[-1]
-                if prev_piece == "\n\n":
-                    continue
-                if text_val in {".", "?", "!", ",", ";", ":", "...", "—"}:
-                    if text_val == "," and prev_piece.endswith((".", "?", "!", ",", "...", "—")):
+                if text_val in {".", "?", "!", ",", ";", ":", "—"}:
+                    if text_val == "," and prev_piece.endswith((".", "?", "!", ",", "—")):
                         continue
-                    if text_val in {".", "?", "!"} and prev_piece.endswith(("...", "—")):
+                    if text_val in {".", "?", "!"} and prev_piece.endswith("—"):
                         continue
                     if text_val in {".", "?", "!"} and prev_piece.endswith(","):
                         out_pieces[-1] = prev_piece[:-1] + text_val
-                    elif text_val == "..." and prev_piece.endswith("."):
-                        out_pieces[-1] = prev_piece.rstrip(".") + "..."
                     elif prev_piece.endswith(text_val):
                         continue
                     else:
@@ -440,22 +470,37 @@ class PurposeBuiltCleaner:
                         last_was_sentence_end = True
                     continue
 
-            if attach_next_no_space and out_pieces:
+            # Lowercase false capitals immediately following a stripped Whisper pause ellipsis.
+            if saw_stripped_ellipsis and not last_was_sentence_end:
+                if (
+                    text_val[:1].isupper()
+                    and tok.lower_ != "i"
+                    and not text_val.startswith("I'")
+                    and not (len(text_val) > 1 and text_val.isupper())
+                    and tok.pos_ != "PROPN"
+                ):
+                    text_val = text_val[:1].lower() + text_val[1:]
+            saw_stripped_ellipsis = False
+
+            # Rejoin tokens that had zero whitespace between them in source text (e.g. "gon" + "na", "I" + "'m").
+            contiguous_with_prev = (
+                last_kept_tok is not None
+                and tok.idx == (last_kept_tok.idx + len(last_kept_tok.text))
+            )
+            contracted_split = (
+                last_kept_tok is not None
+                and last_kept_tok.lower_ in _JOIN_CONTRACTED_PREFIXES
+                and tok.lower_ in _JOIN_CONTRACTED_SUFFIXES
+            )
+            if (
+                attach_next_no_space
+                or contiguous_with_prev
+                or contracted_split
+                or text_val.startswith("'")
+                or text_val.lower() in {"'s", "'m", "'re", "'ve", "'ll", "'d", "n't"}
+            ) and out_pieces:
                 out_pieces[-1] = out_pieces[-1] + text_val
                 attach_next_no_space = False
-                last_kept_tok = tok
-                continue
-
-            # Contraction / clitic attachment (e.g. "I" + "'m", "don" + "'t", "it" + "'s").
-            if (
-                out_pieces
-                and out_pieces[-1] != "\n\n"
-                and (
-                    text_val.startswith("'")
-                    or text_val.lower() in {"'s", "'m", "'re", "'ve", "'ll", "'d", "n't"}
-                )
-            ):
-                out_pieces[-1] = out_pieces[-1] + text_val
                 last_kept_tok = tok
                 continue
 
@@ -468,19 +513,9 @@ class PurposeBuiltCleaner:
             last_kept_tok = tok
             last_was_sentence_end = False
 
-        rendered_parts: list[str] = []
-        for idx, piece in enumerate(out_pieces):
-            if piece == "\n\n":
-                rendered_parts.append("\n\n")
-                continue
-            if idx > 0 and out_pieces[idx - 1] != "\n\n":
-                rendered_parts.append(" ")
-            rendered_parts.append(piece)
-
-        final_text = "".join(rendered_parts).strip()
-        final_text = re.sub(r"[ \t]+\n\n[ \t]*", "\n\n", final_text)
-        final_text = re.sub(r"\.{4,}", "...", final_text)
-        if final_text and not final_text.endswith((".", "?", "!", "...", "—")):
+        final_text = " ".join(out_pieces).strip()
+        final_text = re.sub(r"\s+", " ", final_text)
+        if final_text and not final_text.endswith((".", "?", "!", "—")):
             final_text += "."
 
         return CleanResult(
