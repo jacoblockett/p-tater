@@ -123,6 +123,9 @@ class SettingsDialog(QDialog):
         self._preload_whisper = QCheckBox("Preload Whisper into VRAM at startup", self)
         form.addRow("", self._preload_whisper)
 
+        self._preload_cleaner = QCheckBox("Preload Stage 2 cleanup model into VRAM at startup", self)
+        form.addRow("", self._preload_cleaner)
+
         self._start_with_windows = QCheckBox("Launch P-Tater at Windows sign-in", self)
         form.addRow("", self._start_with_windows)
 
@@ -173,6 +176,7 @@ class SettingsDialog(QDialog):
         self._whisper_model.setText(self._config.whisper_model)
         self._cleanup_model.setText(self._config.cleanup_model)
         self._preload_whisper.setChecked(self._config.preload_whisper)
+        self._preload_cleaner.setChecked(self._config.preload_cleaner)
         self._start_with_windows.setChecked(self._config.start_with_windows)
 
     def _on_save(self) -> None:
@@ -187,6 +191,7 @@ class SettingsDialog(QDialog):
         self._config.whisper_model = self._whisper_model.text().strip() or "large-v3-turbo"
         self._config.cleanup_model = self._cleanup_model.text().strip() or "Qwen/Qwen3-4B-Instruct-2507"
         self._config.preload_whisper = bool(self._preload_whisper.isChecked())
+        self._config.preload_cleaner = bool(self._preload_cleaner.isChecked())
         self._config.start_with_windows = bool(self._start_with_windows.isChecked())
 
         try:

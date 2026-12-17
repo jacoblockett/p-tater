@@ -128,11 +128,20 @@ class WhisperEngine:
             from faster_whisper import WhisperModel
 
             try:
-                self._model = WhisperModel(
-                    self.model_name,
-                    device="cuda",
-                    compute_type="float16",
-                )
+                try:
+                    self._model = WhisperModel(
+                        self.model_name,
+                        device="cuda",
+                        compute_type="float16",
+                        local_files_only=True,
+                    )
+                except Exception:
+                    self._model = WhisperModel(
+                        self.model_name,
+                        device="cuda",
+                        compute_type="float16",
+                        local_files_only=False,
+                    )
                 self._device = "cuda"
             except Exception:
                 self._model = WhisperModel(
@@ -229,10 +238,12 @@ class StreamingSession:
         recorder: AudioRecorder,
         engine: WhisperEngine,
         on_partial: Callable[[str, str], None] | None = None,
+        on_committed_words: Callable[[list[WordSpan]], None] | None = None,
     ) -> None:
         self._recorder = recorder
         self._engine = engine
         self._on_partial = on_partial
+        self._on_committed_words = on_committed_words
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -281,6 +292,7 @@ class StreamingSession:
     def _commit_slice(self, end_sample: int) -> None:
         audio_slice, actual_end = self._recorder.get_audio_slice(self._active_start_sample, end_sample)
         offset_s = self._active_start_sample / float(SAMPLE_RATE)
+        committed_now: list[WordSpan] = []
         if audio_slice.size >= int(SAMPLE_RATE * 0.15):
             words = self._engine.transcribe_segment(
                 audio_slice,
@@ -289,13 +301,19 @@ class StreamingSession:
                 fast_partial=False,
             )
             self._committed_words.extend(words)
+            committed_now = words
         self._active_start_sample = actual_end
         self._speech_detected_in_active = False
         self._emit_preview([])
+        if committed_now and self._on_committed_words is not None:
+            try:
+                self._on_committed_words(committed_now)
+            except Exception:
+                pass
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
-            time.sleep(0.12)
+            time.sleep(0.08)
             if self._stop_event.is_set():
                 break
 
@@ -320,11 +338,15 @@ class StreamingSession:
             if active_s >= self.MAX_ACTIVE_CHUNK_S or (
                 silence_s >= self.SEAL_AFTER_SILENCE_S and active_s >= 0.45
             ):
+                if self._stop_event.is_set():
+                    break
                 self._commit_slice(total)
                 self._last_partial_ts = time.monotonic()
                 continue
 
             if (now - self._last_partial_ts) >= self.PARTIAL_INTERVAL_S and active_s >= 0.45:
+                if self._stop_event.is_set():
+                    break
                 self._last_partial_ts = now
                 audio_slice, _ = self._recorder.get_audio_slice(self._active_start_sample, total)
                 offset_s = self._active_start_sample / float(SAMPLE_RATE)

@@ -75,14 +75,33 @@ class Stage2Cleaner:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            try:
+                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, local_files_only=True)
+            except Exception:
+                self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+
             dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
             device = "cuda" if torch.cuda.is_available() else "cpu"
-            self._model = AutoModelForCausalLM.from_pretrained(
-                self.model_name,
-                dtype=dtype,
-            ).to(device)
+            try:
+                self._model = AutoModelForCausalLM.from_pretrained(
+                    self.model_name,
+                    dtype=dtype,
+                    local_files_only=True,
+                ).to(device)
+            except Exception:
+                self._model = AutoModelForCausalLM.from_pretrained(
+                    self.model_name,
+                    dtype=dtype,
+                ).to(device)
             self._model.eval()
+
+            # Warm CUDA kernels and allocator so the first real dictation has zero cold-start spike.
+            try:
+                warm_inputs = self._tokenizer(["warmup"], return_tensors="pt").to(self._model.device)
+                with torch.inference_mode():
+                    self._model.generate(**warm_inputs, max_new_tokens=2, do_sample=False)
+            except Exception:
+                pass
             self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:
@@ -114,14 +133,22 @@ class Stage2Cleaner:
         )
         inputs = self._tokenizer([prompt], return_tensors="pt").to(self._model.device)
         input_len = int(inputs["input_ids"].shape[1])
-        max_new = max(64, int(input_len * 1.35) + 64)
+        max_new = max(48, int(len(raw_chunk_plain.split()) * 1.8) + 48)
 
-        with torch.no_grad():
-            generated = self._model.generate(
-                **inputs,
-                max_new_tokens=max_new,
-                do_sample=False,
-            )
+        with torch.inference_mode():
+            try:
+                generated = self._model.generate(
+                    **inputs,
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                    prompt_lookup_num_tokens=8,
+                )
+            except TypeError:
+                generated = self._model.generate(
+                    **inputs,
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                )
 
         out_ids = generated[0][input_len:]
         decoded = self._tokenizer.decode(out_ids, skip_special_tokens=True)

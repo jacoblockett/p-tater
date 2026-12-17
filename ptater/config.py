@@ -33,9 +33,9 @@ class AppConfig:
     input_device: int | str | None = None
     pause_threshold_s: float = 0.85
     long_pause_threshold_s: float = 1.8
-    idle_unload_minutes: int = 10
+    idle_unload_minutes: int = 30
     preload_whisper: bool = True
-    preload_cleaner: bool = False
+    preload_cleaner: bool = True
     overlay_pos: list[int] | None = None
     start_with_windows: bool = False
 
