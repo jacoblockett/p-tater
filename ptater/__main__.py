@@ -78,7 +78,34 @@ def _cmd_test_pipeline() -> int:
     cleaner.load()
     print(f"Loaded {cfg.cleanup_model} in {time.monotonic() - t1:.2f}s")
 
+    long_monologue_words: list[WordSpan] = []
+    t_cursor = 0.0
+    sample_sentences = [
+        "um I really hate when this thing cuts me off like every single time",
+        "I try to explain a complicated architecture bug to the agent you know",
+        "it just drops half of what I said and rewrites the rest into one sterile sentence",
+        "that completely removes my intent and makes me repeat myself three times",
+    ]
+    for rep in range(7):
+        for s_idx, sent in enumerate(sample_sentences):
+            for w in sent.split():
+                long_monologue_words.append(WordSpan(w, t_cursor, t_cursor + 0.18))
+                t_cursor += 0.20
+            t_cursor += 1.05 if s_idx < 3 else 2.1
+
     fixtures: list[tuple[str, list[WordSpan]]] = [
+        (
+            "Short sentence benchmark",
+            [
+                WordSpan("Oh", 0.0, 0.2),
+                WordSpan("interesting,", 0.2, 0.5),
+                WordSpan("I'm", 0.55, 0.7),
+                WordSpan("glad", 0.7, 0.9),
+                WordSpan("it", 0.9, 1.0),
+                WordSpan("actually", 1.0, 1.3),
+                WordSpan("works", 1.3, 1.6),
+            ],
+        ),
         (
             "Simile vs filler like",
             [
@@ -156,6 +183,10 @@ def _cmd_test_pipeline() -> int:
                 WordSpan("open", 4.5, 4.7),
                 WordSpan("settings", 4.7, 5.1),
             ],
+        ),
+        (
+            f"Long monologue benchmark ({len(long_monologue_words)} words)",
+            long_monologue_words,
         ),
     ]
 

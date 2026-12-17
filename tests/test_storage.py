@@ -16,6 +16,13 @@ def test_config_roundtrip(tmp_path):
     assert loaded.idle_unload_minutes == 5
 
 
+def test_config_defaults_preload_and_idle_timeout():
+    defaults = AppConfig()
+    assert defaults.preload_whisper is True
+    assert defaults.preload_cleaner is True
+    assert defaults.idle_unload_minutes == 30
+
+
 def test_history_store_crud(tmp_path):
     db_path = tmp_path / "history.db"
     store = HistoryStore(db_path)
