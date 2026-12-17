@@ -366,6 +366,16 @@ def enforce_verbatim_guardrail(raw_text: str, cleaned_text: str) -> GuardrailRes
             inserted = " ".join(clean_words[j].raw_text for j in range(j1, j2))
             intervened = True
             notes.append(f"Blocked invented words: '{inserted}'")
+            if j2 > j1:
+                last_ins_punct = clean_words[j2 - 1].trailing_punct
+                if last_ins_punct and output_tokens and output_tokens[-1].is_word and not output_tokens[-1].trailing_punct:
+                    prev_tok = output_tokens[-1]
+                    output_tokens[-1] = _Token(
+                        raw_text=prev_tok.raw_text + last_ins_punct,
+                        norm=prev_tok.norm,
+                        is_word=True,
+                        trailing_punct=last_ins_punct,
+                    )
             for j in range(j1, j2):
                 output_tokens.extend(clean_after_word.get(j, []))
 
@@ -383,6 +393,19 @@ def enforce_verbatim_guardrail(raw_text: str, cleaned_text: str) -> GuardrailRes
                 output_tokens.extend(raw_words[i1:i2])
             else:
                 content_deletes_used += non_filler_count
+
+    # Restore initial capitalization if raw text started capitalized and leading words were dropped.
+    if raw_words and raw_words[0].raw_text[:1].isupper():
+        for idx, tok in enumerate(output_tokens):
+            if tok.is_word:
+                if tok.raw_text[:1].islower():
+                    output_tokens[idx] = _Token(
+                        raw_text=tok.raw_text[:1].upper() + tok.raw_text[1:],
+                        norm=tok.norm,
+                        is_word=True,
+                        trailing_punct=tok.trailing_punct,
+                    )
+                break
 
     final_text = _render_tokens(output_tokens)
     if not final_text:
