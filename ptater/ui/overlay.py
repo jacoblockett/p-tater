@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import math
 from pathlib import Path
 
@@ -475,6 +476,20 @@ class FloatingOverlay(QWidget):
             SWP_NOACTIVATE = 0x0010
             SWP_FRAMECHANGED = 0x0020
             user32 = ctypes.windll.user32
+            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
             style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
             if self._focusable:
                 new_style = (style & ~WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW
@@ -483,7 +498,7 @@ class FloatingOverlay(QWidget):
             if new_style != style:
                 user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style)
                 user32.SetWindowPos(
-                    hwnd, 0, 0, 0, 0, 0,
+                    hwnd, None, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 )
         except Exception:

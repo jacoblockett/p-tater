@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import sys
@@ -14,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater.audio import AudioRecorder
 from ptater.cleaner import PurposeBuiltCleaner
-from ptater.config import AppConfig, load_config, save_config
+from ptater.config import AppConfig, get_app_data_dir, load_config, save_config
 from ptater.hotkey import GlobalHotkeyListener
 from ptater.storage import HistoryStore
 from ptater.targeting import (
@@ -31,6 +33,28 @@ from ptater.transcriber import StreamingSession, WhisperEngine
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
+
+
+_LOG = logging.getLogger("ptater")
+
+
+def _configure_logging() -> None:
+    if _LOG.handlers:
+        return
+    log_path = get_app_data_dir() / "ptater.log"
+    handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    _LOG.addHandler(handler)
+    _LOG.setLevel(logging.INFO)
+
+
+def _is_non_editable_explorer(target: TargetSnapshot | None) -> bool:
+    if target is None:
+        return False
+    return (
+        target.process_name.lower() == "explorer.exe"
+        and target.control_type not in ("Edit", "Document", "ComboBox")
+    )
 
 
 def _project_root() -> Path:
@@ -237,35 +261,34 @@ class PTaterApp(QObject):
             self._stop_dictation()
 
     def _start_dictation(self) -> None:
-        self._pending_delivery = None
-        self._start_target = capture_focused_target()
-        monitor_rect = (
-            self._start_target.monitor_work_rect
-            if self._start_target and self._start_target.monitor_work_rect
-            else get_cursor_monitor_work_rect()
-        )
-
-        self._recorder = AudioRecorder(
-            device=self._config.input_device,
-            on_level=self._sig_audio_level.emit,
-        )
-        self._session = StreamingSession(
-            recorder=self._recorder,
-            engine=self._whisper,
-            on_partial=self._sig_partial_text.emit,
-        )
         try:
+            self._pending_delivery = None
+            self._start_target = capture_focused_target()
+            monitor_rect = (
+                self._start_target.monitor_work_rect
+                if self._start_target and self._start_target.monitor_work_rect
+                else get_cursor_monitor_work_rect()
+            )
+
+            self._recorder = AudioRecorder(
+                device=self._config.input_device,
+                on_level=self._sig_audio_level.emit,
+            )
+            self._session = StreamingSession(
+                recorder=self._recorder,
+                engine=self._whisper,
+                on_partial=self._sig_partial_text.emit,
+            )
             self._recorder.start()
+            self._session.start()
+            self._state = "listening"
+            self._update_tray_visuals()
+            self._overlay.show_listening(monitor_rect=monitor_rect, saved_pos=self._config.overlay_pos)
         except Exception as exc:
+            _LOG.exception("Failed to start dictation")
             self._state = "idle"
             self._update_tray_visuals()
-            self._overlay.show_status_flash(f"Mic error: {exc}", duration_ms=2200)
-            return
-
-        self._session.start()
-        self._state = "listening"
-        self._update_tray_visuals()
-        self._overlay.show_listening(monitor_rect=monitor_rect, saved_pos=self._config.overlay_pos)
+            self._overlay.show_status_flash(f"Start error: {exc}", duration_ms=2400)
 
     def _stop_dictation(self) -> None:
         if self._state != "listening" or self._session is None:
@@ -340,80 +363,97 @@ class PTaterApp(QObject):
             self._overlay.show_status_flash("No speech detected", duration_ms=1100)
             return
 
-        current_target = capture_focused_target()
-        start_target = self._start_target
+        try:
+            current_target = capture_focused_target()
+            start_target = self._start_target
 
-        target_app = start_target.app_name if start_target else (current_target.app_name if current_target else "")
-        target_label = start_target.display_label if start_target else (current_target.display_label if current_target else "Unknown")
-        self._store.add_entry(
-            duration_s=duration_s,
-            target_app=target_app,
-            target_label=target_label,
-            mode=mode,
-            raw_text=raw_text,
-            cleaned_text=final_text,
-            guardrail_notes=guardrail_notes,
-        )
-        if self._history_dialog and self._history_dialog.isVisible():
-            self._history_dialog.reload()
+            target_app = start_target.app_name if start_target else (current_target.app_name if current_target else "")
+            target_label = start_target.display_label if start_target else (current_target.display_label if current_target else "Unknown")
+            self._store.add_entry(
+                duration_s=duration_s,
+                target_app=target_app,
+                target_label=target_label,
+                mode=mode,
+                raw_text=raw_text,
+                cleaned_text=final_text,
+                guardrail_notes=guardrail_notes,
+            )
+            if self._history_dialog and self._history_dialog.isVisible():
+                self._history_dialog.reload()
 
-        if start_target is None:
-            if current_target is not None and paste_text_preserving_clipboard(final_text):
-                self._overlay.show_status_flash(f"Pasted to {current_target.display_label}")
-            else:
-                write_clipboard_text(final_text)
-                self._overlay.show_status_flash("Copied to clipboard")
-            return
+            if start_target is None:
+                if (
+                    current_target is not None
+                    and not _is_non_editable_explorer(current_target)
+                    and paste_text_preserving_clipboard(final_text)
+                ):
+                    self._overlay.show_status_flash(f"Pasted to {current_target.display_label}")
+                else:
+                    write_clipboard_text(final_text)
+                    self._overlay.show_status_flash("Copied to clipboard")
+                return
 
-        if is_same_target(start_target, current_target):
-            if paste_text_preserving_clipboard(final_text):
-                self._overlay.show_status_flash(f"Pasted to {start_target.display_label}")
-            else:
-                write_clipboard_text(final_text)
-                self._overlay.show_status_flash("Paste blocked; copied to clipboard", duration_ms=1800)
-            return
+            if is_same_target(start_target, current_target) and not _is_non_editable_explorer(start_target):
+                if paste_text_preserving_clipboard(final_text):
+                    self._overlay.show_status_flash(f"Pasted to {start_target.display_label}")
+                else:
+                    write_clipboard_text(final_text)
+                    self._overlay.show_status_flash("Paste blocked; copied to clipboard", duration_ms=1800)
+                return
 
-        orig_alive = is_target_alive(start_target)
-        curr_label = current_target.display_label if current_target else "Current Window"
-        self._pending_delivery = (final_text, start_target, current_target)
-        self._overlay.show_confirm_delivery(
-            final_text=final_text,
-            original_label=start_target.display_label,
-            original_alive=orig_alive,
-            current_label=curr_label,
-        )
+            orig_alive = is_target_alive(start_target)
+            curr_label = current_target.display_label if current_target else "Current Window"
+            self._pending_delivery = (final_text, start_target, current_target)
+            self._overlay.show_confirm_delivery(
+                final_text=final_text,
+                original_label=start_target.display_label,
+                original_alive=orig_alive,
+                current_label=curr_label,
+            )
+        except Exception as exc:
+            _LOG.exception("Failed during _on_finalize_done")
+            write_clipboard_text(final_text)
+            self._overlay.show_status_flash(f"Copied (delivery error: {str(exc)[:32]})", duration_ms=2400)
 
     def _deliver_to_original(self) -> None:
         if not self._pending_delivery:
             return
         text, orig_target, _ = self._pending_delivery
         self._pending_delivery = None
-        if orig_target and refocus_target(orig_target) and paste_text_preserving_clipboard(text):
-            self._overlay.show_status_flash(f"Pasted to {orig_target.display_label}")
-        else:
+        try:
+            if orig_target and refocus_target(orig_target) and paste_text_preserving_clipboard(text):
+                self._overlay.show_status_flash(f"Pasted to {orig_target.display_label}")
+            else:
+                write_clipboard_text(text)
+                self._overlay.show_status_flash("Original unavailable; copied to clipboard", duration_ms=1800)
+        except Exception:
+            _LOG.exception("Failed during _deliver_to_original")
             write_clipboard_text(text)
-            self._overlay.show_status_flash("Original unavailable; copied to clipboard", duration_ms=1800)
+            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1800)
 
     def _deliver_to_current(self) -> None:
         if not self._pending_delivery:
             return
         text, _, saved_curr = self._pending_delivery
         self._pending_delivery = None
+        try:
+            target = saved_curr
+            if target is None or not is_target_alive(target):
+                live_curr = capture_focused_target()
+                if live_curr and int(live_curr.hwnd) != int(self._overlay.winId()):
+                    target = live_curr
 
-        # Because confirm mode allows focus so Ctrl+C works, refocus saved_curr before pasting.
-        target = saved_curr
-        if target is None or not is_target_alive(target):
-            live_curr = capture_focused_target()
-            if live_curr and int(live_curr.hwnd) != int(self._overlay.winId()):
-                target = live_curr
-
-        if target and refocus_target(target) and paste_text_preserving_clipboard(text):
-            self._overlay.show_status_flash(f"Pasted to {target.display_label}")
-        elif paste_text_preserving_clipboard(text):
-            self._overlay.show_status_flash("Pasted to active input")
-        else:
+            if target and refocus_target(target) and paste_text_preserving_clipboard(text):
+                self._overlay.show_status_flash(f"Pasted to {target.display_label}")
+            elif paste_text_preserving_clipboard(text):
+                self._overlay.show_status_flash("Pasted to active input")
+            else:
+                write_clipboard_text(text)
+                self._overlay.show_status_flash("Copied to clipboard")
+        except Exception:
+            _LOG.exception("Failed during _deliver_to_current")
             write_clipboard_text(text)
-            self._overlay.show_status_flash("Copied to clipboard")
+            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1800)
 
     def _copy_pending(self) -> None:
         if not self._pending_delivery:
@@ -490,9 +530,15 @@ def _acquire_single_instance_mutex() -> int | None:
     if os.name != "nt":
         return 1
     import ctypes
+    from ctypes import wintypes
 
     ERROR_ALREADY_EXISTS = 183
     kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
     handle = kernel32.CreateMutexW(None, True, "Local\\PTaterDictationSingleInstance")
     if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         kernel32.CloseHandle(handle)
@@ -502,6 +548,7 @@ def _acquire_single_instance_mutex() -> int | None:
 
 def run_tray_app() -> int:
     os.environ["PYTHONNOUSERSITE"] = "1"
+    _configure_logging()
     mutex_handle = _acquire_single_instance_mutex()
     if mutex_handle is None:
         return 0
