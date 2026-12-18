@@ -34,12 +34,12 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
+    QRegion,
     QShortcut,
     QTextCursor,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
@@ -450,6 +450,9 @@ class _OrbWindow(QWidget):
             )
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        else:
+            self.setAutoFillBackground(False)
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
         self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
 
@@ -1094,6 +1097,8 @@ class _StreamTransitionOverlay(QWidget):
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         else:
+            self.setAutoFillBackground(False)
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._mode = ""
@@ -1366,6 +1371,9 @@ class _StreamWindow(QWidget):
             )
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        else:
+            self.setAutoFillBackground(False)
+            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
         self._state = "hidden"
         self._expanded = False
@@ -1378,7 +1386,6 @@ class _StreamWindow(QWidget):
         self._orb_center = (960, 44)
         self._hiding_after_fade = False
         self._fade_opacity = 1.0
-        self._opacity_effect: QGraphicsOpacityEffect | None = None
 
         self._size_anim = QVariantAnimation(self)
         self._size_anim.setDuration(190)
@@ -1404,6 +1411,9 @@ class _StreamWindow(QWidget):
     def _build_ui(self) -> None:
         self.setStyleSheet(
             f"""
+            QWidget#StreamPanel {{
+                background: transparent;
+            }}
             QPlainTextEdit {{
                 background: transparent;
                 color: {TEXT_PRIMARY};
@@ -1423,6 +1433,8 @@ class _StreamWindow(QWidget):
 
         # Compact single-line stream view
         self._compact_panel = QWidget(self)
+        self._compact_panel.setObjectName("StreamPanel")
+        self._compact_panel.setAutoFillBackground(False)
         self._compact_panel.setCursor(Qt.CursorShape.PointingHandCursor)
         compact_row = QHBoxLayout(self._compact_panel)
         compact_row.setContentsMargins(0, 0, 0, 0)
@@ -1437,6 +1449,8 @@ class _StreamWindow(QWidget):
 
         # Expanded full raw transcript view
         self._expanded_panel = QWidget(self)
+        self._expanded_panel.setObjectName("StreamPanel")
+        self._expanded_panel.setAutoFillBackground(False)
         exp_layout = QVBoxLayout(self._expanded_panel)
         exp_layout.setContentsMargins(0, 4, 0, 2)
         exp_layout.setSpacing(8)
@@ -1479,6 +1493,8 @@ class _StreamWindow(QWidget):
 
         # Confirm delivery view
         self._confirm_panel = QWidget(self)
+        self._confirm_panel.setObjectName("StreamPanel")
+        self._confirm_panel.setAutoFillBackground(False)
         conf_layout = QVBoxLayout(self._confirm_panel)
         conf_layout.setContentsMargins(0, 4, 0, 4)
         conf_layout.setSpacing(8)
@@ -1669,24 +1685,10 @@ class _StreamWindow(QWidget):
     def _set_fade_opacity(self, alpha: float) -> None:
         clamped = max(0.0, min(1.0, float(alpha)))
         self._fade_opacity = clamped
-        if self._host is None:
-            self.setWindowOpacity(clamped)
-            return
-        if self._state in ("confirm", "flash"):
-            if self.graphicsEffect() is not None:
-                self.setGraphicsEffect(None)
-                self._opacity_effect = None
+        if self._host is not None:
             self._host.setWindowOpacity(clamped)
-            return
-        if clamped >= 0.995:
-            if self.graphicsEffect() is not None:
-                self.setGraphicsEffect(None)
-                self._opacity_effect = None
-            return
-        if self._opacity_effect is None:
-            self._opacity_effect = QGraphicsOpacityEffect(self)
-            self.setGraphicsEffect(self._opacity_effect)
-        self._opacity_effect.setOpacity(clamped)
+        else:
+            self.setWindowOpacity(clamped)
 
     def _on_fade_step(self, val) -> None:
         self._set_fade_opacity(float(val))
@@ -1710,6 +1712,18 @@ class _StreamWindow(QWidget):
         self._set_exact_content_size(self.COMPACT_W, self.COMPACT_H)
         self._position_beside_orb()
 
+    def grab_transparent(self) -> QPixmap:
+        """Render this widget onto a transparent DPR-scaled pixmap without QPalette background fill."""
+        dpr = self.devicePixelRatioF() or 1.0
+        pix = QPixmap(
+            max(1, int(round(self.width() * dpr))),
+            max(1, int(round(self.height() * dpr))),
+        )
+        pix.setDevicePixelRatio(dpr)
+        pix.fill(Qt.GlobalColor.transparent)
+        self.render(pix, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+        return pix
+
     def prepare_compact_snapshot(self, orb_cx: int, orb_cy: int) -> QPixmap:
         """Lay out compact live capsule off-screen cleanly and return a high-DPI snapshot."""
         self._size_anim.stop()
@@ -1722,7 +1736,7 @@ class _StreamWindow(QWidget):
         self._position_beside_orb()
         if self.layout() is not None:
             self.layout().activate()
-        return self.grab()
+        return self.grab_transparent()
 
     def _fade_in(self) -> None:
         self._hiding_after_fade = False
@@ -1753,9 +1767,7 @@ class _StreamWindow(QWidget):
         if self._hiding_after_fade:
             self._hiding_after_fade = False
             self.hide()
-            if self._host is not None:
-                self._host.setWindowOpacity(1.0)
-            self._set_fade_opacity(1.0)
+        self._set_fade_opacity(1.0)
 
     def _on_size_anim_step(self, val) -> None:
         t = float(val)
@@ -2213,7 +2225,7 @@ class FloatingOverlay(QObject):
                 return
 
             start_tl = self._stream.global_pos()
-            pixmap = self._stream.grab()
+            pixmap = self._stream.grab_transparent()
             self._stream.collapse_silent()
             self._stream.hide()
             self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=220, easing=QEasingCurve.Type.InOutCubic)

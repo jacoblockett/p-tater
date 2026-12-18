@@ -635,3 +635,32 @@ def test_toggle_live_button_collapses_satellite_menu_immediately():
         assert orb._retract_lock_until > 0.0
     finally:
         ov.close()
+
+
+def test_stream_transparent_snapshots_have_zero_background_fill():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        ov.update_live_transcript("Checking snapshot transparency", "Checking snapshot transparency")
+        for _ in range(15):
+            app.processEvents()
+            time.sleep(0.01)
+
+        def assert_transparent_corners(pix):
+            img = pix.toImage()
+            w, h = img.width(), img.height()
+            for x, y in ((1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)):
+                assert img.pixelColor(x, y).alpha() == 0, f"non-transparent corner {(x, y)}: {img.pixelColor(x, y).getRgb()}"
+            assert img.pixelColor(w // 2, h // 2).alpha() == 255
+
+        assert_transparent_corners(ov._stream.grab_transparent())
+        assert_transparent_corners(ov._stream.prepare_compact_snapshot(960, 44))
+
+        ov._stream.expand_drawer()
+        ov._stream._size_anim.stop()
+        ov._stream._on_size_anim_finished()
+        app.processEvents()
+        assert_transparent_corners(ov._stream.grab_transparent())
+    finally:
+        ov.close()
