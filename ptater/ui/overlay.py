@@ -38,6 +38,7 @@ from PySide6.QtGui import (
     QShortcut,
     QTextCursor,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -125,7 +126,7 @@ class _SpectrumNormalizer:
 
     def reset(self) -> None:
         self._floors: list[float] | None = None
-        self._peak = 0.014
+        self._peak = 0.006
 
     def update(self, bands: list[float]) -> tuple[list[float], float]:
         if not bands:
@@ -142,22 +143,22 @@ class _SpectrumNormalizer:
                 fl = self._floors[i]
                 if v < fl:
                     self._floors[i] = (fl * 0.75) + (v * 0.25)
-                elif v < (fl * 1.45 + 0.0005):
+                elif v < (fl * 1.35 + 0.0003):
                     self._floors[i] = (fl * 0.988) + (v * 0.012)
 
         excess = [
-            max(0.0, vals[i] - (self._floors[i] * 1.45 + 0.00035))
+            max(0.0, vals[i] - (self._floors[i] * 1.28 + 0.00018))
             for i in range(self._num_bands)
         ]
         cur_max = max(excess) if excess else 0.0
         if cur_max > self._peak:
-            self._peak = (self._peak * 0.82) + (cur_max * 0.18)
+            self._peak = (self._peak * 0.80) + (cur_max * 0.20)
         else:
-            self._peak = max(0.008, self._peak * 0.993)
+            self._peak = max(0.0035, self._peak * 0.993)
 
-        denom = max(0.008, self._peak * 1.15)
+        denom = max(0.0035, self._peak * 0.95)
         norm_bands = [
-            min(1.0, (e / denom) ** 0.72) if e > 0.0 else 0.0
+            math.tanh(1.65 * ((e / denom) ** 0.65)) if e > 0.0 else 0.0
             for e in excess
         ]
         energy = min(1.0, max(norm_bands) if norm_bands else 0.0)
@@ -606,9 +607,16 @@ class _OrbWindow(QWidget):
         self.setMouseTracking(True)
         self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
 
+        self._svg_renderer: QSvgRenderer | None = None
         self._pixmap: QPixmap | None = None
-        if icon_path and icon_path.is_file():
-            self._pixmap = QPixmap(str(icon_path))
+        if icon_path is not None:
+            svg_candidate = icon_path.with_suffix(".svg")
+            if svg_candidate.is_file():
+                renderer = QSvgRenderer(str(svg_candidate))
+                if renderer.isValid():
+                    self._svg_renderer = renderer
+            if icon_path.is_file():
+                self._pixmap = QPixmap(str(icon_path))
 
         self._normalizer = _WireLevelNormalizer()
         self._spec_norm = _SpectrumNormalizer(32)
@@ -619,6 +627,7 @@ class _OrbWindow(QWidget):
         self._target_energy = 0.0
         self._energy = 0.0
         self._phase = 0.0
+        self._spin_angle = 0.0
 
         self._hovered = False
         self._sat_progress = 0.0
@@ -685,6 +694,7 @@ class _OrbWindow(QWidget):
         self._smooth_bands = [0.0] * 32
         self._target_energy = 0.0
         self._energy = 0.0
+        self._spin_angle = 0.0
         self._hovered = False
         self._sat_progress = 0.0
         self._tip_text = ""
@@ -742,6 +752,7 @@ class _OrbWindow(QWidget):
         if self._energy < 0.003 and self._target_energy <= 0.001:
             self._energy = 0.0
         self._phase += 0.16 + self._energy * 0.22
+        self._spin_angle = (self._spin_angle + 0.014 + self._energy * 0.018) % math.tau
         self.update()
 
     def _on_tip_anim_step(self, value) -> None:
@@ -924,16 +935,17 @@ class _OrbWindow(QWidget):
             painter.setBrush(QColor(0, 0, 0, alpha))
             painter.drawEllipse(QRectF(cx - sr, cy - sr + dy, sr * 2.0, sr * 2.0))
 
-        # Build continuous closed voice-frequency wire path as the icon's own border
+        # Build continuous closed voice-frequency wire path folded symmetrically and spinning smoothly
         pts = 64
-        raw_ring = [self._smooth_bands[k if k < 32 else (63 - k)] for k in range(pts)]
+        b16 = [max(self._smooth_bands[2 * i], self._smooth_bands[2 * i + 1]) for i in range(16)]
+        ring16 = b16 + list(reversed(b16)) + b16 + list(reversed(b16))
         ring_pts: list[QPointF] = []
         for k in range(pts):
-            theta = (k / float(pts)) * math.tau
+            theta = (k / float(pts)) * math.tau + self._spin_angle
             env = (
-                0.22 * raw_ring[(k - 1) % pts]
-                + 0.56 * raw_ring[k]
-                + 0.22 * raw_ring[(k + 1) % pts]
+                0.22 * ring16[(k - 1) % pts]
+                + 0.56 * ring16[k]
+                + 0.22 * ring16[(k + 1) % pts]
             )
             if env <= 0.0:
                 disp = 0.0
@@ -942,7 +954,7 @@ class _OrbWindow(QWidget):
                     math.sin(self._phase * 2.2 + k * 0.45) * 0.65
                     + math.cos(self._phase * 3.3 - k * 0.75) * 0.35
                 )
-                disp = max(-2.2, min(8.0, env * (3.0 + 5.0 * wave)))
+                disp = max(-2.4, min(7.5, env * (2.6 + 4.9 * wave)))
             rad = r + disp
             ring_pts.append(QPointF(cx + rad * math.cos(theta), cy + rad * math.sin(theta)))
 
@@ -965,7 +977,12 @@ class _OrbWindow(QWidget):
         painter.setBrush(QColor(BG_SURFACE))
         painter.drawPath(wire_path)
 
-        if self._pixmap is not None:
+        if self._svg_renderer is not None:
+            painter.save()
+            painter.setClipPath(wire_path)
+            self._svg_renderer.render(painter, QRectF(cx - 19.0, cy - 19.0, 38.0, 38.0))
+            painter.restore()
+        elif self._pixmap is not None:
             ir = self.ICON_RADIUS
             clip = QPainterPath()
             clip.addEllipse(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0))
@@ -1131,6 +1148,8 @@ class _StreamWindow(QWidget):
 
         self._state = "hidden"
         self._expanded = False
+        self._follow_raw_bottom = True
+        self._updating_raw_scroll = False
         self._last_raw_text = ""
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._orb_center = (960, 44)
@@ -1215,6 +1234,7 @@ class _StreamWindow(QWidget):
         self._raw_drawer.setReadOnly(True)
         self._raw_drawer.setFont(_clean_font(10.0))
         self._raw_drawer.setPlaceholderText("Live raw speech...")
+        self._raw_drawer.verticalScrollBar().valueChanged.connect(self._on_raw_scroll_changed)
         exp_layout.addWidget(self._raw_drawer, 1)
 
         exp_layout.addWidget(_HairlineDivider(self._expanded_panel))
@@ -1403,19 +1423,42 @@ class _StreamWindow(QWidget):
         self._set_exact_content_size(cur_w, cur_h)
         self._position_beside_orb()
 
+    def _on_raw_scroll_changed(self, value: int) -> None:
+        if (
+            self._updating_raw_scroll
+            or not self._expanded
+            or self._size_anim.state() == QVariantAnimation.State.Running
+        ):
+            return
+        sb = self._raw_drawer.verticalScrollBar()
+        self._follow_raw_bottom = value >= max(0, sb.maximum() - 4)
+
+    def _snap_raw_to_bottom(self) -> None:
+        self._updating_raw_scroll = True
+        try:
+            sb = self._raw_drawer.verticalScrollBar()
+            sb.setValue(sb.maximum())
+        finally:
+            self._updating_raw_scroll = False
+
     def _on_size_anim_finished(self) -> None:
         self._set_exact_content_size(self._anim_to[0], self._anim_to[1])
         self._position_beside_orb()
         if self._state == "listening":
             self._compact_panel.setVisible(not self._expanded)
             self._expanded_panel.setVisible(self._expanded)
+            if self._expanded and self._follow_raw_bottom:
+                self._snap_raw_to_bottom()
 
     def expand_drawer(self) -> None:
         if self._state != "listening" or self._expanded:
             return
+        self._follow_raw_bottom = True
         self._expanded = True
         self._compact_panel.setVisible(False)
         self._expanded_panel.setVisible(True)
+        self._snap_raw_to_bottom()
+        QTimer.singleShot(0, self._snap_raw_to_bottom)
         self._size_anim.stop()
         self._anim_from = self.visible_content_size()
         self._anim_to = (self.EXPANDED_W, self.EXPANDED_H)
@@ -1428,6 +1471,7 @@ class _StreamWindow(QWidget):
         if self._state != "listening" or not self._expanded:
             return
         self._expanded = False
+        self._follow_raw_bottom = True
         self._expanded_panel.setVisible(False)
         self._compact_panel.setVisible(True)
         self._size_anim.stop()
@@ -1453,6 +1497,7 @@ class _StreamWindow(QWidget):
         self._set_focusable(False)
         self._state = "listening"
         self._expanded = False
+        self._follow_raw_bottom = True
         self._last_raw_text = ""
         self._avail_geo = avail_geo
         self._orb_center = (orb_cx, orb_cy)
@@ -1485,28 +1530,30 @@ class _StreamWindow(QWidget):
 
         sb = self._raw_drawer.verticalScrollBar()
         prev_val = sb.value()
-        prev_max = sb.maximum()
-        follow_bottom = (not sb.isSliderDown()) and ((prev_max <= 0) or ((prev_max - prev_val) <= 4))
 
         cursor = self._raw_drawer.textCursor()
         has_sel = cursor.hasSelection()
         sel_anchor = cursor.anchor()
         sel_pos = cursor.position()
 
-        self._last_raw_text = full_raw
-        self._raw_drawer.setPlainText(full_raw)
+        self._updating_raw_scroll = True
+        try:
+            self._last_raw_text = full_raw
+            self._raw_drawer.setPlainText(full_raw)
 
-        if has_sel:
-            new_len = len(full_raw)
-            c = self._raw_drawer.textCursor()
-            c.setPosition(min(sel_anchor, new_len))
-            c.setPosition(min(sel_pos, new_len), QTextCursor.MoveMode.KeepAnchor)
-            self._raw_drawer.setTextCursor(c)
+            if has_sel:
+                new_len = len(full_raw)
+                c = self._raw_drawer.textCursor()
+                c.setPosition(min(sel_anchor, new_len))
+                c.setPosition(min(sel_pos, new_len), QTextCursor.MoveMode.KeepAnchor)
+                self._raw_drawer.setTextCursor(c)
 
-        if follow_bottom:
-            sb.setValue(sb.maximum())
-        else:
-            sb.setValue(min(prev_val, sb.maximum()))
+            if self._follow_raw_bottom:
+                sb.setValue(sb.maximum())
+            else:
+                sb.setValue(min(prev_val, sb.maximum()))
+        finally:
+            self._updating_raw_scroll = False
 
     def show_processing(self, label: str) -> None:
         self._size_anim.stop()
