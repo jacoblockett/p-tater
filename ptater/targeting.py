@@ -37,6 +37,8 @@ def _configure_win32_prototypes() -> None:
     user32.GetWindowTextW.restype = ctypes.c_int
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
     user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
     user32.AttachThreadInput.restype = wintypes.BOOL
     user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
@@ -131,6 +133,8 @@ class TargetSnapshot:
     runtime_id: tuple[int, ...] | None = None
     uia_element: object | None = None
     monitor_work_rect: tuple[int, int, int, int] | None = None
+    window_rect: tuple[int, int, int, int] | None = None
+    is_text_input: bool = False
 
     @property
     def display_label(self) -> str:
@@ -163,19 +167,99 @@ def is_same_target(a: TargetSnapshot | None, b: TargetSnapshot | None) -> bool:
     )
 
 
+def decide_delivery_action(
+    start: TargetSnapshot | None,
+    current: TargetSnapshot | None,
+    start_alive: bool,
+) -> str:
+    """Decide whether to paste into original, paste into current, or prompt the user.
+
+    Only real text-viable inputs are treated as valid paste targets or focus switches.
+    """
+    if start is not None and start.is_text_input:
+        if is_same_target(start, current):
+            return "paste_original"
+        if current is not None and current.is_text_input:
+            return "prompt_both" if start_alive else "prompt_closed_with_current"
+        return "paste_original" if start_alive else "prompt_copy_only"
+
+    if current is not None and current.is_text_input:
+        return "paste_current"
+    return "prompt_copy_only"
+
+
 _UIA_CONTROL_TYPE_NAMES: dict[int, str] = {
-    50004: "Edit",
-    50030: "Document",
-    50003: "ComboBox",
     50000: "Button",
+    50002: "CheckBox",
+    50003: "ComboBox",
+    50004: "Edit",
+    50005: "Hyperlink",
+    50006: "Image",
+    50007: "ListItem",
+    50011: "MenuItem",
+    50013: "RadioButton",
+    50014: "ScrollBar",
+    50016: "List",
+    50019: "TabItem",
     50020: "Text",
+    50023: "TreeItem",
+    50024: "ToolBar",
+    50025: "Custom",
+    50026: "Group",
+    50027: "Thumb",
+    50030: "Document",
     50032: "Window",
     50033: "Pane",
-    50016: "List",
-    50007: "ListItem",
-    50024: "ToolBar",
-    50019: "TabItem",
+    50034: "Header",
+    50035: "HeaderItem",
 }
+
+NON_TEXT_CONTROL_TYPES: frozenset[str] = frozenset(
+    {
+        "Button",
+        "CheckBox",
+        "Header",
+        "HeaderItem",
+        "Hyperlink",
+        "Image",
+        "List",
+        "ListItem",
+        "MenuItem",
+        "RadioButton",
+        "ScrollBar",
+        "TabItem",
+        "Thumb",
+        "ToolBar",
+        "TreeItem",
+    }
+)
+
+TERMINAL_PROCESSES: frozenset[str] = frozenset(
+    {
+        "windowsterminal.exe",
+        "wt.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "conhost.exe",
+        "mintty.exe",
+        "alacritty.exe",
+        "wezterm-gui.exe",
+    }
+)
+
+
+def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return physical (left, top, right, bottom) screen coordinates of hwnd."""
+    if not hwnd:
+        return None
+    try:
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    return None
 
 
 class _MONITORINFO(ctypes.Structure):
@@ -236,6 +320,7 @@ class _BoundedUIAWorker:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._uia_client = None
+        self._uia_mod = None
 
     def _ensure_started(self) -> None:
         with self._lock:
@@ -254,12 +339,14 @@ class _BoundedUIAWorker:
             except OSError:
                 pass
             uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            self._uia_mod = uia_mod
             self._uia_client = comtypes.client.CreateObject(
                 uia_mod.CUIAutomation,
                 interface=uia_mod.IUIAutomation,
             )
         except Exception:
             self._uia_client = None
+            self._uia_mod = None
 
         while True:
             task, done_evt, box = self._q.get()
@@ -325,6 +412,8 @@ def capture_focused_target() -> TargetSnapshot | None:
     app_name = friendly_app_name(process_name)
     window_title = _get_window_title(hwnd)
     monitor_rect = get_monitor_work_rect(hwnd)
+    window_rect = get_window_rect(hwnd)
+    is_terminal = process_name.lower() in TERMINAL_PROCESSES
 
     def _query_uia(uia):
         if uia is None:
@@ -336,6 +425,7 @@ def capture_focused_target() -> TargetSnapshot | None:
         cname = ""
         aid = ""
         rid = None
+        is_text = False
         try:
             ct_id = int(elem.CurrentControlType)
             ct = _UIA_CONTROL_TYPE_NAMES.get(ct_id, str(ct_id))
@@ -355,17 +445,49 @@ def capture_focused_target() -> TargetSnapshot | None:
                 rid = tuple(int(x) for x in raw_rid)
         except Exception:
             pass
-        return (ct, cname, aid, rid, elem)
+
+        uia_mod = _UIA_WORKER._uia_mod
+        if ct in NON_TEXT_CONTROL_TYPES:
+            is_text = False
+        elif is_terminal:
+            is_text = True
+        else:
+            has_text_pat = False
+            for pat_id in (10014, 10024):
+                try:
+                    if elem.GetCurrentPattern(pat_id) is not None:
+                        has_text_pat = True
+                        break
+                except Exception:
+                    pass
+
+            is_readonly = False
+            if uia_mod is not None:
+                try:
+                    val_unk = elem.GetCurrentPattern(10002)
+                    if val_unk is not None:
+                        val_pat = val_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
+                        is_readonly = bool(val_pat.CurrentIsReadOnly)
+                except Exception:
+                    pass
+
+            if ct in {"Edit", "Document", "ComboBox"}:
+                is_text = not is_readonly or has_text_pat
+            elif has_text_pat:
+                is_text = True
+
+        return (ct, cname, aid, rid, elem, is_text)
 
     uia_res = _UIA_WORKER.call(_query_uia, timeout_s=0.18)
     if uia_res:
-        control_type, control_name, automation_id, runtime_id, uia_element = uia_res
+        control_type, control_name, automation_id, runtime_id, uia_element, is_text_input = uia_res
     else:
         control_type = ""
         control_name = ""
         automation_id = ""
         runtime_id = None
         uia_element = None
+        is_text_input = is_terminal
 
     return TargetSnapshot(
         hwnd=hwnd,
@@ -378,7 +500,44 @@ def capture_focused_target() -> TargetSnapshot | None:
         runtime_id=runtime_id,
         uia_element=uia_element,
         monitor_work_rect=monitor_rect,
+        window_rect=window_rect,
+        is_text_input=is_text_input,
     )
+
+
+def read_char_before_caret(snapshot: TargetSnapshot | None = None) -> str:
+    """Return the single character immediately before the focused caret via bounded UIA TextPattern."""
+    def _query_char(uia) -> str:
+        uia_mod = _UIA_WORKER._uia_mod
+        if uia_mod is None:
+            return ""
+        elem = snapshot.uia_element if (snapshot and snapshot.uia_element is not None) else None
+        if elem is None and uia is not None:
+            elem = uia.GetFocusedElement()
+        if elem is None:
+            return ""
+        try:
+            pat_unk = elem.GetCurrentPattern(10014)
+            if pat_unk is None:
+                return ""
+            text_pat = pat_unk.QueryInterface(uia_mod.IUIAutomationTextPattern)
+            sel = text_pat.GetSelection()
+            if sel is None or int(sel.Length) <= 0:
+                return ""
+            first = sel.GetElement(0)
+            rng = first.Clone()
+            # Collapse range end to start so we only inspect immediately before the caret/selection.
+            rng.MoveEndpointByRange(1, first, 0)
+            moved = int(rng.MoveEndpointByUnit(0, 0, -1))
+            if moved < 0:
+                txt = str(rng.GetText(1) or "")
+                return txt[-1] if txt else ""
+        except Exception:
+            pass
+        return ""
+
+    res = _UIA_WORKER.call(_query_char, timeout_s=0.14)
+    return str(res or "")
 
 
 def is_target_alive(snapshot: TargetSnapshot | None) -> bool:
