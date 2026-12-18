@@ -180,7 +180,10 @@ class _ScrollingTickerWidget(QWidget):
         text_w = fm.horizontalAdvance(self._text)
         avail = max(10, self.width() - 8)
         self._target_scroll = max(0.0, float(text_w - avail))
-        if not self._glide_timer.isActive():
+        # Keep the newest rightmost word pinned in view immediately; glide only tiny increments.
+        if (self._target_scroll - self._current_scroll) > 36.0 or self._target_scroll == 0.0:
+            self._current_scroll = self._target_scroll
+        elif not self._glide_timer.isActive():
             self._glide_timer.start()
         self.update()
 
@@ -275,12 +278,17 @@ class _GlassSurface(QWidget):
             return
         radius = min(21.0, rect.height() / 2.0)
 
-        # Soft layered outer drop shadow
-        for expand, dy, alpha in ((10.0, 5.0, 20), (6.0, 3.0, 36), (3.0, 1.5, 52)):
+        # Soft continuous multi-pass outer shadow (no hard concentric bands)
+        steps = 8
+        for k in range(steps, 0, -1):
+            frac = k / float(steps)
+            expand = 11.0 * frac
+            dy = 4.0 * frac
+            alpha = int(18.0 * ((1.0 - frac * 0.85) ** 2))
             srect = rect.adjusted(-expand, -expand + dy, expand, expand + dy)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(0, 0, 0, alpha))
-            painter.drawRoundedRect(srect, radius + expand * 0.5, radius + expand * 0.5)
+            painter.drawRoundedRect(srect, radius + expand * 0.55, radius + expand * 0.55)
 
         # Frosted obsidian capsule fill
         painter.setPen(Qt.PenStyle.NoPen)
@@ -438,7 +446,7 @@ class FloatingOverlay(QWidget):
         self._ticker = _ScrollingTickerWidget(self._surface)
         top_row.addWidget(self._ticker, 1)
 
-        self._drawer_btn = QPushButton("⌄", self._surface)
+        self._drawer_btn = QPushButton("▾", self._surface)
         self._drawer_btn.setObjectName("GhostCircleBtn")
         self._drawer_btn.setFixedSize(26, 26)
         self._drawer_btn.setToolTip("Show full raw transcript")
@@ -634,7 +642,7 @@ class FloatingOverlay(QWidget):
 
     def _toggle_drawer(self) -> None:
         self._drawer_open = not self._drawer_open
-        self._drawer_btn.setText("⌃" if self._drawer_open else "⌄")
+        self._drawer_btn.setText("▴" if self._drawer_open else "▾")
         self._drawer_anim.stop()
         if self._drawer_open:
             self._drawer_wrap.setVisible(True)
@@ -716,7 +724,7 @@ class FloatingOverlay(QWidget):
         self._drawer_wrap.setMaximumHeight(0)
         self._drawer_wrap.setVisible(False)
         self._drawer_btn.setVisible(True)
-        self._drawer_btn.setText("⌄")
+        self._drawer_btn.setText("▾")
         self._stop_btn.setVisible(True)
         self._cancel_btn.setVisible(True)
         self._confirm_box.setVisible(False)

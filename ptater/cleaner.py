@@ -88,7 +88,7 @@ def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
         )
         if not keep_cap and nlp is not None:
             try:
-                doc = nlp(first_word)
+                doc = nlp(cleaned)
                 if len(doc) > 0 and doc[0].pos_ == "PROPN":
                     keep_cap = True
             except Exception:
@@ -224,13 +224,23 @@ class PurposeBuiltCleaner:
         stripped_ellipsis_indices: set[int] = set()
         n = len(tokens)
 
-        # Pass 1: Pure hesitation fillers ("um", "uh", "erm", "ooh", etc.) and Whisper pause ellipses.
+        # Pass 1: Pure hesitation fillers ("um", "uh", "erm", "ooh", etc.), Whisper pause ellipses,
+        # and fake mid-sentence periods before dangling prepositional/conjunction fragments.
         for i, tok in enumerate(tokens):
             if tok.lower_ in _HESITATION_FILLERS:
                 drop[i] = True
             elif tok.text in ("...", "…"):
                 drop[i] = True
                 stripped_ellipsis_indices.add(i)
+            elif tok.text == "." and 0 < i < n - 1:
+                nxt = tokens[i + 1]
+                if (
+                    nxt.idx not in pause_before_char
+                    and nxt.pos_ in {"ADP", "SCONJ", "CCONJ"}
+                    and nxt.sent.root.pos_ in {"ADP", "SCONJ", "CCONJ"}
+                ):
+                    drop[i] = True
+                    stripped_ellipsis_indices.add(i)
 
         # Pass 2: Discourse-filler "you know" and "I mean".
         for i in range(n - 1):
