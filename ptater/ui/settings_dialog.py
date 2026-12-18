@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 from pathlib import Path
 import sys
 import winreg
@@ -343,20 +345,67 @@ class _CleanComboBox(QComboBox):
         p.drawPath(path)
 
 
-def _key_name_from_qt_event(event) -> str | None:
-    """Resolve exact left/right Win32 key name from a Qt QKeyEvent."""
-    vk = int(event.nativeVirtualKey() or 0)
-    scan = int(event.nativeScanCode() or 0)
-    is_ext = bool(scan & 0x100)
-    if vk == 0x11:
-        return "rctrl" if is_ext else "lctrl"
-    if vk == 0x12:
-        return "ralt" if is_ext else "lalt"
-    if vk == 0x10:
-        return "rshift" if (scan & 0xFF) == 0x36 else "lshift"
+def _is_win_vk_down(vk: int) -> bool:
+    """Query Win32 asynchronous key state to distinguish left and right modifiers reliably."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
+    except Exception:
+        return False
+
+
+_PAIRED_MODIFIER_MAP: dict[int, tuple[str, int, str, int, bool]] = {
+    0x11: ("rctrl", 0xA3, "lctrl", 0xA2, True),
+    0x12: ("ralt", 0xA5, "lalt", 0xA4, True),
+    0x10: ("rshift", 0xA1, "lshift", 0xA0, False),
+}
+
+
+def _resolve_qt_key_press(
+    vk: int,
+    scan: int,
+    held_keys: list[str],
+    is_vk_down=_is_win_vk_down,
+) -> str | None:
+    """Resolve exact left/right key name on press using Win32 key state + scan code."""
+    pair = _PAIRED_MODIFIER_MAP.get(int(vk))
+    if pair is not None:
+        r_name, r_vk, l_name, l_vk, uses_ext_bit = pair
+        r_down = is_vk_down(r_vk)
+        l_down = is_vk_down(l_vk)
+        if r_down and (r_name not in held_keys or not l_down):
+            return r_name
+        if l_down:
+            return l_name
+        if uses_ext_bit:
+            return r_name if (scan & 0x100) else l_name
+        return r_name if (scan & 0xFF) == 0x36 else l_name
+
     if vk in (0x5B, 0x5C):
         return "rwin" if vk == 0x5C else "lwin"
     return vk_to_key_name(vk)
+
+
+def _resolve_qt_key_release(
+    vk: int,
+    scan: int,
+    held_keys: list[str],
+    is_vk_down=_is_win_vk_down,
+) -> str | None:
+    """Resolve exact left/right key name on release based on which side is no longer held."""
+    pair = _PAIRED_MODIFIER_MAP.get(int(vk))
+    if pair is not None:
+        r_name, r_vk, l_name, l_vk, _uses_ext = pair
+        if r_name in held_keys and not is_vk_down(r_vk):
+            return r_name
+        if l_name in held_keys and not is_vk_down(l_vk):
+            return l_name
+        if r_name in held_keys:
+            return r_name
+        if l_name in held_keys:
+            return l_name
+    return _resolve_qt_key_press(vk, scan, held_keys, is_vk_down=is_vk_down)
 
 
 class _HotkeyCaptureInput(QWidget):
@@ -488,7 +537,11 @@ class _HotkeyCaptureInput(QWidget):
             self.clearFocus()
             event.accept()
             return
-        name = _key_name_from_qt_event(event)
+        name = _resolve_qt_key_press(
+            int(event.nativeVirtualKey() or 0),
+            int(event.nativeScanCode() or 0),
+            self._held_keys,
+        )
         if name is not None:
             if not self._capturing:
                 self._begin_capture()
@@ -499,7 +552,11 @@ class _HotkeyCaptureInput(QWidget):
         if event.isAutoRepeat():
             event.accept()
             return
-        name = _key_name_from_qt_event(event)
+        name = _resolve_qt_key_release(
+            int(event.nativeVirtualKey() or 0),
+            int(event.nativeScanCode() or 0),
+            self._held_keys,
+        )
         if name is not None:
             self.handle_key_release(name)
         event.accept()
