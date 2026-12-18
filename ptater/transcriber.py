@@ -188,17 +188,24 @@ class WhisperEngine:
                 language="en",
                 beam_size=1 if fast_partial else 5,
                 word_timestamps=True,
-                vad_filter=not fast_partial,
-                vad_parameters={"min_silence_duration_ms": 450} if not fast_partial else None,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 350 if fast_partial else 450},
                 condition_on_previous_text=False,
                 initial_prompt=initial_prompt,
             )
 
             words: list[WordSpan] = []
             for seg in segments:
+                seg_text = str(getattr(seg, "text", "") or "")
                 no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
                 avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
-                if no_speech > 0.85 and avg_logprob < -1.0:
+                compression_ratio = float(getattr(seg, "compression_ratio", 0.0) or 0.0)
+                if is_silence_hallucination(
+                    seg_text,
+                    no_speech_prob=no_speech,
+                    avg_logprob=avg_logprob,
+                    compression_ratio=compression_ratio,
+                ):
                     continue
                 seg_words = getattr(seg, "words", None)
                 if seg_words:
@@ -225,10 +232,57 @@ class WhisperEngine:
             return words
 
 
+_SILENCE_HALLUCINATIONS = frozenset(
+    {
+        "thank you",
+        "thank you very much",
+        "thanks",
+        "thanks for watching",
+        "thank you for watching",
+        "thanks for listening",
+        "thank you for listening",
+        "see you next time",
+        "see you in the next video",
+        "bye",
+        "bye bye",
+        "goodbye",
+        "you",
+        "the end",
+        "subtitles by the amara org community",
+        "amara org",
+        "blank_audio",
+        "silence",
+    }
+)
+
+
+def is_silence_hallucination(
+    text: str,
+    *,
+    no_speech_prob: float = 0.0,
+    avg_logprob: float = 0.0,
+    compression_ratio: float = 0.0,
+) -> bool:
+    """Return True when a Whisper segment looks like a silence or low-confidence hallucination."""
+    norm = " ".join((text or "").split()).lower().strip(".,!?;:\"'()[]…- ")
+    if not norm:
+        return True
+    if no_speech_prob > 0.65:
+        return True
+    if no_speech_prob > 0.45 and avg_logprob < -0.75:
+        return True
+    if compression_ratio > 2.4:
+        return True
+    if norm in _SILENCE_HALLUCINATIONS and (no_speech_prob > 0.35 or avg_logprob < -0.75):
+        return True
+    return False
+
+
 class StreamingSession:
     """Chunks an open recording stream in real time so recordings have no duration limit."""
 
-    SILENCE_RMS_THRESHOLD = 0.009
+    SILENCE_RMS_THRESHOLD = 0.020
+    NOISE_FLOOR_MULTIPLIER = 2.4
     SEAL_AFTER_SILENCE_S = 2.5
     MAX_ACTIVE_CHUNK_S = 24.0
     PARTIAL_INTERVAL_S = 0.55
@@ -312,6 +366,8 @@ class StreamingSession:
                 pass
 
     def _loop(self) -> None:
+        noise_samples: list[float] = []
+        noise_floor = 0.0
         while not self._stop_event.is_set():
             time.sleep(0.08)
             if self._stop_event.is_set():
@@ -319,7 +375,13 @@ class StreamingSession:
 
             now = time.monotonic()
             rms = self._recorder.get_recent_rms(int(SAMPLE_RATE * 0.16))
-            if rms >= self.SILENCE_RMS_THRESHOLD:
+            if len(noise_samples) < 3:
+                noise_samples.append(min(rms, 0.030))
+                noise_floor = sum(noise_samples) / len(noise_samples)
+            threshold = max(self.SILENCE_RMS_THRESHOLD, noise_floor * self.NOISE_FLOOR_MULTIPLIER)
+            if rms < threshold:
+                noise_floor = (noise_floor * 0.92) + (rms * 0.08)
+            else:
                 self._speech_detected_in_active = True
                 self._last_speech_ts = now
 
