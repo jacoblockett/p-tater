@@ -218,3 +218,114 @@ def test_linux_shell_scripts_use_lf_only():
         raw = (repo_root / rel).read_bytes()
         assert b"\r" not in raw, f"CR byte found in {rel}"
         assert raw.startswith(b"#!/usr/bin/env bash\n")
+
+
+def test_wayland_paste_cmds_ordering_and_runtime_fallback():
+    tools = {"ydotool", "wtype", "xdotool"}
+    cmds = platform_linux.build_paste_cmds(
+        "wayland",
+        is_terminal=False,
+        which_fn=lambda n: n if n in tools else None,
+        env={"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"},
+    )
+    assert [c[0] for c in cmds] == ["ydotool", "wtype", "xdotool"]
+
+    ran: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        ran.append(list(cmd))
+        return SimpleNamespace(returncode=1 if cmd[0] == "ydotool" else 0)
+
+    ok = platform_linux.paste_text_preserving_clipboard(
+        "hello",
+        is_terminal=False,
+        read_clip_fn=lambda: "old",
+        write_clip_fn=lambda _val: True,
+        run_fn=fake_run,
+        which_fn=lambda n: n if n in tools else None,
+        env={"XDG_SESSION_TYPE": "wayland"},
+        sleep_fn=lambda _s: None,
+    )
+    assert ok is True
+    assert [c[0] for c in ran] == ["ydotool", "wtype"]
+
+
+def test_linux_cuda_preload_loads_bundled_shared_libs(monkeypatch, tmp_path):
+    from ptater import cuda_env
+
+    cublas_dir = tmp_path / "nvidia" / "cublas" / "lib"
+    cublas_dir.mkdir(parents=True)
+    lib_file = cublas_dir / "libcublas.so.12"
+    lib_file.write_bytes(b"")
+
+    loaded_calls: list[tuple[str, int]] = []
+
+    def fake_cdll(path_str: str, mode: int = 0):
+        loaded_calls.append((path_str, mode))
+        return SimpleNamespace(path=path_str, mode=mode)
+
+    monkeypatch.setattr(cuda_env, "_CONFIGURED", False)
+    monkeypatch.setattr(cuda_env, "_DLL_HANDLES", [])
+    monkeypatch.setattr(cuda_env, "_candidate_site_packages", lambda: [tmp_path])
+    monkeypatch.setattr(cuda_env.sys, "platform", "linux", raising=False)
+    monkeypatch.setattr(cuda_env.ctypes, "CDLL", fake_cdll)
+
+    loaded = cuda_env.configure_cuda_dlls()
+    assert loaded == [lib_file]
+    assert len(loaded_calls) == 1
+    assert loaded_calls[0][0] == str(lib_file)
+    assert loaded_calls[0][1] == getattr(cuda_env.ctypes, "RTLD_GLOBAL", 0x100)
+
+
+def test_linux_evdev_loop_survives_blocking_io_error(monkeypatch):
+    import select
+    import sys
+    from ptater.hotkey import GlobalHotkeyListener
+
+    triggered: list[int] = []
+    listener = GlobalHotkeyListener("double_tap", "rctrl", 380, on_trigger=lambda: triggered.append(1))
+
+    poll_step = {"count": 0}
+    closed = {"flag": False}
+
+    class FakeDev:
+        name = "USB Keyboard"
+
+        def capabilities(self, verbose=False):
+            del verbose
+            return {1: [29, 97, 30]}
+
+        def read(self):
+            poll_step["count"] += 1
+            step = poll_step["count"]
+            if step == 1:
+                raise BlockingIOError("EAGAIN")
+            if step == 2:
+                return [
+                    SimpleNamespace(type=1, code=97, value=1),
+                    SimpleNamespace(type=1, code=97, value=0),
+                ]
+            if step == 3:
+                return [
+                    SimpleNamespace(type=1, code=97, value=1),
+                    SimpleNamespace(type=1, code=97, value=0),
+                ]
+            listener._stop_event.set()
+            return []
+
+        def close(self):
+            closed["flag"] = True
+
+    fake_dev = FakeDev()
+    fake_evdev = SimpleNamespace(
+        list_devices=lambda: ["/dev/input/event0"],
+        InputDevice=lambda _p: fake_dev,
+    )
+    monkeypatch.setitem(sys.modules, "evdev", fake_evdev)
+    monkeypatch.setattr(select, "select", lambda r, w, x, _t: (list(r), [], []))
+
+    listener._run_linux_evdev_loop()
+    assert listener.last_error is None
+    assert len(triggered) == 1
+    assert closed["flag"] is True
+
