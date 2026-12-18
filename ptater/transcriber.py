@@ -11,7 +11,7 @@ from typing import Callable
 import numpy as np
 
 from ptater.audio import AudioRecorder, SAMPLE_RATE
-from ptater.cuda_env import configure_cuda_dlls
+from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime
 
 
 @dataclass(frozen=True)
@@ -120,6 +120,24 @@ class WhisperEngine:
     def device(self) -> str:
         return self._device
 
+    def _load_cuda_whisper(self, WhisperModel):
+        try:
+            return WhisperModel(
+                self.model_name,
+                device="cuda",
+                compute_type="float16",
+                local_files_only=True,
+            )
+        except Exception as local_exc:
+            if "cudnn" in str(local_exc).lower():
+                raise
+            return WhisperModel(
+                self.model_name,
+                device="cuda",
+                compute_type="float16",
+                local_files_only=False,
+            )
+
     def load(self) -> None:
         with self._lock:
             if self._model is not None:
@@ -127,29 +145,29 @@ class WhisperEngine:
             configure_cuda_dlls()
             from faster_whisper import WhisperModel
 
-            try:
+            cuda_ready = ensure_cuda_runtime()
+            if cuda_ready:
                 try:
-                    self._model = WhisperModel(
-                        self.model_name,
-                        device="cuda",
-                        compute_type="float16",
-                        local_files_only=True,
-                    )
-                except Exception:
-                    self._model = WhisperModel(
-                        self.model_name,
-                        device="cuda",
-                        compute_type="float16",
-                        local_files_only=False,
-                    )
-                self._device = "cuda"
-            except Exception:
-                self._model = WhisperModel(
-                    self.model_name,
-                    device="cpu",
-                    compute_type="int8",
-                )
-                self._device = "cpu"
+                    self._model = self._load_cuda_whisper(WhisperModel)
+                    self._device = "cuda"
+                    self.last_used_ts = time.monotonic()
+                    return
+                except Exception as exc:
+                    if "cudnn" in str(exc).lower() and ensure_cuda_runtime(include_cudnn=True):
+                        try:
+                            self._model = self._load_cuda_whisper(WhisperModel)
+                            self._device = "cuda"
+                            self.last_used_ts = time.monotonic()
+                            return
+                        except Exception:
+                            pass
+
+            self._model = WhisperModel(
+                self.model_name,
+                device="cpu",
+                compute_type="int8",
+            )
+            self._device = "cpu"
             self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:

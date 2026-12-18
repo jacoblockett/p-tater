@@ -7,13 +7,28 @@ import sys
 
 os.environ.setdefault("PYTHONNOUSERSITE", "1")
 
-from ptater.cuda_env import configure_cuda_dlls
+from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime, is_cublas_available
 
 configure_cuda_dlls()
 
 import argparse
+import ctypes
 import multiprocessing
 import time
+
+
+def _attach_parent_console_if_needed() -> None:
+    """Attach stdout/stderr to the parent terminal when a frozen Windows GUI exe runs CLI flags."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    if sys.stdout is not None:
+        return
+    try:
+        if ctypes.windll.kernel32.AttachConsole(-1):
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+            sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+    except Exception:
+        pass
 
 
 def _cmd_check_env() -> int:
@@ -29,6 +44,8 @@ def _cmd_check_env() -> int:
     print(f"CUDA available: {cuda_count > 0}")
     if cuda_count > 0:
         print(f"CUDA devices: {cuda_count}")
+        ensure_cuda_runtime()
+        print(f"cuBLAS ready: {is_cublas_available()}")
     from faster_whisper import WhisperModel  # noqa: F401
     import PySide6  # noqa: F401
 
@@ -184,6 +201,8 @@ def _cmd_test_pipeline() -> int:
 
 def main() -> int:
     multiprocessing.freeze_support()
+    if len(sys.argv) > 1:
+        _attach_parent_console_if_needed()
     parser = argparse.ArgumentParser(prog="ptater", description="P-Tater local desktop dictation")
     parser.add_argument("--check-env", action="store_true", help="Verify CUDA, packages, spaCy, and platform hooks")
     parser.add_argument("--download-models", action="store_true", help="Pre-download Whisper and verify spaCy")
