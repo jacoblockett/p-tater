@@ -888,11 +888,13 @@ class StreamingSession:
         recorder: AudioRecorder,
         engine: ParakeetEngine | WhisperEngine,
         on_partial: Callable[[str, str], None] | None = None,
+        on_partial_styled: Callable[[str, str, int], None] | None = None,
         live_preview_enabled: bool = True,
     ) -> None:
         self._recorder = recorder
         self._engine = engine
         self._on_partial = on_partial
+        self._on_partial_styled = on_partial_styled
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -949,18 +951,27 @@ class StreamingSession:
         return "... " + " ".join(toks[-max_words:])
 
     def _emit_preview(self, partial_words: list[WordSpan]) -> None:
-        if self._on_partial is None:
+        if self._on_partial is None and self._on_partial_styled is None:
             return
         with self._live_lock:
             if not self._live_preview_enabled:
                 return
-            all_words = list(self._committed_words) + list(partial_words)
+            committed_snapshot = list(self._committed_words)
+            all_words = committed_snapshot + list(partial_words)
         full_raw = words_to_plain_text(all_words)
+        committed_text = words_to_plain_text(committed_snapshot) if committed_snapshot else ""
+        committed_len = len(committed_text) if committed_text and full_raw.startswith(committed_text) else 0
         ticker = self._tail_ticker(full_raw)
-        try:
-            self._on_partial(full_raw, ticker)
-        except Exception:
-            pass
+        if self._on_partial_styled is not None:
+            try:
+                self._on_partial_styled(full_raw, ticker, committed_len)
+            except Exception:
+                pass
+        if self._on_partial is not None:
+            try:
+                self._on_partial(full_raw, ticker)
+            except Exception:
+                pass
 
     def _commit_slice(self, end_sample: int, *, overlap_tail: bool = False) -> None:
         with self._live_lock:
