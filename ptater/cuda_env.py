@@ -47,6 +47,14 @@ def _configure_linux_cuda_libs() -> list[Path]:
     )
 
     lib_dirs: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        for frozen_root in (meipass, str(Path(sys.executable).parent)):
+            if frozen_root:
+                fp = Path(frozen_root)
+                if fp.is_dir():
+                    lib_dirs.append(fp)
+
     for sp in _candidate_site_packages():
         nvidia_dir = sp / "nvidia"
         if nvidia_dir.is_dir():
@@ -87,6 +95,14 @@ def configure_cuda_dlls() -> list[Path]:
     added: list[Path] = []
     path_parts = os.environ.get("PATH", "").split(os.pathsep)
     existing_path = {p.lower() for p in path_parts if p}
+
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        for frozen_root in (meipass, str(Path(sys.executable).parent)):
+            if frozen_root:
+                fp = Path(frozen_root)
+                if fp.is_dir():
+                    added.append(fp)
 
     for sp in _candidate_site_packages():
         torch_lib = sp / "torch" / "lib"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 import re
 import threading
 import time
@@ -105,6 +106,17 @@ def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
     return " " + cleaned
 
 
+def load_spacy_model(model_name: str = "en_core_web_sm"):
+    """Load a spaCy model cleanly in both standard and frozen PyInstaller environments."""
+    import spacy
+
+    try:
+        return spacy.load(model_name, disable=["ner"])
+    except OSError:
+        mod = importlib.import_module(model_name)
+        return mod.load(disable=["ner"])
+
+
 class PurposeBuiltCleaner:
     """Fast CPU-only disfluency, stutter, and single-stream punctuation cleaner using spaCy."""
 
@@ -122,9 +134,7 @@ class PurposeBuiltCleaner:
         with self._lock:
             if self._nlp is not None:
                 return
-            import spacy
-
-            self._nlp = spacy.load(self.model_name, disable=["ner"])
+            self._nlp = load_spacy_model(self.model_name)
             self._nlp("warmup test")
             self.last_used_ts = time.monotonic()
 

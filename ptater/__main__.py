@@ -12,25 +12,27 @@ from ptater.cuda_env import configure_cuda_dlls
 configure_cuda_dlls()
 
 import argparse
+import multiprocessing
 import time
 
 
 def _cmd_check_env() -> int:
-    import spacy
-    import torch
+    import ctranslate2
     from ptater import __app_name__, __version__
+    from ptater.cleaner import load_spacy_model
     from ptater.denoiser import NoiseSuppressor
     from ptater.targeting import capture_focused_target
 
     print(f"{__app_name__} v{__version__}")
     print(f"Python: {sys.executable}")
-    print(f"CUDA available: {torch.cuda.is_available()}")
-    if torch.cuda.is_available():
-        print(f"GPU: {torch.cuda.get_device_name(0)}")
+    cuda_count = int(ctranslate2.get_cuda_device_count())
+    print(f"CUDA available: {cuda_count > 0}")
+    if cuda_count > 0:
+        print(f"CUDA devices: {cuda_count}")
     from faster_whisper import WhisperModel  # noqa: F401
     import PySide6  # noqa: F401
 
-    nlp = spacy.load("en_core_web_sm", disable=["ner"])
+    nlp = load_spacy_model("en_core_web_sm")
     print(f"spaCy model ready: {nlp.meta.get('name')} v{nlp.meta.get('version')}")
 
     denoiser = NoiseSuppressor()
@@ -181,6 +183,7 @@ def _cmd_test_pipeline() -> int:
 
 
 def main() -> int:
+    multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(prog="ptater", description="P-Tater local desktop dictation")
     parser.add_argument("--check-env", action="store_true", help="Verify CUDA, packages, spaCy, and platform hooks")
     parser.add_argument("--download-models", action="store_true", help="Pre-download Whisper and verify spaCy")

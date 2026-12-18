@@ -55,15 +55,23 @@ def _project_root() -> Path:
 
 
 def _assets_dir() -> Path:
-    candidates = (
-        _project_root() / "assets",
-        Path(__file__).resolve().parent / "assets",
-        Path.cwd() / "assets",
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "assets")
+        candidates.append(Path(sys.executable).resolve().parent / "assets")
+    candidates.extend(
+        [
+            _project_root() / "assets",
+            Path(__file__).resolve().parent / "assets",
+            Path.cwd() / "assets",
+        ]
     )
     for cand in candidates:
         if cand.is_dir():
             return cand
-    return candidates[0]
+    return _project_root() / "assets"
 
 
 def _make_tray_icon(base_png: Path, badge_color: str | None = None) -> QIcon:

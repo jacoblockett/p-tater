@@ -68,13 +68,16 @@ def _linux_autostart_file() -> Path:
 def set_autostart(enabled: bool, project_root: Path) -> None:
     """Register or remove sign-in autostart for Windows (HKCU Run) or Linux (XDG desktop file)."""
     if sys.platform == "win32":
-        exe_path = project_root / "P-Tater.exe"
-        if exe_path.is_file():
-            cmd = f'"{exe_path}"'
+        if getattr(sys, "frozen", False):
+            cmd = f'"{Path(sys.executable)}"'
         else:
-            pyw = Path(sys.executable).with_name("pythonw.exe")
-            runner = pyw if pyw.is_file() else Path(sys.executable)
-            cmd = f'"{runner}" -m ptater'
+            exe_path = project_root / "P-Tater.exe"
+            if exe_path.is_file():
+                cmd = f'"{exe_path}"'
+            else:
+                pyw = Path(sys.executable).with_name("pythonw.exe")
+                runner = pyw if pyw.is_file() else Path(sys.executable)
+                cmd = f'"{runner}" -m ptater'
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
@@ -93,8 +96,17 @@ def set_autostart(enabled: bool, project_root: Path) -> None:
             return
 
         desktop_file.parent.mkdir(parents=True, exist_ok=True)
-        local_bin = Path.home() / ".local" / "bin" / "p-tater"
-        exec_cmd = str(local_bin) if local_bin.is_file() else f'"{sys.executable}" -m ptater'
+        if getattr(sys, "frozen", False):
+            exec_cmd = f'"{sys.executable}"' if " " in sys.executable else sys.executable
+        else:
+            sys_bin = Path("/usr/bin/p-tater")
+            local_bin = Path.home() / ".local" / "bin" / "p-tater"
+            if sys_bin.is_file():
+                exec_cmd = str(sys_bin)
+            elif local_bin.is_file():
+                exec_cmd = str(local_bin)
+            else:
+                exec_cmd = f'"{sys.executable}" -m ptater'
         icon_file = project_root / "assets" / "potato.png"
         icon_val = str(icon_file) if icon_file.is_file() else "p-tater"
         desktop_file.write_text(
