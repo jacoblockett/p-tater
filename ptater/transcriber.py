@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
 import threading
 import time
 from typing import Callable
@@ -11,7 +16,18 @@ from typing import Callable
 import numpy as np
 
 from ptater.audio import AudioRecorder, SAMPLE_RATE
+from ptater.config import get_app_data_dir
 from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime
+
+_LOG = logging.getLogger("ptater")
+_REQUIRED_MODEL_FILES = ("model.bin", "config.json", "tokenizer.json", "preprocessor_config.json")
+_ALLOW_MODEL_PATTERNS = [
+    "config.json",
+    "preprocessor_config.json",
+    "model.bin",
+    "tokenizer.json",
+    "vocabulary.*",
+]
 
 
 @dataclass(frozen=True)
@@ -102,6 +118,171 @@ def split_annotated_chunks(annotated_text: str, max_words: int = 420) -> list[st
     return chunks
 
 
+def get_models_dir() -> Path:
+    """Return local non-symlinked directory for cached Whisper models."""
+    models_dir = get_app_data_dir() / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    return models_dir
+
+
+def _resolve_repo_id(model_name: str) -> str:
+    if re.match(r".*/.*", model_name):
+        return model_name
+    try:
+        from faster_whisper.utils import _MODELS
+
+        if model_name in _MODELS:
+            return _MODELS[model_name]
+    except Exception:
+        pass
+    if model_name == "large-v3-turbo":
+        return "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    return model_name
+
+
+def _is_valid_local_model_dir(model_dir: Path, *, min_model_bytes: int = 1_000_000) -> bool:
+    if not model_dir.is_dir():
+        return False
+    for fname in _REQUIRED_MODEL_FILES:
+        fpath = model_dir / fname
+        if fpath.is_symlink() or not fpath.is_file():
+            return False
+        try:
+            if fname == "model.bin" and fpath.stat().st_size < min_model_bytes:
+                return False
+            with fpath.open("rb") as fh:
+                if not fh.read(1):
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def _copy_file_plain(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst.parent / f".tmp_{dst.name}"
+    with src.open("rb") as fin, tmp_dst.open("wb") as fout:
+        shutil.copyfileobj(fin, fout, length=1 << 20)
+    if dst.is_symlink() or dst.exists():
+        dst.unlink(missing_ok=True)
+    os.replace(tmp_dst, dst)
+
+
+def _try_materialize_from_hf_cache(
+    repo_id: str,
+    target_dir: Path,
+    *,
+    min_model_bytes: int = 1_000_000,
+) -> bool:
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface"))
+    snapshots_dir = hf_home / "hub" / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+    if not snapshots_dir.is_dir():
+        return False
+
+    try:
+        snaps = sorted((p for p in snapshots_dir.iterdir() if p.is_dir()), reverse=True)
+    except OSError:
+        return False
+
+    for snap in snaps:
+        try:
+            candidates = list(_REQUIRED_MODEL_FILES) + [
+                p.name for p in snap.glob("vocabulary.*") if p.name not in _REQUIRED_MODEL_FILES
+            ]
+            if not all((snap / req).exists() for req in _REQUIRED_MODEL_FILES):
+                continue
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for fname in candidates:
+                src = snap / fname
+                if src.exists():
+                    resolved_src = src.resolve()
+                    if fname == "model.bin" and resolved_src.stat().st_size < min_model_bytes:
+                        raise OSError("Incomplete cached model.bin")
+                    _copy_file_plain(resolved_src, target_dir / fname)
+            if _is_valid_local_model_dir(target_dir, min_model_bytes=min_model_bytes):
+                return True
+        except OSError:
+            for tmp in target_dir.glob(".tmp_*"):
+                tmp.unlink(missing_ok=True)
+            continue
+    return False
+
+
+def _materialize_any_symlinks(target_dir: Path) -> None:
+    for item in list(target_dir.iterdir()):
+        if item.is_symlink():
+            resolved = item.resolve()
+            if resolved.is_file():
+                _copy_file_plain(resolved, item)
+
+
+def ensure_local_whisper_model(
+    model_name: str,
+    *,
+    on_status: Callable[[str], None] | None = None,
+    max_attempts: int = 3,
+    retry_delays: tuple[float, ...] = (1.5, 3.0),
+    download_fn: Callable[[str, Path], None] | None = None,
+    models_root: Path | None = None,
+    min_model_bytes: int = 1_000_000,
+) -> Path:
+    """Ensure a self-contained non-symlinked Whisper model directory is ready on disk."""
+    direct_path = Path(model_name)
+    if direct_path.is_dir() and _is_valid_local_model_dir(direct_path, min_model_bytes=min_model_bytes):
+        return direct_path
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name.strip()) or "large-v3-turbo"
+    target_dir = (models_root or get_models_dir()) / safe_name
+    if _is_valid_local_model_dir(target_dir, min_model_bytes=min_model_bytes):
+        return target_dir
+
+    repo_id = _resolve_repo_id(model_name)
+    if download_fn is None and _try_materialize_from_hf_cache(
+        repo_id, target_dir, min_model_bytes=min_model_bytes
+    ):
+        _LOG.info("Materialized cached Whisper model into %s", target_dir)
+        return target_dir
+
+    def _default_download(r_id: str, dest: Path) -> None:
+        import huggingface_hub
+
+        huggingface_hub.snapshot_download(
+            r_id,
+            local_dir=str(dest),
+            allow_patterns=_ALLOW_MODEL_PATTERNS,
+        )
+
+    downloader = download_fn or _default_download
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        if on_status:
+            if attempt == 1:
+                on_status(f"Downloading Whisper {model_name} (one-time)...")
+            else:
+                on_status(f"Retrying Whisper {model_name} download ({attempt}/{max_attempts})...")
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            downloader(repo_id, target_dir)
+            _materialize_any_symlinks(target_dir)
+            if _is_valid_local_model_dir(target_dir, min_model_bytes=min_model_bytes):
+                return target_dir
+            raise RuntimeError(f"Downloaded model directory failed integrity check: {target_dir}")
+        except Exception as exc:
+            last_exc = exc
+            _LOG.warning("Whisper model download attempt %d/%d failed: %s", attempt, max_attempts, exc)
+            for fname in _REQUIRED_MODEL_FILES:
+                fpath = target_dir / fname
+                if fpath.is_symlink() or (fpath.is_file() and fpath.stat().st_size == 0):
+                    fpath.unlink(missing_ok=True)
+            if attempt < max_attempts:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
+                if delay > 0.0:
+                    time.sleep(delay)
+
+    raise RuntimeError(f"Failed to prepare Whisper model {model_name!r}: {last_exc}")
+
+
 class WhisperEngine:
     """Thread-safe local faster-whisper engine running on CUDA float16."""
 
@@ -120,52 +301,53 @@ class WhisperEngine:
     def device(self) -> str:
         return self._device
 
-    def _load_cuda_whisper(self, WhisperModel):
-        try:
-            return WhisperModel(
-                self.model_name,
-                device="cuda",
-                compute_type="float16",
-                local_files_only=True,
-            )
-        except Exception as local_exc:
-            if "cudnn" in str(local_exc).lower():
-                raise
-            return WhisperModel(
-                self.model_name,
-                device="cuda",
-                compute_type="float16",
-                local_files_only=False,
-            )
-
-    def load(self) -> None:
+    def load(self, on_status: Callable[[str], None] | None = None) -> None:
         with self._lock:
             if self._model is not None:
                 return
             configure_cuda_dlls()
             from faster_whisper import WhisperModel
 
-            cuda_ready = ensure_cuda_runtime()
+            cuda_ready = ensure_cuda_runtime(on_status=on_status)
+            model_dir = ensure_local_whisper_model(self.model_name, on_status=on_status)
+            if on_status:
+                on_status("Loading Whisper model...")
+
             if cuda_ready:
                 try:
-                    self._model = self._load_cuda_whisper(WhisperModel)
+                    self._model = WhisperModel(
+                        str(model_dir),
+                        device="cuda",
+                        compute_type="float16",
+                        local_files_only=True,
+                    )
                     self._device = "cuda"
                     self.last_used_ts = time.monotonic()
                     return
                 except Exception as exc:
-                    if "cudnn" in str(exc).lower() and ensure_cuda_runtime(include_cudnn=True):
+                    _LOG.warning("CUDA Whisper load error: %s", exc)
+                    if "cudnn" in str(exc).lower() and ensure_cuda_runtime(
+                        include_cudnn=True, on_status=on_status
+                    ):
                         try:
-                            self._model = self._load_cuda_whisper(WhisperModel)
+                            self._model = WhisperModel(
+                                str(model_dir),
+                                device="cuda",
+                                compute_type="float16",
+                                local_files_only=True,
+                            )
                             self._device = "cuda"
                             self.last_used_ts = time.monotonic()
                             return
-                        except Exception:
-                            pass
+                        except Exception as retry_exc:
+                            _LOG.warning("CUDA Whisper retry with cuDNN failed: %s", retry_exc)
 
+            _LOG.warning("Loading Whisper on CPU fallback.")
             self._model = WhisperModel(
-                self.model_name,
+                str(model_dir),
                 device="cpu",
                 compute_type="int8",
+                local_files_only=True,
             )
             self._device = "cpu"
             self.last_used_ts = time.monotonic()
