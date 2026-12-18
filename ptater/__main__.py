@@ -7,14 +7,12 @@ import sys
 
 os.environ.setdefault("PYTHONNOUSERSITE", "1")
 
-from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime, is_cublas_available
-
-configure_cuda_dlls()
-
 import argparse
 import ctypes
 import multiprocessing
 import time
+
+from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime, is_cublas_available
 
 
 def _attach_parent_console_if_needed() -> None:
@@ -104,7 +102,6 @@ def _cmd_test_pipeline() -> int:
     import numpy as np
     from ptater.cleaner import PurposeBuiltCleaner
     from ptater.config import load_config
-    from ptater.storage import HistoryStore
     from ptater.transcriber import WordSpan, create_asr_engine
 
     cfg = load_config()
@@ -185,12 +182,6 @@ def _cmd_test_pipeline() -> int:
         ),
     ]
 
-    entries = HistoryStore().list_recent(2)
-    if entries:
-        newest = entries[0]
-        if len(newest.raw_text.split()) >= 20:
-            fixtures.append((f"Real recorded Entry #{newest.id} ({len(newest.raw_text.split())} words)", newest.raw_text, None))
-
     for name, raw, spans in fixtures:
         res = cleaner.clean(raw, words=spans)
         print(f"\n[{name}] ({res.elapsed_s * 1000:.1f}ms)")
@@ -202,11 +193,16 @@ def _cmd_test_pipeline() -> int:
 
 def main() -> int:
     multiprocessing.freeze_support()
+    configure_cuda_dlls()
     if len(sys.argv) > 1:
         _attach_parent_console_if_needed()
     parser = argparse.ArgumentParser(prog="ptater", description="P-Tater local desktop dictation")
     parser.add_argument("--check-env", action="store_true", help="Verify CUDA, packages, spaCy, and platform hooks")
-    parser.add_argument("--download-models", action="store_true", help="Pre-download Whisper and verify spaCy")
+    parser.add_argument(
+        "--download-models",
+        action="store_true",
+        help="Pre-download configured speech model and verify spaCy",
+    )
     parser.add_argument("--test-pipeline", action="store_true", help="Run headless GPU + spaCy verification suite")
     args = parser.parse_args()
 
