@@ -123,3 +123,73 @@ def test_win32_left_vs_right_ctrl_alt_shift_press_and_release_resolution():
     assert _resolve_qt_key_press(0x11, 0x1D, ["lctrl"], is_vk_down=probe) == "rctrl"
     down = {0xA2}
     assert _resolve_qt_key_release(0x11, 0x1D, ["lctrl", "rctrl"], is_vk_down=probe) == "rctrl"
+
+
+def test_hotkey_capture_accepts_tab_key():
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    app = QApplication.instance() or QApplication([])
+    cap = _HotkeyCaptureInput()
+    cap.show()
+    cap.setFocus()
+    app.processEvents()
+    try:
+        cap.set_mode("single_key")
+        ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier, 15, 0x09, 0)
+        assert cap.event(ev) is True
+        assert cap.value() == "tab"
+    finally:
+        cap.close()
+
+
+def test_settings_enforces_long_pause_above_sentence_pause(tmp_path):
+    _ = QApplication.instance() or QApplication([])
+    cfg = AppConfig(pause_threshold_s=0.75, long_pause_threshold_s=1.80)
+    dlg = SettingsDialog(cfg, tmp_path)
+    try:
+        dlg._pause_s.setValue(2.00)
+        dlg._long_pause_s.setValue(1.50)
+        dlg._on_save()
+        assert cfg.pause_threshold_s == 2.00
+        assert cfg.long_pause_threshold_s >= 2.10
+    finally:
+        dlg.close()
+
+
+def test_settings_persists_mic_by_stable_name_and_keeps_disconnected_entry(tmp_path, monkeypatch):
+    _ = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(
+        "ptater.ui.settings_dialog.list_input_devices",
+        lambda: [(3, "USB Studio Mic"), (7, "Built-in Array")],
+    )
+
+    cfg = AppConfig(input_device="USB Studio Mic")
+    dlg = SettingsDialog(cfg, tmp_path)
+    try:
+        assert dlg._mic_combo.currentData() == "USB Studio Mic"
+        dlg._on_save()
+        assert cfg.input_device == "USB Studio Mic"
+    finally:
+        dlg.close()
+
+    # Legacy integer config resolves to device name
+    cfg_legacy = AppConfig(input_device=7)
+    dlg_legacy = SettingsDialog(cfg_legacy, tmp_path)
+    try:
+        assert dlg_legacy._mic_combo.currentData() == "Built-in Array"
+        dlg_legacy._on_save()
+        assert cfg_legacy.input_device == "Built-in Array"
+    finally:
+        dlg_legacy.close()
+
+    # Disconnected mic keeps "(Disconnected)" entry rather than resetting to default
+    cfg_missing = AppConfig(input_device="Unplugged Headset")
+    dlg_missing = SettingsDialog(cfg_missing, tmp_path)
+    try:
+        assert dlg_missing._mic_combo.currentData() == "Unplugged Headset"
+        assert "Disconnected" in dlg_missing._mic_combo.currentText()
+        dlg_missing._on_save()
+        assert cfg_missing.input_device == "Unplugged Headset"
+    finally:
+        dlg_missing.close()

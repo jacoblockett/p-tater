@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
+import logging
 import os
 from pathlib import Path
 import sys
@@ -10,10 +10,9 @@ import sys
 if os.name == "nt":
     import winreg
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
-    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -25,7 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ptater import __version__
+from ptater import __version__, win32_api
 from ptater.audio import list_input_devices
 from ptater.config import AppConfig, normalize_asr_engine
 from ptater.hotkey import (
@@ -37,27 +36,34 @@ from ptater.hotkey import (
     split_hotkey_keys,
     vk_to_key_name,
 )
-from ptater.ui.overlay import (
+from ptater.ui.theme import (  # noqa: F401
     BG_ELEVATED,
     BG_HOVER,
     BG_PRESSED,
     BG_SURFACE,
     BORDER_HOVER,
     BORDER_MAIN,
+    CARD_BG as _CARD_BG,
+    CARD_BORDER as _CARD_BORDER,
     DIVIDER_COLOR,
+    ROW_DIVIDER as _ROW_DIVIDER,
+    SCROLLBAR_QSS,
     TEXT_MUTED,
     TEXT_PRIMARY,
-    _clean_font,
+    _CleanComboBox,
     _HairlineDivider,
+    _SectionCard,
+    _StepperControl,
+    _ToggleSwitch,
     _VectorPillButton,
+    _clean_font,
 )
+from ptater.vram_guard import has_sufficient_gpu_vram
+
+_LOG = logging.getLogger("ptater")
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "P-Tater"
-
-_CARD_BG = "#111111"
-_CARD_BORDER = "#222222"
-_ROW_DIVIDER = "#1C1C1C"
 
 
 def _linux_autostart_file() -> Path:
@@ -132,283 +138,9 @@ def set_autostart(enabled: bool, project_root: Path) -> None:
 set_windows_startup = set_autostart
 
 
-class _ToggleSwitch(QWidget):
-    """Custom-painted monochrome pill toggle switch."""
-
-    toggled = Signal(bool)
-
-    def __init__(self, checked: bool = False, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._checked = bool(checked)
-        self._hovered = False
-        self.setFixedSize(40, 22)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-    def isChecked(self) -> bool:
-        return self._checked
-
-    def setChecked(self, checked: bool) -> None:
-        val = bool(checked)
-        if val != self._checked:
-            self._checked = val
-            self.toggled.emit(self._checked)
-            self.update()
-
-    def enterEvent(self, event) -> None:
-        super().enterEvent(event)
-        self._hovered = True
-        self.update()
-
-    def leaveEvent(self, event) -> None:
-        super().leaveEvent(event)
-        self._hovered = False
-        self.update()
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.setChecked(not self._checked)
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
-        radius = rect.height() / 2.0
-
-        if self._checked:
-            track_bg = QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(track_bg)
-            p.drawRoundedRect(rect, radius, radius)
-            knob_x = float(self.width()) - 19.0
-            knob_col = QColor(BG_SURFACE)
-        else:
-            track_bg = QColor(BG_HOVER) if self._hovered else QColor("#181818")
-            track_border = QColor(BORDER_HOVER) if self._hovered else QColor("#303030")
-            p.setPen(QPen(track_border, 1.0))
-            p.setBrush(track_bg)
-            p.drawRoundedRect(rect, radius, radius)
-            knob_x = 3.0
-            knob_col = QColor("#8E8E8E") if self._hovered else QColor(TEXT_MUTED)
-
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(knob_col)
-        p.drawEllipse(QRectF(knob_x, 3.0, 16.0, 16.0))
-
-
-class _StepperControl(QWidget):
-    """Crisp custom-painted numeric stepper with minus/plus buttons and formatted readout."""
-
-    valueChanged = Signal(float)
-
-    def __init__(
-        self,
-        minimum: float,
-        maximum: float,
-        step: float,
-        *,
-        decimals: int = 0,
-        suffix: str = "",
-        zero_label: str | None = None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._min = float(minimum)
-        self._max = float(maximum)
-        self._step = float(step)
-        self._decimals = int(decimals)
-        self._suffix = suffix
-        self._zero_label = zero_label
-        self._value = float(minimum)
-        self._enabled = True
-        self._hover_zone = ""
-        self._pressed_zone = ""
-        self._font = _clean_font(9.5, QFont.Weight.Medium)
-
-        self.setFixedHeight(34)
-        self.setMinimumWidth(196)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def value(self) -> float | int:
-        return int(round(self._value)) if self._decimals == 0 else round(self._value, self._decimals)
-
-    def setValue(self, val: float) -> None:
-        clamped = max(self._min, min(self._max, float(val)))
-        if self._decimals == 0:
-            clamped = float(int(round(clamped)))
-        else:
-            clamped = round(clamped, self._decimals)
-        if clamped != self._value:
-            self._value = clamped
-            self.valueChanged.emit(self._value)
-            self.update()
-
-    def setRange(self, minimum: float, maximum: float) -> None:
-        self._min = float(minimum)
-        self._max = float(maximum)
-        self.setValue(self._value)
-
-    def setEnabled(self, enabled: bool) -> None:
-        self._enabled = bool(enabled)
-        super().setEnabled(self._enabled)
-        self.setCursor(Qt.CursorShape.PointingHandCursor if self._enabled else Qt.CursorShape.ArrowCursor)
-        self.update()
-
-    def _zone_at(self, x: float) -> str:
-        if x <= 32.0:
-            return "minus"
-        if x >= float(self.width()) - 32.0:
-            return "plus"
-        return ""
-
-    def mouseMoveEvent(self, event) -> None:
-        zone = self._zone_at(event.position().x()) if self._enabled else ""
-        if zone != self._hover_zone:
-            self._hover_zone = zone
-            self.update()
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:
-        super().leaveEvent(event)
-        self._hover_zone = ""
-        self._pressed_zone = ""
-        self.update()
-
-    def mousePressEvent(self, event) -> None:
-        if self._enabled and event.button() == Qt.MouseButton.LeftButton:
-            zone = self._zone_at(event.position().x())
-            if zone:
-                self._pressed_zone = zone
-                self.update()
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        pressed = self._pressed_zone
-        self._pressed_zone = ""
-        self.update()
-        if self._enabled and pressed and event.button() == Qt.MouseButton.LeftButton:
-            if self._zone_at(event.position().x()) == pressed:
-                delta = -self._step if pressed == "minus" else self._step
-                self.setValue(self._value + delta)
-                event.accept()
-                return
-        super().mouseReleaseEvent(event)
-
-    def wheelEvent(self, event) -> None:
-        if not self._enabled:
-            event.ignore()
-            return
-        dy = event.angleDelta().y()
-        if dy > 0:
-            self.setValue(self._value + self._step)
-        elif dy < 0:
-            self.setValue(self._value - self._step)
-        event.accept()
-
-    def _formatted_text(self) -> str:
-        if self._zero_label is not None and abs(self._value) < 1e-9:
-            return self._zero_label
-        if self._decimals == 0:
-            num = str(int(round(self._value)))
-        else:
-            num = f"{self._value:.{self._decimals}f}"
-        return f"{num}{self._suffix}"
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-
-        w = float(self.width())
-        h = float(self.height())
-        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
-        bg = QColor(BG_ELEVATED if self._enabled else "#101010")
-        border = QColor(BORDER_HOVER if (self._enabled and self._hover_zone) else BORDER_MAIN)
-
-        p.setPen(QPen(border, 1.0))
-        p.setBrush(bg)
-        p.drawRoundedRect(rect, 8.0, 8.0)
-
-        btn_w = 32.0
-        if self._enabled:
-            if self._pressed_zone == "minus":
-                p.fillRect(QRectF(1.0, 1.0, btn_w - 1.0, h - 2.0), QColor(BG_PRESSED))
-            elif self._hover_zone == "minus":
-                p.fillRect(QRectF(1.0, 1.0, btn_w - 1.0, h - 2.0), QColor(BG_HOVER))
-            if self._pressed_zone == "plus":
-                p.fillRect(QRectF(w - btn_w, 1.0, btn_w - 1.0, h - 2.0), QColor(BG_PRESSED))
-            elif self._hover_zone == "plus":
-                p.fillRect(QRectF(w - btn_w, 1.0, btn_w - 1.0, h - 2.0), QColor(BG_HOVER))
-
-        # Crisp 1px vertical dividers inside stepper
-        p.fillRect(QRectF(btn_w, 6.0, 1.0, h - 12.0), QColor(DIVIDER_COLOR))
-        p.fillRect(QRectF(w - btn_w - 1.0, 6.0, 1.0, h - 12.0), QColor(DIVIDER_COLOR))
-
-        icon_fg = QColor(TEXT_PRIMARY if self._enabled else "#4A4A4A")
-        pen = QPen(icon_fg, 1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(pen)
-
-        cy = h / 2.0
-        # Minus icon
-        mx = btn_w / 2.0
-        p.drawLine(QPointF(mx - 4.0, cy), QPointF(mx + 4.0, cy))
-        # Plus icon
-        px = w - btn_w / 2.0
-        p.drawLine(QPointF(px - 4.0, cy), QPointF(px + 4.0, cy))
-        p.drawLine(QPointF(px, cy - 4.0), QPointF(px, cy + 4.0))
-
-        # Center readout
-        text_rect = QRectF(btn_w + 4.0, 1.0, w - 2.0 * btn_w - 8.0, h - 2.0)
-        p.setFont(self._font)
-        p.setPen(QColor(TEXT_PRIMARY if self._enabled else TEXT_MUTED))
-        p.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self._formatted_text())
-
-
-class _CleanComboBox(QComboBox):
-    """QComboBox with custom vector chevron painted cleanly inside its monochrome border."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedHeight(34)
-        self.setFont(_clean_font(9.5))
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cx = float(self.width()) - 15.0
-        cy = float(self.height()) / 2.0
-        pen = QPen(QColor(TEXT_MUTED if not self.hasFocus() else TEXT_PRIMARY), 1.5)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        path = QPainterPath()
-        path.moveTo(cx - 4.0, cy - 1.8)
-        path.lineTo(cx, cy + 2.2)
-        path.lineTo(cx + 4.0, cy - 1.8)
-        p.drawPath(path)
-
-
 def _is_win_vk_down(vk: int) -> bool:
     """Query Win32 asynchronous key state to distinguish left and right modifiers reliably."""
-    if os.name != "nt":
-        return False
-    try:
-        return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
-    except Exception:
-        return False
+    return win32_api.is_vk_down(vk)
 
 
 _PAIRED_MODIFIER_MAP: dict[int, tuple[str, int, str, int, bool]] = {
@@ -467,6 +199,7 @@ def _resolve_qt_key_release(
 _QT_KEY_TO_NAME: dict[int, str] = {
     int(Qt.Key.Key_Space): "space",
     int(Qt.Key.Key_Tab): "tab",
+    int(Qt.Key.Key_Backtab): "tab",
     int(Qt.Key.Key_CapsLock): "capslock",
     int(Qt.Key.Key_Return): "enter",
     int(Qt.Key.Key_Enter): "enter",
@@ -636,6 +369,16 @@ class _HotkeyCaptureInput(QWidget):
         self._end_capture(restore=False)
         super().focusOutEvent(event)
 
+    def event(self, ev) -> bool:
+        if (
+            self.hasFocus()
+            and ev.type() == QEvent.Type.KeyPress
+            and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab)
+        ):
+            self.keyPressEvent(ev)
+            return True
+        return super().event(ev)
+
     def keyPressEvent(self, event) -> None:
         if event.isAutoRepeat():
             event.accept()
@@ -737,90 +480,6 @@ class _HotkeyCaptureInput(QWidget):
             p.drawText(QRectF(w - hint_w - 6.0, 0.0, hint_w, h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, hint_text)
 
 
-class _SectionCard(QFrame):
-    """Grouped monochrome settings card with header and clean hairline-separated rows."""
-
-    def __init__(self, title: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("SettingsCard")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
-        self._row_count = 0
-        self._entries: dict[QWidget, tuple[QWidget, QWidget | None, QLabel, QLabel | None]] = {}
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(0)
-
-        head = QLabel(title.upper(), self)
-        head.setFont(_clean_font(8.0, QFont.Weight.Bold))
-        head.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        head.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none; padding-bottom: 8px;")
-        outer.addWidget(head)
-
-        self._rows_layout = QVBoxLayout()
-        self._rows_layout.setContentsMargins(0, 0, 0, 0)
-        self._rows_layout.setSpacing(0)
-        outer.addLayout(self._rows_layout)
-
-    def add_row(self, title: str, control: QWidget, hint: str = "") -> None:
-        line: QWidget | None = None
-        if self._row_count > 0:
-            line = QWidget(self)
-            line.setFixedHeight(1)
-            line.setStyleSheet(f"background-color: {_ROW_DIVIDER}; border: none;")
-            self._rows_layout.addWidget(line)
-
-        row = QWidget(self)
-        row.setStyleSheet("background: transparent; border: none;")
-        rl = QHBoxLayout(row)
-        rl.setContentsMargins(0, 7, 0, 7)
-        rl.setSpacing(14)
-
-        left = QVBoxLayout()
-        left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(2)
-        lbl = QLabel(title, row)
-        lbl.setFont(_clean_font(9.5, QFont.Weight.Medium))
-        lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
-        left.addWidget(lbl)
-        sub: QLabel | None = None
-        if hint:
-            sub = QLabel(hint, row)
-            sub.setWordWrap(True)
-            sub.setFont(_clean_font(8.5))
-            sub.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
-            left.addWidget(sub)
-        rl.addLayout(left, 1)
-
-        if not isinstance(control, _ToggleSwitch):
-            control.setFixedWidth(230)
-        rl.addWidget(control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        self._rows_layout.addWidget(row)
-        self._entries[control] = (row, line, lbl, sub)
-        self._row_count += 1
-
-    def set_row_visible(self, control: QWidget, visible: bool) -> None:
-        entry = self._entries.get(control)
-        if entry is None:
-            return
-        row, line, _lbl, _sub = entry
-        control.setVisible(visible)
-        row.setVisible(visible)
-        if line is not None:
-            line.setVisible(visible)
-        self.updateGeometry()
-
-    def set_row_text(self, control: QWidget, title: str, hint: str | None = None) -> None:
-        entry = self._entries.get(control)
-        if entry is None:
-            return
-        _row, _line, lbl, sub = entry
-        lbl.setText(title)
-        if hint is not None and sub is not None:
-            sub.setText(hint)
-
-
 class SettingsDialog(QDialog):
     """Non-modal monochrome configuration dialog for P-Tater."""
 
@@ -853,6 +512,11 @@ class SettingsDialog(QDialog):
 
         self._build_ui()
         self._apply_styles()
+        self._populate()
+
+    def reload_from_config(self, config: AppConfig) -> None:
+        """Refresh controls from an updated AppConfig instance when reusing this dialog."""
+        self._config = config
         self._populate()
 
     def _apply_styles(self) -> None:
@@ -911,21 +575,7 @@ class SettingsDialog(QDialog):
                 padding: 4px;
                 outline: 0;
             }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: 6px;
-                margin: 4px 0px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: rgba(213, 213, 213, 45);
-                border-radius: 3px;
-                min-height: 24px;
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background: transparent;
-                height: 0px;
-            }}
+            {SCROLLBAR_QSS}
             """
         )
 
@@ -1001,34 +651,38 @@ class SettingsDialog(QDialog):
         bl.addWidget(audio_card)
 
         # 3. Cleanup & Timing
-        cleanup_card = _SectionCard("Cleanup & Timing", body)
-        self._cleanup_enabled = _ToggleSwitch(True, cleanup_card)
-        cleanup_card.add_row(
+        self._cleanup_card = _SectionCard("Cleanup & Timing", body)
+        self._cleanup_enabled = _ToggleSwitch(True, self._cleanup_card)
+        self._cleanup_enabled.toggled.connect(self._apply_cleanup_ui)
+        self._cleanup_card.add_row(
             "Stage 2 Verbatim Cleanup",
             self._cleanup_enabled,
             "Removes filler words and tightens pause punctuation via spaCy",
         )
 
-        self._gpu_context_cleanup = _ToggleSwitch(True, cleanup_card)
-        cleanup_card.add_row(
+        self._gpu_context_cleanup = _ToggleSwitch(True, self._cleanup_card)
+        ctx_hint = 'Uses "S1-mini" by "Superwhisper" and Qwen2.5-14B on 16GB+ GPUs'
+        if not has_sufficient_gpu_vram(15500.0):
+            ctx_hint += " (requires 16GB+ NVIDIA VRAM for 14B lookback)"
+        self._cleanup_card.add_row(
             "Context Cleanup",
             self._gpu_context_cleanup,
-            'Uses "S1-mini" by "Superwhisper" and Qwen2.5-14B on 16GB+ GPUs',
+            ctx_hint,
         )
 
-        self._hide_live_transcription = _ToggleSwitch(False, cleanup_card)
-        cleanup_card.add_row(
+        self._hide_live_transcription = _ToggleSwitch(False, self._cleanup_card)
+        self._cleanup_card.add_row(
             "Hide Live Transcription",
             self._hide_live_transcription,
             "Show only the audio orb while speaking; toggle anytime from orb hover",
         )
 
-        self._pause_s = _StepperControl(0.30, 3.00, 0.05, decimals=2, suffix=" s", parent=cleanup_card)
-        cleanup_card.add_row("Sentence Pause Cue", self._pause_s)
+        self._pause_s = _StepperControl(0.30, 3.00, 0.05, decimals=2, suffix=" s", parent=self._cleanup_card)
+        self._cleanup_card.add_row("Sentence Pause Cue", self._pause_s)
 
-        self._long_pause_s = _StepperControl(0.80, 6.00, 0.10, decimals=2, suffix=" s", parent=cleanup_card)
-        cleanup_card.add_row("Long Pause Break", self._long_pause_s)
-        bl.addWidget(cleanup_card)
+        self._long_pause_s = _StepperControl(0.80, 6.00, 0.10, decimals=2, suffix=" s", parent=self._cleanup_card)
+        self._cleanup_card.add_row("Long Pause Break", self._long_pause_s)
+        bl.addWidget(self._cleanup_card)
 
         # 4. Model & Startup
         self._model_card = _SectionCard("Model & Startup", body)
@@ -1116,6 +770,12 @@ class SettingsDialog(QDialog):
         is_whisper = normalize_asr_engine(engine) == "whisper"
         self._model_card.set_row_visible(self._whisper_model, is_whisper)
 
+    def _apply_cleanup_ui(self, enabled: bool) -> None:
+        on = bool(enabled)
+        self._cleanup_card.set_row_enabled(self._gpu_context_cleanup, on)
+        self._cleanup_card.set_row_enabled(self._pause_s, on)
+        self._cleanup_card.set_row_enabled(self._long_pause_s, on)
+
     def _on_asr_engine_changed(self) -> None:
         if self._populating:
             return
@@ -1147,23 +807,35 @@ class SettingsDialog(QDialog):
             self._cleanup_enabled.setChecked(self._config.cleanup_enabled)
             self._gpu_context_cleanup.setChecked(self._config.gpu_context_cleanup)
             self._hide_live_transcription.setChecked(self._config.hide_live_transcription)
+            self._pause_s.setValue(self._config.pause_threshold_s)
+            self._long_pause_s.setValue(self._config.long_pause_threshold_s)
+            self._apply_cleanup_ui(self._config.cleanup_enabled)
         finally:
             self._populating = False
 
         self._mic_combo.clear()
         self._mic_combo.addItem("System Default Microphone", None)
-        for dev_idx, dev_name in list_input_devices():
-            self._mic_combo.addItem(f"[{dev_idx}] {dev_name}", dev_idx)
-        if self._config.input_device is not None:
-            mic_idx = self._mic_combo.findData(self._config.input_device)
+        devices = list_input_devices()
+        for dev_idx, dev_name in devices:
+            self._mic_combo.addItem(f"[{dev_idx}] {dev_name}", dev_name)
+        saved_dev = self._config.input_device
+        if isinstance(saved_dev, int):
+            matched_name = next((name for idx, name in devices if idx == saved_dev), None)
+            if matched_name is not None:
+                mic_idx = self._mic_combo.findData(matched_name)
+                if mic_idx >= 0:
+                    self._mic_combo.setCurrentIndex(mic_idx)
+        elif isinstance(saved_dev, str) and saved_dev.strip():
+            mic_idx = self._mic_combo.findData(saved_dev)
             if mic_idx >= 0:
                 self._mic_combo.setCurrentIndex(mic_idx)
+            else:
+                self._mic_combo.addItem(f"{saved_dev} (Disconnected)", saved_dev)
+                self._mic_combo.setCurrentIndex(self._mic_combo.count() - 1)
 
         noise_idx = self._noise_combo.findData(self._config.noise_suppression)
         self._noise_combo.setCurrentIndex(max(0, noise_idx))
 
-        self._pause_s.setValue(self._config.pause_threshold_s)
-        self._long_pause_s.setValue(self._config.long_pause_threshold_s)
         engine = normalize_asr_engine(self._config.asr_engine)
         eng_idx = self._asr_engine.findData(engine)
         self._asr_engine.setCurrentIndex(max(0, eng_idx))
@@ -1184,8 +856,12 @@ class SettingsDialog(QDialog):
         self._config.hide_live_transcription = bool(self._hide_live_transcription.isChecked())
         self._config.input_device = self._mic_combo.currentData()
         self._config.noise_suppression = str(self._noise_combo.currentData() or "medium")
-        self._config.pause_threshold_s = float(self._pause_s.value())
-        self._config.long_pause_threshold_s = float(self._long_pause_s.value())
+        pause_s = float(self._pause_s.value())
+        long_pause_s = max(round(pause_s + 0.1, 2), float(self._long_pause_s.value()))
+        if long_pause_s != float(self._long_pause_s.value()):
+            self._long_pause_s.setValue(long_pause_s)
+        self._config.pause_threshold_s = pause_s
+        self._config.long_pause_threshold_s = long_pause_s
         self._config.asr_engine = normalize_asr_engine(self._asr_engine.currentData())
         self._config.idle_unload_minutes = int(self._idle_unload_min.value())
         self._config.whisper_model = self._whisper_model.text().strip() or "large-v3-turbo"
@@ -1194,8 +870,10 @@ class SettingsDialog(QDialog):
 
         try:
             set_autostart(self._config.start_with_windows, self._project_root)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("Failed to update launch-at-sign-in setting: %s", exc)
+            self._config.start_with_windows = not self._config.start_with_windows
+            self._start_with_windows.setChecked(self._config.start_with_windows)
 
         self.config_saved.emit(self._config)
         self.accept()
