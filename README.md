@@ -15,9 +15,10 @@ P-Tater is a 100% local system tray dictation app for Windows and Linux. Speak a
 
 ### Windows
 
-Download `P-Tater-Setup-v0.1.0.exe` from the [GitHub Releases page](https://github.com/jacoblockett/p-tater/releases) and double-click to install. No Python or Conda setup is needed.
+Download `P-Tater-Setup-v0.1.0.exe` from the [GitHub Releases page](https://github.com/jacoblockett/p-tater/releases) and double-click to install. No Python or Conda setup is needed, and the installer is under 100 MB.
 
 - Installs cleanly into `%LOCALAPPDATA%\Programs\P-Tater` with a Start Menu entry and optional desktop and startup tasks.
+- If an NVIDIA GPU is present, P-Tater automatically fetches the verified CUDA runtime libraries on first run and falls back cleanly to CPU on machines without NVIDIA GPUs.
 - Uninstall anytime from **Installed Apps** in Windows Settings or **Uninstall P-Tater** in the Start Menu.
 
 ### Linux (Debian / Ubuntu / Mint / Pop!_OS)

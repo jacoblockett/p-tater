@@ -401,3 +401,118 @@ def test_linux_evdev_loop_survives_blocking_io_error(monkeypatch):
     assert len(triggered) == 1
     assert closed["flag"] is True
 
+
+def test_select_wheel_from_pypi_meta_picks_platform_and_skips_yanked():
+    from ptater.cuda_env import select_wheel_from_pypi_meta
+
+    meta = {
+        "urls": [
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "nvidia_cublas_cu12-12.9-py3-none-win_amd64.whl",
+                "yanked": True,
+                "url": "https://example.invalid/yanked.whl",
+                "digests": {"sha256": "0" * 64},
+            },
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "nvidia_cublas_cu12-12.8-py3-none-win_amd64.whl",
+                "yanked": False,
+                "url": "https://example.invalid/win.whl",
+                "digests": {"sha256": "a" * 64},
+            },
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "nvidia_cublas_cu12-12.8-py3-none-manylinux_2_27_x86_64.whl",
+                "yanked": False,
+                "url": "https://example.invalid/linux.whl",
+                "digests": {"sha256": "b" * 64},
+            },
+        ]
+    }
+    assert select_wheel_from_pypi_meta(meta, platform_tag="win_amd64") == (
+        "https://example.invalid/win.whl",
+        "a" * 64,
+    )
+    assert select_wheel_from_pypi_meta(meta, platform_tag="manylinux_x86_64") == (
+        "https://example.invalid/linux.whl",
+        "b" * 64,
+    )
+
+
+def test_download_and_extract_cuda_wheel_verifies_sha256(tmp_path):
+    import hashlib
+    import io
+    import zipfile
+    import pytest
+    from ptater.cuda_env import download_and_extract_cuda_wheel
+
+    wheel_buf = io.BytesIO()
+    with zipfile.ZipFile(wheel_buf, "w") as zf:
+        zf.writestr("nvidia/cublas/bin/cublas64_12.dll", b"cublas-bytes")
+        zf.writestr("nvidia/cublas/bin/unrelated.txt", b"ignore-me")
+    wheel_bytes = wheel_buf.getvalue()
+    valid_sha = hashlib.sha256(wheel_bytes).hexdigest()
+
+    meta = {
+        "urls": [
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "nvidia_cublas_cu12-12.8-py3-none-win_amd64.whl",
+                "yanked": False,
+                "url": "https://example.invalid/cublas.whl",
+                "digests": {"sha256": valid_sha},
+            }
+        ]
+    }
+
+    dest = tmp_path / "cuda"
+    extracted = download_and_extract_cuda_wheel(
+        "nvidia-cublas-cu12",
+        ("cublas64_12.dll",),
+        dest,
+        platform_tag="win_amd64",
+        fetch_json_fn=lambda _u: meta,
+        download_fn=lambda _u, p: p.write_bytes(wheel_bytes),
+    )
+    assert extracted == [dest / "cublas64_12.dll"]
+    assert (dest / "cublas64_12.dll").read_bytes() == b"cublas-bytes"
+    assert not (dest / "unrelated.txt").exists()
+
+    bad_meta = {
+        "urls": [
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "nvidia_cublas_cu12-12.8-py3-none-win_amd64.whl",
+                "yanked": False,
+                "url": "https://example.invalid/cublas.whl",
+                "digests": {"sha256": "f" * 64},
+            }
+        ]
+    }
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        download_and_extract_cuda_wheel(
+            "nvidia-cublas-cu12",
+            ("cublas64_12.dll",),
+            dest,
+            platform_tag="win_amd64",
+            fetch_json_fn=lambda _u: bad_meta,
+            download_fn=lambda _u, p: p.write_bytes(wheel_bytes),
+        )
+
+
+def test_ensure_cuda_runtime_returns_false_without_nvidia_gpu(monkeypatch):
+    from ptater import cuda_env
+
+    monkeypatch.setattr(cuda_env, "configure_cuda_dlls", lambda **_kw: [])
+    monkeypatch.setattr(cuda_env, "_has_cuda_device", lambda: False)
+    called = {"dl": False}
+    monkeypatch.setattr(
+        cuda_env,
+        "download_and_extract_cuda_wheel",
+        lambda *_a, **_kw: called.update(dl=True) or [],
+    )
+    assert cuda_env.ensure_cuda_runtime() is False
+    assert called["dl"] is False
+
+
