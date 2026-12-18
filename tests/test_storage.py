@@ -18,8 +18,10 @@ def test_config_roundtrip(tmp_path):
 
 def test_config_defaults_and_ignores_legacy_keys(tmp_path):
     defaults = AppConfig()
-    assert defaults.preload_whisper is True
-    assert defaults.idle_unload_minutes == 0
+    assert defaults.preload_whisper is False
+    assert defaults.idle_unload_minutes == 5
+    assert defaults.hide_live_transcription is False
+    assert defaults.gpu_context_cleanup is True
 
     legacy_path = tmp_path / "legacy_config.json"
     legacy_path.write_text(

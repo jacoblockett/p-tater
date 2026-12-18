@@ -142,20 +142,35 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         assert 2 * int(_OrbWindow.ORB_RADIUS) == _StreamWindow.COMPACT_H == 40
         assert not hasattr(ov._stream, "_expand_btn")
         assert ov._orb._stop_btn.toolTip() == ""
+        assert ov._orb._toggle_live_btn.toolTip() == ""
         assert ov._orb._cancel_btn.toolTip() == ""
         assert ov._orb._stop_btn.tooltip_text == "Stop"
+        assert ov._orb._toggle_live_btn.tooltip_text == "Hide Live Text"
         assert ov._orb._cancel_btn.tooltip_text == "Cancel"
 
         ov._orb._position_satellites(1.0)
         cancel_cy = ov._orb._cancel_btn.y() + ov._orb._cancel_btn.height() // 2
+        toggle_cy = ov._orb._toggle_live_btn.y() + ov._orb._toggle_live_btn.height() // 2
         stop_cy = ov._orb._stop_btn.y() + ov._orb._stop_btn.height() // 2
-        assert cancel_cy == 29
-        assert stop_cy == 59
+        assert cancel_cy == 22
+        assert toggle_cy == 52
+        assert stop_cy == 82
+        assert ov._orb._toggle_live_btn.x() + ov._orb._toggle_live_btn.width() < ov._orb.ORB_CX - 20
 
         ov._orb._stop_btn.hover_changed.emit(True)
         app.processEvents()
         assert ov._orb._tip_text == "Stop"
         assert ov._orb._tip_target is True
+
+        ov._orb._toggle_live_btn.hover_changed.emit(True)
+        app.processEvents()
+        assert ov._orb._tip_text == "Hide Live Text"
+        assert ov._orb._tip_right_base < ov._orb._toggle_live_btn.x()
+
+        ov._orb.set_live_visible(False)
+        app.processEvents()
+        assert ov._orb._toggle_live_btn.tooltip_text == "Show Live Text"
+        assert ov._orb._tip_text == "Show Live Text"
 
         ov._orb._cancel_btn.hover_changed.emit(True)
         app.processEvents()
@@ -295,3 +310,118 @@ def test_overlay_uses_strictly_neutral_monochrome_palette():
     banned = ("#2E313B", "#31343D", "#17181D", "#8E919B", "#9A9DA8", "#16181D", "#24262E")
     for hx in banned:
         assert hx not in src
+
+
+def test_multi_monitor_outer_edge_clamping_and_anchor_restoration():
+    from PySide6.QtCore import QRect
+    from ptater.ui.overlay import FloatingOverlay, clamp_orb_to_screens
+
+    # 3-monitor 1-2-3 setup (2560x1440 each)
+    m1 = QRect(-2560, 0, 2560, 1440)
+    m2 = QRect(0, 0, 2560, 1440)
+    m3 = QRect(2560, 0, 2560, 1440)
+    screens = [m1, m2, m3]
+
+    # Interior seam crossing works freely (monitor 2 -> monitor 3)
+    cx_seam, cy_seam = clamp_orb_to_screens(2540, 200, screens, stream_w=310, stream_h=40)
+    assert (cx_seam, cy_seam) == (2540, 200)
+
+    # True outer left and right edges stay padded
+    cx_left, _ = clamp_orb_to_screens(-2600, 200, screens, stream_w=0, stream_h=0)
+    assert cx_left == -2560 + 64
+    cx_right_orb, cy_bot_orb = clamp_orb_to_screens(5110, 1435, screens, stream_w=0, stream_h=0)
+    assert cx_right_orb == 5120 - 34
+    assert cy_bot_orb == 1440 - 44
+
+    # Unequal-height monitors (1080p left, 1440p right):
+    # (1) Orb on short_l spanning seam onto tall_r clamps bottom to short_l's 1080 limit
+    short_l = QRect(0, 0, 1920, 1080)
+    tall_r = QRect(1920, 0, 2560, 1440)
+    cx_uneq, cy_uneq = clamp_orb_to_screens(1850, 1020, [short_l, tall_r], stream_w=370, stream_h=224)
+    assert cx_uneq == 1850
+    assert cy_uneq <= 1080 - (10 + (224 - 20))
+    # (2) Coordinates in dead notch below short_l snap cleanly inside tall_r
+    cx_notch, cy_notch = clamp_orb_to_screens(1850, 1300, [short_l, tall_r], stream_w=370, stream_h=224)
+    assert cx_notch >= 1920 + 64
+    assert cy_notch <= 1440 - (10 + (224 - 20))
+
+    # Full anchor restoration cycle on Monitor 3 bottom-right
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=False)
+        ov._all_screens = screens
+        ov._avail_geo = m3
+        ov._dead_center = (3840, 44)
+        ov._orb.set_drag_bounds(screens, stream_size_provider=ov._active_stream_size)
+
+        # Unmoved orb spawns dead-center on monitor; opening live text shifts left; closing returns dead-center
+        assert ov._compute_target_orb_center(live_visible=False, expanded=False) == (3840, 44)
+        open_center = ov._compute_target_orb_center(live_visible=True, expanded=False)
+        assert open_center[0] < 3840
+        assert ov._compute_target_orb_center(live_visible=False, expanded=False) == (3840, 44)
+
+        # Dragged to bottom-right corner with orb-only
+        ov._on_orb_dragged(cx_right_orb, cy_bot_orb)
+        assert ov._compute_target_orb_center(live_visible=False, expanded=False) == (cx_right_orb, cy_bot_orb)
+
+        # Opening compact pill shifts left; expanding drawer shifts further left AND up;
+        # retracting drawer snaps back down & right; hiding live returns to exact user anchor!
+        c_open = ov._compute_target_orb_center(live_visible=True, expanded=False)
+        c_exp = ov._compute_target_orb_center(live_visible=True, expanded=True)
+        assert c_open[0] == 5120 - (10 + 34 + 310)
+        assert c_open[1] == cy_bot_orb
+        assert c_exp[0] == 5120 - (10 + 34 + 370)
+        assert c_exp[1] == 1440 - (10 + (224 - 20))
+        assert ov._compute_target_orb_center(live_visible=True, expanded=False) == c_open
+        assert ov._compute_target_orb_center(live_visible=False, expanded=False) == (cx_right_orb, cy_bot_orb)
+    finally:
+        app.processEvents()
+        ov.close()
+
+
+def test_live_toggle_reveal_swirl_and_cancel_cleanup():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    toggled_events: list[bool] = []
+    ov.toggle_live_requested.connect(toggled_events.append)
+    try:
+        # Start in hide-live mode (orb only, stream hidden)
+        ov.show_listening(live_visible=False)
+        app.processEvents()
+        assert ov._orb.isVisible()
+        assert not ov._stream.isVisible()
+        assert ov._orb._toggle_live_btn.tooltip_text == "Show Live Text"
+
+        # Click hover toggle -> slide-out reveal completes cleanly with stream visible
+        ov._orb.toggle_live_requested.emit()
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline and (ov._transition.isVisible() or not ov._stream.isVisible()):
+            app.processEvents()
+            time.sleep(0.015)
+        assert toggled_events[-1] is True
+        assert ov._stream.isVisible()
+        assert not ov._transition.isVisible()
+
+        # Toggle OFF -> black-hole swirl suck-in closes cleanly leaving only orb
+        ov._orb.toggle_live_requested.emit()
+        assert ov._transition.isVisible()
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline and ov._transition.isVisible():
+            app.processEvents()
+            time.sleep(0.015)
+        assert toggled_events[-1] is False
+        assert not ov._stream.isVisible()
+        assert not ov._transition.isVisible()
+        assert ov._orb.isVisible()
+
+        # Rapid toggle + immediate hide leaves zero dangling overlays
+        ov._orb.toggle_live_requested.emit()
+        app.processEvents()
+        ov.hide()
+        app.processEvents()
+        assert not ov._transition.isVisible()
+        assert not ov._stream.isVisible()
+        assert not ov._orb.isVisible()
+    finally:
+        ov.close()
