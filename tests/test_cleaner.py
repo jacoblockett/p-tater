@@ -136,3 +136,40 @@ def test_entry2_realistic_205_words_and_500_word_latency(cleaner: PurposeBuiltCl
     big_res = cleaner.clean(big)
     assert big_res.elapsed_s < 0.15
     assert "um" not in big_res.text.lower().split()
+
+
+def test_pause_offsets_survive_hyphen_decimal_repairs_and_caret_nlp_bounded(cleaner: PurposeBuiltCleaner):
+    words = [
+        WordSpan("Check", 0.0, 0.2),
+        WordSpan("right", 0.2, 0.4),
+        WordSpan("-hand", 0.4, 0.6),
+        WordSpan("side", 0.6, 0.8),
+        WordSpan("at", 0.8, 0.9),
+        WordSpan("2", 0.9, 1.0),
+        WordSpan(".2", 1.0, 1.1),
+        WordSpan("%", 1.1, 1.2),
+        WordSpan("It", 3.5, 3.7),  # > 1.8s long pause AFTER repaired hyphen & decimal/percent
+        WordSpan("works", 3.7, 4.0),
+    ]
+    res = cleaner.clean("Check right -hand side at 2 .2 % It works", words=words)
+    assert "right-hand side at 2.2%." in res.text
+    assert "It works." in res.text
+
+    seen_inputs: list[str] = []
+
+    class _SpyNlp:
+        def __call__(self, text: str):
+            seen_inputs.append(text)
+            return []
+
+    long_text = " ".join(["Hello"] + ["world"] * 400)
+    out = apply_caret_spacing(long_text, "a", nlp=_SpyNlp())
+    assert out.startswith(" hello ")
+    assert len(seen_inputs) == 1
+    assert len(seen_inputs[0]) <= 120
+
+    local_cleaner = PurposeBuiltCleaner()
+    local_cleaner.load()
+    assert local_cleaner.is_loaded is True
+    local_cleaner.unload()
+    assert local_cleaner.is_loaded is False

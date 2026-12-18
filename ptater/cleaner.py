@@ -59,6 +59,7 @@ _JOIN_CONTRACTED_PREFIXES: frozenset[str] = frozenset({"gon", "wan", "got"})
 _SPLIT_HYPHEN_RE = re.compile(r"([A-Za-z0-9])\s+-(?=[A-Za-z0-9])")
 _SPLIT_DECIMAL_RE = re.compile(r"(?<=\d)\s+\.(?=\d)")
 _SPLIT_PERCENT_RE = re.compile(r"(?<=\d)\s+%")
+_MULTI_SPACE_RE = re.compile(r"\s+")
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,7 @@ def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
         return " " + cleaned
 
     if char_before_caret.isalnum():
-        first_word = cleaned.split()[0].strip(".,?!;:()[]{}\"'")
+        first_word = cleaned.split(None, 1)[0].strip(".,?!;:()[]{}\"'")
         keep_cap = (
             first_word == "I"
             or first_word.startswith("I'")
@@ -100,7 +101,8 @@ def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
         )
         if not keep_cap and nlp is not None:
             try:
-                doc = nlp(cleaned)
+                prefix = " ".join(cleaned.split(None, 12)[:12])[:120]
+                doc = nlp(prefix)
                 if len(doc) > 0 and doc[0].pos_ == "PROPN":
                     keep_cap = True
             except Exception:
@@ -145,10 +147,12 @@ class PurposeBuiltCleaner:
             self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:
-        return
+        with self._lock:
+            self._nlp = None
 
     def format_for_caret(self, text: str, char_before_caret: str) -> str:
-        return apply_caret_spacing(text, char_before_caret, nlp=self._nlp)
+        with self._lock:
+            return apply_caret_spacing(text, char_before_caret, nlp=self._nlp)
 
     @staticmethod
     def _build_text_and_pauses(
@@ -166,17 +170,23 @@ class PurposeBuiltCleaner:
         prev_end: float | None = None
 
         for w in words:
-            tok = w.text.strip()
+            tok = _repair_split_hyphens(w.text.strip())
             if not tok:
                 continue
 
-            if getattr(w, "attach_prev", False) and parts:
-                parts[-1] = parts[-1] + tok
-                cursor += len(tok)
-                prev_end = max(prev_end or 0.0, w.end_s)
-                continue
+            attach_no_space = False
+            if parts:
+                last_part = parts[-1]
+                if getattr(w, "attach_prev", False):
+                    attach_no_space = True
+                elif tok.startswith("-") and len(tok) > 1 and last_part and last_part[-1].isalnum():
+                    attach_no_space = True
+                elif tok.startswith(".") and len(tok) > 1 and tok[1].isdigit() and last_part and last_part[-1].isdigit():
+                    attach_no_space = True
+                elif tok == "%" and last_part and last_part[-1].isdigit():
+                    attach_no_space = True
 
-            if tok.startswith("-") and len(tok) > 1 and parts and parts[-1] and parts[-1][-1].isalnum():
+            if attach_no_space:
                 parts[-1] = parts[-1] + tok
                 cursor += len(tok)
                 prev_end = max(prev_end or 0.0, w.end_s)
@@ -197,7 +207,7 @@ class PurposeBuiltCleaner:
             cursor += len(tok)
             prev_end = max(prev_end or 0.0, w.end_s)
 
-        return _repair_split_hyphens("".join(parts)), pause_before_char
+        return "".join(parts), pause_before_char
 
     @staticmethod
     def _is_punct_tok(tok) -> bool:
@@ -579,7 +589,7 @@ class PurposeBuiltCleaner:
             last_was_sentence_end = False
 
         final_text = " ".join(out_pieces).strip()
-        final_text = re.sub(r"\s+", " ", final_text)
+        final_text = _MULTI_SPACE_RE.sub(" ", final_text)
         final_text = _repair_split_hyphens(final_text)
         if final_text and not final_text.endswith((".", "?", "!", "—")):
             final_text += "."
@@ -590,6 +600,3 @@ class PurposeBuiltCleaner:
             guardrail_notes="",
             elapsed_s=time.monotonic() - t0,
         )
-
-
-Stage2Cleaner = PurposeBuiltCleaner
