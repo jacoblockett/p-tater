@@ -20,8 +20,51 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from ptater.cleaner import _DIGIT_WORD_MAP, _phonetic_skeleton
 from ptater.config import get_app_data_dir
+
+_DIGIT_WORD_MAP: dict[str, str] = {
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+}
+
+
+def _phonetic_skeleton(compact: str) -> str:
+    s = compact.lower()
+    s = re.sub(r"^k", "c", s)
+    for src, dst in (
+        ("ph", "f"),
+        ("qu", "kw"),
+        ("sh", "s"),
+        ("ch", "c"),
+        ("zh", "s"),
+        ("th", "t"),
+        ("wh", "w"),
+        ("ck", "k"),
+        ("ee", "i"),
+        ("ea", "i"),
+        ("oo", "u"),
+        ("ai", "a"),
+        ("ay", "a"),
+        ("pie", "pi"),
+        ("ce", "se"),
+        ("ci", "si"),
+        ("cy", "sy"),
+    ):
+        s = s.replace(src, dst)
+    s = s.replace("k", "c").replace("q", "c").replace("z", "s").replace("y", "i")
+    if not s:
+        return ""
+    head = s[0]
+    tail = re.sub(r"[aeiouh]+", "", s[1:])
+    return re.sub(r"(.)\1+", r"\1", head + tail)
 
 _LOG = logging.getLogger("ptater")
 

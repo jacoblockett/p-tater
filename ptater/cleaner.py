@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import difflib
 import importlib
 import re
 import threading
@@ -60,25 +59,6 @@ _JOIN_CONTRACTED_PREFIXES: frozenset[str] = frozenset({"gon", "wan", "got"})
 _SPLIT_HYPHEN_RE = re.compile(r"([A-Za-z0-9])\s+-(?=[A-Za-z0-9])")
 _SPLIT_DECIMAL_RE = re.compile(r"(?<=\d)\s+\.(?=\d)")
 _SPLIT_PERCENT_RE = re.compile(r"(?<=\d)\s+%")
-_SPOKEN_QUOTE_RE = re.compile(
-    r'\bquote\b[,\s]+([^.?!"]{1,80}?)[,\s]+(?:unquote|end quote)\b',
-    flags=re.IGNORECASE,
-)
-_DIGIT_WORD_MAP: dict[str, str] = {
-    "zero": "0",
-    "one": "1",
-    "two": "2",
-    "three": "3",
-    "four": "4",
-    "five": "5",
-    "six": "6",
-    "seven": "7",
-    "eight": "8",
-    "nine": "9",
-}
-_VOCAB_STOPWORDS: frozenset[str] = frozenset(
-    {"a", "an", "the", "is", "it", "in", "on", "at", "to", "of", "for", "by", "or", "and", "as", "my", "we"}
-)
 
 
 @dataclass(frozen=True)
@@ -94,142 +74,6 @@ def _repair_split_hyphens(text: str) -> str:
     repaired = _SPLIT_DECIMAL_RE.sub(".", repaired)
     repaired = _SPLIT_PERCENT_RE.sub("%", repaired)
     return repaired
-
-
-def _apply_spoken_quotes(text: str) -> str:
-    return _SPOKEN_QUOTE_RE.sub(lambda m: f'"{m.group(1).strip(" ,")}"', text)
-
-
-def _phonetic_skeleton(compact: str) -> str:
-    s = compact.lower()
-    s = re.sub(r"^k", "c", s)
-    for src, dst in (
-        ("ph", "f"),
-        ("qu", "kw"),
-        ("sh", "s"),
-        ("ch", "c"),
-        ("zh", "s"),
-        ("th", "t"),
-        ("wh", "w"),
-        ("ck", "k"),
-        ("ee", "i"),
-        ("ea", "i"),
-        ("oo", "u"),
-        ("ai", "a"),
-        ("ay", "a"),
-        ("pie", "pi"),
-        ("ce", "se"),
-        ("ci", "si"),
-        ("cy", "sy"),
-    ):
-        s = s.replace(src, dst)
-    s = s.replace("k", "c").replace("q", "c").replace("z", "s").replace("y", "i")
-    if not s:
-        return ""
-    head = s[0]
-    tail = re.sub(r"[aeiouh]+", "", s[1:])
-    collapsed = re.sub(r"(.)\1+", r"\1", head + tail)
-    return collapsed
-
-
-def apply_custom_vocabulary(text: str, vocabulary: list[str] | tuple[str, ...] | None) -> str:
-    """Replace phonetic or split-word ASR spellings matching configured custom terms."""
-    if not text or not vocabulary:
-        return text
-
-    terms: list[tuple[str, str, str, bool]] = []
-    for raw_term in vocabulary:
-        term = str(raw_term).strip()
-        if len(term) < 2:
-            continue
-        compact = re.sub(r"[^a-z0-9]", "", term.lower())
-        if len(compact) < 2:
-            continue
-        terms.append((term, compact, _phonetic_skeleton(compact), any(ch.isdigit() for ch in compact)))
-    if not terms:
-        return text
-
-    matches = list(re.finditer(r"[A-Za-z0-9]+(?:[._'-][A-Za-z0-9]+)*", text))
-    if not matches:
-        return text
-
-    out_parts: list[str] = []
-    text_pos = 0
-    idx = 0
-    while idx < len(matches):
-        best_replacement: str | None = None
-        best_end_idx = idx
-        best_score = 0.0
-
-        for span_words in (3, 2, 1):
-            end_idx = idx + span_words - 1
-            if end_idx >= len(matches):
-                continue
-            gap_ok = True
-            for k in range(idx, end_idx):
-                between = text[matches[k].end() : matches[k + 1].start()]
-                if any(ch in ".?!,;:\n\"" for ch in between):
-                    gap_ok = False
-                    break
-            if not gap_ok:
-                continue
-
-            span_start = matches[idx].start()
-            span_end = matches[end_idx].end()
-            raw_tokens = [matches[k].group(0) for k in range(idx, end_idx + 1)]
-            if span_words == 1 and raw_tokens[0].lower() in _VOCAB_STOPWORDS:
-                continue
-
-            cand_compact = re.sub(r"[^a-z0-9]", "", "".join(raw_tokens).lower())
-            cand_digits = re.sub(
-                r"[^a-z0-9]",
-                "",
-                "".join(_DIGIT_WORD_MAP.get(t.lower(), t.lower()) for t in raw_tokens),
-            )
-            cand_phon = _phonetic_skeleton(cand_compact)
-            cand_digits_phon = _phonetic_skeleton(cand_digits)
-
-            for orig_term, v_compact, v_phon, has_digits in terms:
-                c_comp = cand_digits if has_digits else cand_compact
-                c_ph = cand_digits_phon if has_digits else cand_phon
-                if not c_comp:
-                    continue
-                if c_comp == v_compact:
-                    score = 2.0 + span_words * 0.1
-                elif (
-                    c_ph == v_phon
-                    and len(v_compact) >= 4
-                    and abs(len(c_comp) - len(v_compact)) <= 3
-                ):
-                    ratio = difflib.SequenceMatcher(None, c_comp, v_compact).ratio()
-                    if ratio < 0.68:
-                        continue
-                    score = ratio + span_words * 0.05
-                else:
-                    continue
-
-                raw_span = text[span_start:span_end]
-                if raw_span == orig_term:
-                    continue
-                if score > best_score:
-                    best_score = score
-                    best_replacement = orig_term
-                    best_end_idx = end_idx
-
-        if best_replacement is not None:
-            span_start = matches[idx].start()
-            span_end = matches[best_end_idx].end()
-            out_parts.append(text[text_pos:span_start])
-            out_parts.append(best_replacement)
-            text_pos = span_end
-            idx = best_end_idx + 1
-        else:
-            out_parts.append(text[text_pos : matches[idx].end()])
-            text_pos = matches[idx].end()
-            idx += 1
-
-    out_parts.append(text[text_pos:])
-    return "".join(out_parts)
 
 
 def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
@@ -737,8 +581,7 @@ class PurposeBuiltCleaner:
         final_text = " ".join(out_pieces).strip()
         final_text = re.sub(r"\s+", " ", final_text)
         final_text = _repair_split_hyphens(final_text)
-        final_text = _apply_spoken_quotes(final_text)
-        if final_text and not final_text.endswith((".", "?", "!", "—", "\"")):
+        if final_text and not final_text.endswith((".", "?", "!", "—")):
             final_text += "."
 
         return CleanResult(
