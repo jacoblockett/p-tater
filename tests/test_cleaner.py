@@ -2,7 +2,7 @@
 
 import pytest
 
-from ptater.cleaner import PurposeBuiltCleaner
+from ptater.cleaner import PurposeBuiltCleaner, apply_caret_spacing
 from ptater.transcriber import WordSpan
 
 
@@ -64,7 +64,7 @@ def test_collapses_stutters_while_keeping_three_sentence_reiteration(cleaner: Pu
     assert "It completely ruins my train of thought." in reit_res.text
 
 
-def test_pause_timestamps_trail_off_pivot_and_long_break(cleaner: PurposeBuiltCleaner):
+def test_pause_timestamps_pivot_and_single_stream_no_paragraph_breaks(cleaner: PurposeBuiltCleaner):
     words = [
         WordSpan("I", 0.0, 0.1), WordSpan("was", 0.1, 0.3), WordSpan("going", 0.3, 0.5),
         WordSpan("to", 0.5, 0.6), WordSpan("check", 0.6, 0.8), WordSpan("the", 0.8, 0.9),
@@ -73,8 +73,29 @@ def test_pause_timestamps_trail_off_pivot_and_long_break(cleaner: PurposeBuiltCl
     ]
     res = cleaner.clean(" ".join(w.text for w in words), words=words)
     assert "the—" in res.text
-    assert "\n\n" in res.text
+    assert "\n" not in res.text
     assert "Let's open settings." in res.text
+
+
+def test_strips_whisper_pause_ellipses_and_joins_gonna_wanna_gotta(cleaner: PurposeBuiltCleaner):
+    raw = "Moving to a different... Process, and that is... Not even gonna wanna gotta work."
+    res = cleaner.clean(raw)
+    assert "..." not in res.text
+    assert "Moving to a different process, and that is not even gonna wanna gotta work." == res.text
+
+
+def test_apply_caret_spacing_rules(cleaner: PurposeBuiltCleaner):
+    assert cleaner.format_for_caret("  Hello world.  ", "") == "Hello world."
+    assert cleaner.format_for_caret("Hello world.", " ") == "Hello world."
+    assert cleaner.format_for_caret("Hello world.", "\n") == "Hello world."
+    assert cleaner.format_for_caret("Hello world.", ".") == " Hello world."
+    assert cleaner.format_for_caret("Hello world.", ",") == " Hello world."
+    assert cleaner.format_for_caret("Hello world.", "?") == " Hello world."
+    assert cleaner.format_for_caret("Hello world.", "d") == " hello world."
+    assert cleaner.format_for_caret("I think so.", "d") == " I think so."
+    assert cleaner.format_for_caret("I'm ready.", "d") == " I'm ready."
+    assert cleaner.format_for_caret("Windows works.", "d") == " Windows works."
+    assert apply_caret_spacing("API works.", "d") == " API works."
 
 
 def test_entry2_realistic_205_words_and_500_word_latency(cleaner: PurposeBuiltCleaner):
@@ -95,6 +116,8 @@ def test_entry2_realistic_205_words_and_500_word_latency(cleaner: PurposeBuiltCl
     )
     res = cleaner.clean(entry2)
     assert res.elapsed_s < 0.10
+    assert "..." not in res.text
+    assert "\n" not in res.text
     assert "right-hand" in res.text
     assert "fluid-like" in res.text
     assert "I'm not able to see my most recent words" in res.text

@@ -7,6 +7,7 @@ from ptater.targeting import (
     TargetSnapshot,
     _read_clipboard_text,
     capture_focused_target,
+    decide_delivery_action,
     get_cursor_monitor_work_rect,
     is_same_target,
     is_target_alive,
@@ -120,3 +121,53 @@ def test_clipboard_roundtrip_and_fresh_process_64bit_read():
     finally:
         if prior is not None:
             write_clipboard_text(prior)
+
+
+def test_decide_delivery_action_text_input_only_rules():
+    input_a = TargetSnapshot(
+        hwnd=100,
+        process_name="antigravity.exe",
+        app_name="Antigravity",
+        window_title="Antigravity",
+        control_type="ComboBox",
+        control_name="Message input",
+        runtime_id=(1, 100),
+        is_text_input=True,
+    )
+    mic_button = TargetSnapshot(
+        hwnd=100,
+        process_name="antigravity.exe",
+        app_name="Antigravity",
+        window_title="Antigravity",
+        control_type="Button",
+        control_name="Microphone",
+        runtime_id=(1, 200),
+        is_text_input=False,
+    )
+    input_b = TargetSnapshot(
+        hwnd=200,
+        process_name="notepad.exe",
+        app_name="Notepad",
+        window_title="notes.txt",
+        control_type="Edit",
+        runtime_id=(2, 100),
+        is_text_input=True,
+    )
+    explorer_list = TargetSnapshot(
+        hwnd=300,
+        process_name="explorer.exe",
+        app_name="File Explorer",
+        window_title="Downloads",
+        control_type="ListItem",
+        runtime_id=(3, 100),
+        is_text_input=False,
+    )
+
+    assert decide_delivery_action(input_a, input_a, True) == "paste_original"
+    assert decide_delivery_action(input_a, mic_button, True) == "paste_original"
+    assert decide_delivery_action(input_a, explorer_list, True) == "paste_original"
+    assert decide_delivery_action(input_a, input_b, True) == "prompt_both"
+    assert decide_delivery_action(input_a, input_b, False) == "prompt_closed_with_current"
+    assert decide_delivery_action(explorer_list, input_b, True) == "paste_current"
+    assert decide_delivery_action(explorer_list, explorer_list, True) == "prompt_copy_only"
+    assert decide_delivery_action(input_a, explorer_list, False) == "prompt_copy_only"
