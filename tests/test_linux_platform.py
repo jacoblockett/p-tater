@@ -214,10 +214,82 @@ def test_linux_xdg_config_and_autostart(monkeypatch, tmp_path):
 
 def test_linux_shell_scripts_use_lf_only():
     repo_root = Path(__file__).resolve().parent.parent
-    for rel in ("scripts/install_linux.sh", "scripts/uninstall_linux.sh"):
-        raw = (repo_root / rel).read_bytes()
-        assert b"\r" not in raw, f"CR byte found in {rel}"
-        assert raw.startswith(b"#!/usr/bin/env bash\n")
+    raw = (repo_root / "packaging" / "build_linux_appimage.sh").read_bytes()
+    assert b"\r" not in raw, "CR byte found in packaging/build_linux_appimage.sh"
+    assert raw.startswith(b"#!/usr/bin/env bash\n")
+
+
+def test_deb_package_builder_produces_valid_archive(tmp_path):
+    import importlib.util
+    import io
+    import tarfile
+
+    repo_root = Path(__file__).resolve().parent.parent
+    mod_path = repo_root / "packaging" / "build_linux_deb.py"
+    spec = importlib.util.spec_from_file_location("ptater_build_linux_deb", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    deb_path = mod.build_deb(repo_root=repo_root, output_path=tmp_path / "p-tater_0.1.0_all.deb")
+    raw = deb_path.read_bytes()
+    assert raw.startswith(b"!<arch>\n")
+
+    # Parse ar members
+    pos = 8
+    members: dict[str, bytes] = {}
+    while pos < len(raw):
+        hdr = raw[pos:pos + 60]
+        assert len(hdr) == 60
+        name = hdr[:16].decode("ascii").strip()
+        size = int(hdr[48:58].decode("ascii").strip())
+        pos += 60
+        payload = raw[pos:pos + size]
+        members[name] = payload
+        pos += size + (size % 2)
+
+    assert list(members.keys()) == ["debian-binary", "control.tar.gz", "data.tar.gz"]
+    assert members["debian-binary"] == b"2.0\n"
+
+    with tarfile.open(fileobj=io.BytesIO(members["control.tar.gz"]), mode="r:gz") as ctf:
+        cnames = ctf.getnames()
+        assert "./control" in cnames
+        for script_name in ("./postinst", "./postrm"):
+            assert script_name in cnames
+            info = ctf.getmember(script_name)
+            assert (info.mode & 0o777) == 0o755
+            content = ctf.extractfile(info).read()
+            assert b"\r" not in content
+
+    with tarfile.open(fileobj=io.BytesIO(members["data.tar.gz"]), mode="r:gz") as dtf:
+        dnames = set(dtf.getnames())
+        assert "./usr/bin/p-tater" in dnames
+        assert "./usr/share/applications/p-tater.desktop" in dnames
+        assert "./usr/share/icons/hicolor/256x256/apps/p-tater.png" in dnames
+        assert "./etc/udev/rules.d/80-p-tater-uinput.rules" in dnames
+        assert "./opt/p-tater/pyproject.toml" in dnames
+        assert "./opt/p-tater/ptater/__main__.py" in dnames
+
+
+def test_frozen_assets_dir_and_autostart(monkeypatch, tmp_path):
+    from ptater import app as app_mod
+
+    frozen_assets = tmp_path / "bundle_assets"
+    frozen_assets.mkdir()
+    monkeypatch.setattr(app_mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_mod.sys, "_MEIPASS", str(tmp_path), raising=False)
+    frozen_assets.rename(tmp_path / "assets")
+    assert app_mod._assets_dir() == tmp_path / "assets"
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr(settings_dialog.sys, "platform", "linux", raising=False)
+    monkeypatch.setattr(settings_dialog.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(settings_dialog.sys, "executable", "/opt/p-tater/P-Tater", raising=False)
+    settings_dialog.set_autostart(True, tmp_path)
+    desktop = (tmp_path / "autostart" / "p-tater.desktop").read_text(encoding="utf-8")
+    assert "Exec=/opt/p-tater/P-Tater" in desktop
+    settings_dialog.set_autostart(False, tmp_path)
+    assert not (tmp_path / "autostart" / "p-tater.desktop").exists()
 
 
 def test_wayland_paste_cmds_ordering_and_runtime_fallback():
