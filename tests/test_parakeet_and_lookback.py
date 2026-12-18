@@ -190,3 +190,74 @@ def test_config_and_settings_dialog_asr_engine_and_custom_vocab(tmp_path: Path) 
             assert saved_items[0].asr_engine == "whisper"
         finally:
             dlg.close()
+
+
+def test_merge_parakeet_tokens_strips_special_tokens() -> None:
+    tokens = ["<unk>", " Hel", "lo", "<blk>", " wor", "<blank>", "ld", "<unk>", "."]
+    timestamps = [i * 0.1 for i in range(len(tokens))]
+    spans = merge_parakeet_tokens(tokens, timestamps)
+    assert [w.text for w in spans] == ["Hello", "world."]
+
+    only_unk = merge_parakeet_tokens(["<unk>", "<unk>", "<blk>"], [0.0, 0.1, 0.2])
+    assert only_unk == []
+
+
+def test_parakeet_cuda_fp16_uses_basic_opt_and_sanitizes_audio(monkeypatch, tmp_path: Path) -> None:
+    import types
+    import numpy as np
+    from ptater import transcriber
+
+    captured: dict[str, object] = {}
+
+    class _FakeSessOpts:
+        def __init__(self) -> None:
+            self.graph_optimization_level = None
+            self.log_severity_level = None
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=_FakeSessOpts,
+        GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_BASIC="BASIC"),
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+
+    class _FakeResult:
+        tokens = []
+        timestamps = []
+        end_timestamps = []
+        text = "<unk> clean text <unk>"
+
+    class _FakeAdapter:
+        def get_providers(self):
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def with_timestamps(self):
+            return self
+
+        def recognize(self, audio, sample_rate=16000):
+            captured["audio_finite"] = bool(np.all(np.isfinite(audio)))
+            captured["sample_rate"] = sample_rate
+            return _FakeResult()
+
+    def _fake_load_model(_onnx_id, **kwargs):
+        captured["load_kwargs"] = kwargs
+        return _FakeAdapter()
+
+    fake_onnx_asr = types.SimpleNamespace(load_model=_fake_load_model)
+
+    monkeypatch.setitem(__import__("sys").modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(__import__("sys").modules, "onnx_asr", fake_onnx_asr)
+    monkeypatch.setattr(transcriber, "configure_cuda_dlls", lambda: [])
+    monkeypatch.setattr(transcriber, "ensure_cuda_runtime", lambda **_kw: True)
+    monkeypatch.setattr(transcriber, "ensure_local_parakeet_model", lambda *_a, **_kw: tmp_path)
+
+    eng = transcriber.ParakeetEngine()
+    eng.load()
+    assert eng.device == "cuda"
+    so = captured["load_kwargs"]["sess_options"]
+    assert so.graph_optimization_level == "BASIC"
+    assert so.log_severity_level == 3
+
+    dirty = np.array([np.nan, np.inf, -np.inf] + [0.01] * 3200, dtype=np.float32)
+    words = eng.transcribe_segment(dirty)
+    assert captured["audio_finite"] is True
+    assert [w.text for w in words] == ["clean", "text"]

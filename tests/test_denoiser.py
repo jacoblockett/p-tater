@@ -178,3 +178,22 @@ def test_audio_recorder_indexed_slice_rms_cache_and_failure_cleanup(monkeypatch)
     assert hung.flushed is False
     hung.release.set()
     worker.join(timeout=1.0)
+
+
+def test_denoiser_session_guards_non_finite_output():
+    from ptater.denoiser import DenoiserSession
+
+    class _BadStream:
+        def process(self, x, _sr):
+            out = x.copy()
+            out[0] = np.nan
+            return out
+
+        def flush(self):
+            return np.array([np.inf, 0.0], dtype=np.float32)
+
+    sess = DenoiserSession(_BadStream(), sample_rate=16000)
+    raw = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+    res = sess.process_chunk(raw)
+    assert np.allclose(res, raw)
+    assert sess.flush().size == 0

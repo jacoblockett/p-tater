@@ -38,16 +38,20 @@ class DenoiserSession:
         if x.size == 0:
             return x
         try:
-            out = self._stream.process(x, self._sample_rate)
-            return np.ascontiguousarray(out, dtype=np.float32).reshape(-1)
+            out = np.ascontiguousarray(self._stream.process(x, self._sample_rate), dtype=np.float32).reshape(-1)
+            if not np.all(np.isfinite(out)):
+                return x
+            return out
         except Exception:
             return x
 
     def flush(self) -> np.ndarray:
         """Flush buffered tail audio at the end of a recording."""
         try:
-            out = self._stream.flush()
-            return np.ascontiguousarray(out, dtype=np.float32).reshape(-1)
+            out = np.ascontiguousarray(self._stream.flush(), dtype=np.float32).reshape(-1)
+            if not np.all(np.isfinite(out)):
+                return np.empty((0,), dtype=np.float32)
+            return out
         except Exception:
             return np.empty((0,), dtype=np.float32)
 

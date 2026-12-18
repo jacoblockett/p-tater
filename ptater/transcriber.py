@@ -50,6 +50,7 @@ _PARAKEET_FP16_MODEL_FILES = (
     "config.json",
 )
 _PARAKEET_FP16_ALLOW_PATTERNS = ["*.json", "*.txt", "*fp16*", "nemo128.onnx"]
+_PARAKEET_SPECIAL_TOKEN_RE = re.compile(r"<(?:unk|blk|blank|pad|sos|eos)>", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -365,29 +366,32 @@ def merge_parakeet_tokens(
     for idx, raw_tok in enumerate(tokens):
         if not raw_tok:
             continue
+        cleaned_tok = _PARAKEET_SPECIAL_TOKEN_RE.sub("", raw_tok)
+        if not cleaned_tok:
+            continue
         t_start = time_offset_s + float(timestamps[idx]) if idx < len(timestamps) else cur_end
         if end_timestamps is not None and idx < len(end_timestamps):
             t_end = time_offset_s + float(end_timestamps[idx])
         else:
             t_end = t_start
 
-        if raw_tok.strip() == "":
+        if cleaned_tok.strip() == "":
             if cur_text:
                 words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
                 cur_text = ""
             force_new = True
             continue
 
-        starts_new = force_new or raw_tok[0].isspace() or not cur_text
+        starts_new = force_new or cleaned_tok[0].isspace() or not cur_text
         if starts_new:
             if cur_text:
                 words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
-            cur_text = raw_tok.lstrip()
+            cur_text = cleaned_tok.lstrip()
             cur_start = t_start
             cur_end = max(t_start, t_end)
             force_new = False
         else:
-            cur_text += raw_tok
+            cur_text += cleaned_tok
             cur_end = max(cur_end, t_end)
 
     if cur_text:
@@ -463,6 +467,19 @@ def _session_uses_cuda(obj, depth: int = 0) -> bool:
     return False
 
 
+def _create_parakeet_cuda_session_options(ort):
+    """Build ONNX Runtime SessionOptions avoiding CUDA FP16 L2 fusion corruption."""
+    sess_opts_cls = getattr(ort, "SessionOptions", None)
+    opt_level_enum = getattr(ort, "GraphOptimizationLevel", None)
+    basic_level = getattr(opt_level_enum, "ORT_ENABLE_BASIC", None)
+    if sess_opts_cls is None or basic_level is None:
+        return None
+    so = sess_opts_cls()
+    so.graph_optimization_level = basic_level
+    so.log_severity_level = 3
+    return so
+
+
 class ParakeetEngine:
     """Thread-safe local NVIDIA Parakeet TDT 0.6B ONNX ASR engine preferring CUDA FP16 with CPU INT8 fallback."""
 
@@ -528,12 +545,15 @@ class ParakeetEngine:
                     )
                     if on_status:
                         on_status("Loading Parakeet TDT on GPU...")
-                    base = onnx_asr.load_model(
-                        onnx_id,
-                        path=str(fp16_dir),
-                        quantization="fp16",
-                        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
-                    )
+                    cuda_sess_opts = _create_parakeet_cuda_session_options(ort)
+                    load_kwargs: dict[str, object] = {
+                        "path": str(fp16_dir),
+                        "quantization": "fp16",
+                        "providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+                    }
+                    if cuda_sess_opts is not None:
+                        load_kwargs["sess_options"] = cuda_sess_opts
+                    base = onnx_asr.load_model(onnx_id, **load_kwargs)
                     if _session_uses_cuda(base):
                         with self._lock, self._gen_lock:
                             if gen != self._load_gen:
@@ -591,6 +611,8 @@ class ParakeetEngine:
         if self._model is None:
             self.load()
         mono = np.asarray(audio_np, dtype=np.float32).reshape(-1)
+        if not np.all(np.isfinite(mono)):
+            mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
         with self._lock:
             if self._model is None:
                 return []
@@ -608,7 +630,7 @@ class ParakeetEngine:
                 time_offset_s=time_offset_s,
             )
 
-        text = str(getattr(res, "text", res) or "").strip()
+        text = _PARAKEET_SPECIAL_TOKEN_RE.sub("", str(getattr(res, "text", res) or "")).strip()
         if not text:
             return []
         dur_s = mono.size / float(SAMPLE_RATE)
