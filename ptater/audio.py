@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import sounddevice as sd
@@ -65,10 +66,12 @@ class AudioRecorder:
         device: int | str | None = None,
         on_level: Callable[[float, float], None] | None = None,
         on_spectrum: Callable[[list[float]], None] | None = None,
+        denoiser: Any | None = None,
     ) -> None:
         self._device = device
         self._on_level = on_level
         self._on_spectrum = on_spectrum
+        self._denoiser = denoiser
         self._lock = threading.Lock()
         self._frames: list[np.ndarray] = []
         self._total_samples = 0
@@ -76,6 +79,8 @@ class AudioRecorder:
         self._start_ts = 0.0
         self._running = False
         self._latest_rms = 0.0
+        self._raw_queue: queue.Queue[np.ndarray | None] | None = None
+        self._worker_thread: threading.Thread | None = None
 
     @property
     def is_running(self) -> bool:
@@ -92,6 +97,38 @@ class AudioRecorder:
         with self._lock:
             return self._total_samples
 
+    def _append_and_emit(self, chunk: np.ndarray) -> None:
+        if chunk.size == 0:
+            return
+        rms = float(np.sqrt(np.mean(chunk * chunk)))
+        with self._lock:
+            self._frames.append(chunk)
+            self._total_samples += int(chunk.shape[0])
+            self._latest_rms = rms
+        if self._on_level is not None:
+            try:
+                self._on_level(rms, self.elapsed_seconds)
+            except Exception:
+                pass
+        if self._on_spectrum is not None:
+            try:
+                bands = extract_voice_bands(chunk, SAMPLE_RATE, 32)
+                self._on_spectrum(bands)
+            except Exception:
+                pass
+
+    def _denoise_worker(self) -> None:
+        q = self._raw_queue
+        denoiser = self._denoiser
+        if q is None or denoiser is None:
+            return
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            cleaned = denoiser.process_chunk(item)
+            self._append_and_emit(cleaned)
+
     def start(self, device: int | str | None = None) -> None:
         if device is not None or self._device is not None:
             target_dev = device if device is not None else self._device
@@ -106,26 +143,25 @@ class AudioRecorder:
         self._start_ts = time.monotonic()
         self._running = True
 
+        if self._denoiser is not None:
+            self._raw_queue = queue.Queue()
+            self._worker_thread = threading.Thread(
+                target=self._denoise_worker, name="PTaterAudioDenoise", daemon=True
+            )
+            self._worker_thread.start()
+        else:
+            self._raw_queue = None
+            self._worker_thread = None
+
         def callback(indata: np.ndarray, frames: int, time_info, status) -> None:
+            del frames, time_info, status
             if not self._running:
                 return
             mono = np.array(indata[:, 0], dtype=np.float32, copy=True)
-            rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-            with self._lock:
-                self._frames.append(mono)
-                self._total_samples += int(mono.shape[0])
-                self._latest_rms = rms
-            if self._on_level is not None:
-                try:
-                    self._on_level(rms, self.elapsed_seconds)
-                except Exception:
-                    pass
-            if self._on_spectrum is not None:
-                try:
-                    bands = extract_voice_bands(mono, SAMPLE_RATE, 32)
-                    self._on_spectrum(bands)
-                except Exception:
-                    pass
+            if self._raw_queue is not None:
+                self._raw_queue.put(mono)
+            else:
+                self._append_and_emit(mono)
 
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE,
@@ -172,6 +208,18 @@ class AudioRecorder:
             except Exception:
                 pass
             self._stream = None
+
+        if self._raw_queue is not None and self._worker_thread is not None:
+            self._raw_queue.put(None)
+            self._worker_thread.join(timeout=2.0)
+            self._worker_thread = None
+            self._raw_queue = None
+            if self._denoiser is not None:
+                tail = self._denoiser.flush()
+                if tail.size:
+                    with self._lock:
+                        self._frames.append(tail)
+                        self._total_samples += int(tail.shape[0])
 
         with self._lock:
             if not self._frames:
