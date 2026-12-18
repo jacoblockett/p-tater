@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from ptater.audio import list_input_devices
-from ptater.config import AppConfig, normalize_asr_engine, normalize_custom_vocabulary
+from ptater.config import AppConfig, normalize_asr_engine
 from ptater.hotkey import (
     MAX_CHORD_KEYS,
     evdev_code_to_key_name,
@@ -1012,16 +1012,6 @@ class SettingsDialog(QDialog):
 
         self._long_pause_s = _StepperControl(0.80, 6.00, 0.10, decimals=2, suffix=" s", parent=cleanup_card)
         cleanup_card.add_row("Long Pause Break", self._long_pause_s)
-
-        self._custom_vocab = QLineEdit(cleanup_card)
-        self._custom_vocab.setFixedHeight(34)
-        self._custom_vocab.setFont(_clean_font(9.5))
-        self._custom_vocab.setPlaceholderText("CachyOS, PySide6, spaCy, P-Tater")
-        cleanup_card.add_row(
-            "Custom Vocabulary",
-            self._custom_vocab,
-            "Comma-separated proper nouns and tech terms",
-        )
         bl.addWidget(cleanup_card)
 
         # 4. Model & Startup
@@ -1152,7 +1142,6 @@ class SettingsDialog(QDialog):
 
         self._pause_s.setValue(self._config.pause_threshold_s)
         self._long_pause_s.setValue(self._config.long_pause_threshold_s)
-        self._custom_vocab.setText(", ".join(self._config.custom_vocabulary))
         engine = normalize_asr_engine(self._config.asr_engine)
         eng_idx = self._asr_engine.findData(engine)
         self._asr_engine.setCurrentIndex(max(0, eng_idx))
@@ -1173,7 +1162,6 @@ class SettingsDialog(QDialog):
         self._config.noise_suppression = str(self._noise_combo.currentData() or "medium")
         self._config.pause_threshold_s = float(self._pause_s.value())
         self._config.long_pause_threshold_s = float(self._long_pause_s.value())
-        self._config.custom_vocabulary = normalize_custom_vocabulary(self._custom_vocab.text())
         self._config.asr_engine = normalize_asr_engine(self._asr_engine.currentData())
         self._config.idle_unload_minutes = int(self._idle_unload_min.value())
         self._config.whisper_model = self._whisper_model.text().strip() or "large-v3-turbo"

@@ -15,7 +15,7 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixma
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater.audio import AudioRecorder
-from ptater.cleaner import PurposeBuiltCleaner, apply_custom_vocabulary
+from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import (
     AppConfig,
     get_app_data_dir,
@@ -446,7 +446,6 @@ class PTaterApp(QObject):
         cleanup_enabled = self._config.cleanup_enabled
         pause_s = self._config.pause_threshold_s
         long_pause_s = self._config.long_pause_threshold_s
-        custom_vocab = list(self._config.custom_vocabulary)
 
         def worker() -> None:
             try:
@@ -461,17 +460,15 @@ class PTaterApp(QObject):
                         pause_s=pause_s,
                         long_pause_s=long_pause_s,
                     )
-                    out_text = apply_custom_vocabulary(clean_res.text, custom_vocab)
                     self._sig_finalize_done.emit(
                         raw_text,
-                        out_text,
+                        clean_res.text,
                         duration_s,
                         "cleaned",
                         clean_res.guardrail_notes,
                     )
                 else:
-                    out_text = apply_custom_vocabulary(raw_text, custom_vocab)
-                    self._sig_finalize_done.emit(raw_text, out_text, duration_s, "raw", "")
+                    self._sig_finalize_done.emit(raw_text, raw_text, duration_s, "raw", "")
             except Exception as exc:
                 _LOG.exception("Error finalizing dictation")
                 self._sig_finalize_error.emit(str(exc))

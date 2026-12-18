@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -48,23 +48,6 @@ def normalize_asr_engine(value: object) -> str:
     return "whisper" if raw == "whisper" else "parakeet"
 
 
-def normalize_custom_vocabulary(value: object) -> list[str]:
-    if isinstance(value, str):
-        items = value.split(",")
-    elif isinstance(value, (list, tuple)):
-        items = [str(v) for v in value]
-    else:
-        return []
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for raw in items:
-        term = raw.strip()
-        if term and term.lower() not in seen:
-            seen.add(term.lower())
-            cleaned.append(term)
-    return cleaned
-
-
 @dataclass
 class AppConfig:
     hotkey_mode: str = "double_tap"
@@ -75,7 +58,6 @@ class AppConfig:
     parakeet_model: str = "nemo-parakeet-tdt-0.6b-v2"
     whisper_model: str = "large-v3-turbo"
     context_lookback_enabled: bool = False
-    custom_vocabulary: list[str] = field(default_factory=list)
     input_device: int | str | None = None
     noise_suppression: str = "medium"
     pause_threshold_s: float = 0.85
@@ -107,8 +89,6 @@ def load_config(path: Path | None = None) -> AppConfig:
         filtered["hotkey_mode"] = normalize_hotkey_mode(filtered["hotkey_mode"])
     if "asr_engine" in filtered:
         filtered["asr_engine"] = normalize_asr_engine(filtered["asr_engine"])
-    if "custom_vocabulary" in filtered:
-        filtered["custom_vocabulary"] = normalize_custom_vocabulary(filtered["custom_vocabulary"])
     if "noise_suppression" in filtered:
         filtered["noise_suppression"] = normalize_suppression_level(filtered["noise_suppression"])
     filtered["context_lookback_enabled"] = bool(filtered.get("context_lookback_enabled", False))

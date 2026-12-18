@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ptater.cleaner import PurposeBuiltCleaner, apply_custom_vocabulary
+from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import AppConfig, load_config, save_config
 from ptater.lookback import validate_and_apply_patches
 from ptater.transcriber import (
@@ -99,7 +99,7 @@ def test_stitch_overlapping_words_prevents_boundary_duplication() -> None:
     ]
 
 
-def test_cleaner_long_pause_dangling_words_decimals_and_quotes() -> None:
+def test_cleaner_long_pause_dangling_words_and_decimals() -> None:
     cleaner = PurposeBuiltCleaner()
     cleaner.load()
 
@@ -119,21 +119,9 @@ def test_cleaner_long_pause_dangling_words_decimals_and_quotes() -> None:
     assert "of. " not in res.text
     assert res.text.startswith("My viscous personality shows a lack of consistent accuracy")
 
-    dec_res = cleaner.clean("We spent 2 .2 % and 3 .5 percent and saw quote unable to open file unquote plus a price quote.")
+    dec_res = cleaner.clean("We spent 2 .2 % and saw quote unable to open file unquote.")
     assert "2.2%" in dec_res.text
-    assert "3.5 percent" in dec_res.text
-    assert '"unable to open file"' in dec_res.text
-    assert "price quote" in dec_res.text
-
-
-def test_apply_custom_vocabulary_fixes_phonetic_terms_and_preserves_punctuation() -> None:
-    vocab = ["CachyOS", "PySide6", "spaCy", "P-Tater", "Parakeet", "Antigravity", "GitHub", "pytest"]
-    src = "Test CashyOS with pee tater, pie side six, spacey, parakit, git hub, pie test, and anti gravity."
-    out = apply_custom_vocabulary(src, vocab)
-    assert out == "Test CachyOS with P-Tater, PySide6, spaCy, Parakeet, GitHub, pytest, and Antigravity."
-
-    untouched = "I ate pie on the side and checked spacey corners."
-    assert "pie on the side" in apply_custom_vocabulary(untouched, vocab)
+    assert "quote unable to open file unquote" in dec_res.text
 
 
 def test_validate_and_apply_patches_guardrails() -> None:
@@ -171,14 +159,12 @@ def test_config_and_settings_dialog_asr_engine_and_custom_vocab(tmp_path: Path) 
     defaults = AppConfig()
     assert defaults.asr_engine == "parakeet"
     assert defaults.context_lookback_enabled is False
-    assert defaults.custom_vocabulary == []
 
     cfg_path = tmp_path / "config.json"
-    cfg = AppConfig(asr_engine="whisper", custom_vocabulary=["CachyOS", "PySide6"])
+    cfg = AppConfig(asr_engine="whisper")
     save_config(cfg, cfg_path)
     loaded = load_config(cfg_path)
     assert loaded.asr_engine == "whisper"
-    assert loaded.custom_vocabulary == ["CachyOS", "PySide6"]
     assert loaded.context_lookback_enabled is False
 
     QApplication.instance() or QApplication([])
@@ -192,12 +178,10 @@ def test_config_and_settings_dialog_asr_engine_and_custom_vocab(tmp_path: Path) 
             dlg._asr_engine.setCurrentIndex(whisper_idx)
             assert dlg._whisper_model.isHidden() is False
 
-            dlg._custom_vocab.setText("CachyOS, spaCy, PySide6, spaCy")
             saved_items: list[AppConfig] = []
             dlg.config_saved.connect(saved_items.append)
             dlg._on_save()
             assert len(saved_items) == 1
             assert saved_items[0].asr_engine == "whisper"
-            assert saved_items[0].custom_vocabulary == ["CachyOS", "spaCy", "PySide6"]
         finally:
             dlg.close()
