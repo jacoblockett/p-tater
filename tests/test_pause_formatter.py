@@ -57,3 +57,33 @@ def test_silence_hallucination_filter():
         )
         is False
     )
+
+
+
+def test_streaming_session_low_rms_threshold_and_finalize_always_transcribes_soft_speech():
+    import numpy as np
+    from ptater.transcriber import StreamingSession
+
+    assert StreamingSession.SILENCE_RMS_THRESHOLD <= 0.005
+
+    class _StubRecorder:
+        def stop(self):
+            return np.zeros(8000, dtype=np.float32)
+
+    class _StubEngine:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe_segment(self, audio_slice, *, time_offset_s=0.0, initial_prompt=None, fast_partial=False):
+            del audio_slice, time_offset_s, initial_prompt, fast_partial
+            self.calls += 1
+            return [WordSpan("soft", 0.0, 0.2), WordSpan("hello", 0.25, 0.45)]
+
+    engine = _StubEngine()
+    sess = StreamingSession(recorder=_StubRecorder(), engine=engine)
+    assert sess._speech_detected_in_active is False
+    raw, words, dur = sess.finalize()
+    assert engine.calls == 1
+    assert raw == "soft hello"
+    assert len(words) == 2
+    assert abs(dur - 0.5) < 1e-6
