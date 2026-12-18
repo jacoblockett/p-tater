@@ -51,6 +51,45 @@ _PARAKEET_FP16_MODEL_FILES = (
 )
 _PARAKEET_FP16_ALLOW_PATTERNS = ["*.json", "*.txt", "*fp16*", "nemo128.onnx"]
 _PARAKEET_SPECIAL_TOKEN_RE = re.compile(r"<(?:unk|blk|blank|pad|sos|eos)>", re.IGNORECASE)
+_VAD_LOCK = threading.Lock()
+_VAD_FALLBACK_WARNED = False
+
+
+def _trim_speech_with_vad(
+    mono: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+) -> tuple[np.ndarray, float] | None:
+    """Gate silence and trim leading/trailing silence using bundled Silero VAD."""
+    global _VAD_FALLBACK_WARNED
+    if mono.size < int(sample_rate * 0.12):
+        return None
+    if float(np.max(np.abs(mono))) < 0.0008:
+        return None
+    try:
+        from faster_whisper import vad as fw_vad
+
+        opts = fw_vad.VadOptions(
+            threshold=0.45,
+            min_speech_duration_ms=120,
+            min_silence_duration_ms=350,
+            speech_pad_ms=250,
+        )
+        with _VAD_LOCK:
+            chunks = fw_vad.get_speech_timestamps(mono, vad_options=opts)
+    except Exception as exc:
+        if not _VAD_FALLBACK_WARNED:
+            _LOG.warning("Silero VAD unavailable for Parakeet; using RMS silence gate: %s", exc)
+            _VAD_FALLBACK_WARNED = True
+        rms = float(np.sqrt(np.mean(mono * mono)))
+        return None if rms < 0.0015 else (mono, 0.0)
+
+    if not chunks:
+        return None
+    start_idx = max(0, int(chunks[0]["start"]))
+    end_idx = min(mono.size, int(chunks[-1]["end"]))
+    if end_idx - start_idx < int(sample_rate * 0.12):
+        return None
+    return mono[start_idx:end_idx], start_idx / float(sample_rate)
 
 
 @dataclass(frozen=True)
@@ -608,16 +647,21 @@ class ParakeetEngine:
         del initial_prompt, fast_partial
         if audio_np.size < int(SAMPLE_RATE * 0.12):
             return []
-        if self._model is None:
-            self.load()
         mono = np.asarray(audio_np, dtype=np.float32).reshape(-1)
         if not np.all(np.isfinite(mono)):
             mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
+        trimmed = _trim_speech_with_vad(mono, SAMPLE_RATE)
+        if trimmed is None:
+            return []
+        speech_mono, trim_offset_s = trimmed
+        effective_offset = time_offset_s + trim_offset_s
+        if self._model is None:
+            self.load()
         with self._lock:
             if self._model is None:
                 return []
             self.last_used_ts = time.monotonic()
-            res = self._model.recognize(mono, sample_rate=SAMPLE_RATE)
+            res = self._model.recognize(speech_mono, sample_rate=SAMPLE_RATE)
 
         tokens = list(getattr(res, "tokens", None) or [])
         timestamps = list(getattr(res, "timestamps", None) or [])
@@ -627,20 +671,20 @@ class ParakeetEngine:
                 tokens,
                 timestamps,
                 end_timestamps if end_timestamps else None,
-                time_offset_s=time_offset_s,
+                time_offset_s=effective_offset,
             )
 
         text = _PARAKEET_SPECIAL_TOKEN_RE.sub("", str(getattr(res, "text", res) or "")).strip()
         if not text:
             return []
-        dur_s = mono.size / float(SAMPLE_RATE)
+        dur_s = speech_mono.size / float(SAMPLE_RATE)
         raw_words = text.split()
         step = dur_s / max(1, len(raw_words))
         return [
             WordSpan(
                 text=tok,
-                start_s=time_offset_s + i * step,
-                end_s=time_offset_s + (i + 1) * step,
+                start_s=effective_offset + i * step,
+                end_s=effective_offset + (i + 1) * step,
             )
             for i, tok in enumerate(raw_words)
         ]
@@ -888,12 +932,22 @@ def is_silence_hallucination(
     return False
 
 
-def create_asr_engine(config) -> ParakeetEngine | WhisperEngine:
+def create_asr_engine(config, *, isolated: bool = False):
     """Instantiate the configured speech recognition engine cleanly."""
     engine_kind = str(getattr(config, "asr_engine", "parakeet") or "parakeet").strip().lower()
     if engine_kind == "whisper":
-        return WhisperEngine(getattr(config, "whisper_model", "large-v3-turbo"))
-    return ParakeetEngine(getattr(config, "parakeet_model", "nemo-parakeet-tdt-0.6b-v2"))
+        model_name = getattr(config, "whisper_model", "large-v3-turbo")
+        if isolated:
+            from ptater.asr_worker import SubprocessASREngine
+
+            return SubprocessASREngine("whisper", model_name)
+        return WhisperEngine(model_name)
+    model_name = getattr(config, "parakeet_model", "nemo-parakeet-tdt-0.6b-v2")
+    if isolated:
+        from ptater.asr_worker import SubprocessParakeetEngine
+
+        return SubprocessParakeetEngine(model_name)
+    return ParakeetEngine(model_name)
 
 
 class StreamingSession:

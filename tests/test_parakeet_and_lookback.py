@@ -249,6 +249,11 @@ def test_parakeet_cuda_fp16_uses_basic_opt_and_sanitizes_audio(monkeypatch, tmp_
     monkeypatch.setattr(transcriber, "configure_cuda_dlls", lambda: [])
     monkeypatch.setattr(transcriber, "ensure_cuda_runtime", lambda **_kw: True)
     monkeypatch.setattr(transcriber, "ensure_local_parakeet_model", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(
+        transcriber,
+        "_trim_speech_with_vad",
+        lambda mono, _sr=16000: (mono, 0.0),
+    )
 
     eng = transcriber.ParakeetEngine()
     eng.load()
@@ -261,3 +266,85 @@ def test_parakeet_cuda_fp16_uses_basic_opt_and_sanitizes_audio(monkeypatch, tmp_
     words = eng.transcribe_segment(dirty)
     assert captured["audio_finite"] is True
     assert [w.text for w in words] == ["clean", "text"]
+
+
+def test_parakeet_silero_vad_blocks_silence_and_trims_speech_offsets(monkeypatch) -> None:
+    import numpy as np
+    from ptater import transcriber
+
+    zeros = np.zeros(32000, dtype=np.float32)
+    quiet_noise = (np.random.default_rng(0).standard_normal(32000) * 0.0005).astype(np.float32)
+    dc = np.full(32000, 0.0004, dtype=np.float32)
+    assert transcriber._trim_speech_with_vad(zeros, 16000) is None
+    assert transcriber._trim_speech_with_vad(quiet_noise, 16000) is None
+    assert transcriber._trim_speech_with_vad(dc, 16000) is None
+
+    # ParakeetEngine never invokes recognize() when VAD rejects silence
+    eng = transcriber.ParakeetEngine()
+    called = {"recognize": False}
+
+    class _MockModel:
+        def recognize(self, *_a, **_kw):
+            called["recognize"] = True
+            return None
+
+    eng._model = _MockModel()
+    assert eng.transcribe_segment(zeros) == []
+    assert eng.transcribe_segment(quiet_noise) == []
+    assert called["recognize"] is False
+
+    # Trimmed speech offset shifts timestamps accurately
+    monkeypatch.setattr(
+        transcriber,
+        "_trim_speech_with_vad",
+        lambda mono, _sr=16000: (mono[16000:32000], 1.0),
+    )
+
+    class _OffsetResult:
+        tokens = [" Hi"]
+        timestamps = [0.2]
+        end_timestamps = [0.6]
+        text = "Hi"
+
+    class _OffsetModel:
+        def recognize(self, audio, sample_rate=16000):
+            assert audio.size == 16000
+            return _OffsetResult()
+
+    eng._model = _OffsetModel()
+    words = eng.transcribe_segment(np.full(48000, 0.02, dtype=np.float32), time_offset_s=5.0)
+    assert len(words) == 1
+    assert words[0].text == "Hi"
+    assert words[0].start_s == pytest.approx(6.2)
+    assert words[0].end_s == pytest.approx(6.6)
+
+
+def test_subprocess_asr_engine_protocol_and_isolation() -> None:
+    import socket
+    from ptater.asr_worker import (
+        SubprocessASREngine,
+        SubprocessParakeetEngine,
+        _recv_frame,
+        _send_frame,
+    )
+
+    s1, s2 = socket.socketpair()
+    try:
+        payload = b"\x00\x01\x02\x03" * 8
+        _send_frame(s1, {"op": "ping", "n": 42}, payload)
+        hdr, data = _recv_frame(s2)
+        assert hdr == {"op": "ping", "n": 42}
+        assert data == payload
+    finally:
+        s1.close()
+        s2.close()
+
+    p_eng = SubprocessParakeetEngine("nemo-parakeet-tdt-0.6b-v2")
+    w_eng = SubprocessASREngine("whisper", "base")
+    assert p_eng.engine_kind == "parakeet"
+    assert w_eng.engine_kind == "whisper"
+    assert hasattr(p_eng, "transcribe_full_audio") is True
+    assert hasattr(w_eng, "transcribe_full_audio") is False
+    assert p_eng.is_loaded is False
+    p_eng.unload()
+    w_eng.unload()
