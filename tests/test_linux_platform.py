@@ -76,6 +76,8 @@ def test_linux_clipboard_and_paste_command_builders():
     assert platform_linux.build_clipboard_read_cmd("wayland", which_fn=lambda n: n if n in wayland_tools else None) == [
         "wl-paste",
         "--no-newline",
+        "--type",
+        "text/plain",
     ]
     assert platform_linux.build_clipboard_write_cmd("wayland", which_fn=lambda n: n if n in wayland_tools else None) == [
         "wl-copy"
@@ -514,5 +516,50 @@ def test_ensure_cuda_runtime_returns_false_without_nvidia_gpu(monkeypatch):
     )
     assert cuda_env.ensure_cuda_runtime() is False
     assert called["dl"] is False
+
+
+def test_ydotoold_stale_file_ignored_and_wayland_compositor_probe(monkeypatch, tmp_path):
+    stale_sock = tmp_path / ".ydotool_socket"
+    stale_sock.write_text("stale", encoding="utf-8")
+    monkeypatch.setattr(platform_linux.shutil, "which", lambda _n: None)
+    assert platform_linux.is_ydotoold_running(env={"YDOTOOL_SOCKET": str(stale_sock)}) is False
+
+    # Wayland Hyprland probe extracts terminal process name
+    monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "test-sig")
+    monkeypatch.setattr(platform_linux.shutil, "which", lambda n: "/usr/bin/hyprctl" if n == "hyprctl" else None)
+    monkeypatch.setattr(
+        platform_linux.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout='{"class": "kitty", "title": "bash"}'),
+    )
+    from ptater.targeting import TERMINAL_PROCESSES, TargetSnapshot, friendly_app_name
+
+    snap = platform_linux.capture_focused_target(TargetSnapshot, friendly_app_name, TERMINAL_PROCESSES)
+    assert snap.process_name == "kitty"
+    assert snap.process_name.lower() in TERMINAL_PROCESSES
+
+    # X11 get_monitor_work_rect uses window rect monitor instead of cursor when available
+    monkeypatch.setattr(platform_linux, "detect_display_server", lambda _e=None: "x11")
+    monkeypatch.setattr(platform_linux, "get_window_rect", lambda _h: (2600, 100, 3000, 500))
+    monkeypatch.setattr(platform_linux, "get_monitor_work_rect_for_window_rect", lambda r: (2560, 0, 5120, 1400) if r else None)
+    assert platform_linux.get_monitor_work_rect(12345) == (2560, 0, 5120, 1400)
+
+
+def test_cuda_env_disk_probe_and_user_agent(monkeypatch, tmp_path):
+    import sys
+    from ptater import __version__, cuda_env
+
+    assert cuda_env._user_agent() == f"P-Tater/{__version__}"
+    if sys.platform == "win32":
+        d = tmp_path / "cuda"
+        d.mkdir()
+        (d / "cublas64_12.dll").write_bytes(b"1")
+        (d / "cublasLt64_12.dll").write_bytes(b"2")
+        monkeypatch.setattr(cuda_env, "_candidate_win_cuda_dirs", lambda: [d])
+        assert cuda_env.has_cuda_files_on_disk(include_cudnn=False) is True
+        assert cuda_env.has_cuda_files_on_disk(include_cudnn=True) is False
+        (d / "cudnn64_9.dll").write_bytes(b"3")
+        assert cuda_env.has_cuda_files_on_disk(include_cudnn=True) is True
 
 

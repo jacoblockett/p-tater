@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Callable, Mapping
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import time
 from typing import Any
@@ -37,7 +40,7 @@ def build_clipboard_read_cmd(
     """Build the command to read plain text from the desktop clipboard."""
     if session_type == "wayland":
         if which_fn("wl-paste"):
-            return ["wl-paste", "--no-newline"]
+            return ["wl-paste", "--no-newline", "--type", "text/plain"]
         if not _has_x11_fallback(env):
             return None
     if which_fn("xclip"):
@@ -119,8 +122,30 @@ def build_paste_cmd(
     return cmds[0] if cmds else None
 
 
+def _can_connect_unix_socket(sock_path: str) -> bool:
+    if not hasattr(socket, "AF_UNIX"):
+        return False
+    try:
+        if not Path(sock_path).is_socket():
+            return False
+    except OSError:
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.15)
+        sock.connect(sock_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def is_ydotoold_running(env: Mapping[str, str] | None = None) -> bool:
-    """Check if the ydotoold daemon or its socket appears active."""
+    """Check if the ydotoold daemon or its socket is live and accepting connections."""
     source = env if env is not None else os.environ
     socket_candidates: list[str] = []
     if source.get("YDOTOOL_SOCKET"):
@@ -129,11 +154,8 @@ def is_ydotoold_running(env: Mapping[str, str] | None = None) -> bool:
         socket_candidates.append(f"/run/user/{os.getuid()}/.ydotool_socket")
     socket_candidates.append("/tmp/.ydotool_socket")
     for sock in socket_candidates:
-        try:
-            if Path(sock).exists():
-                return True
-        except OSError:
-            pass
+        if _can_connect_unix_socket(sock):
+            return True
     if shutil.which("pgrep"):
         try:
             proc = subprocess.run(
@@ -250,6 +272,24 @@ def _reap_clipboard_procs() -> None:
         except Exception:
             pass
     _CLIPBOARD_PROCS[:] = still_alive
+
+
+def reap_all_clipboard_procs() -> None:
+    """Terminate and reap any lingering background clipboard helper processes on shutdown."""
+    for proc in list(_CLIPBOARD_PROCS):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    _CLIPBOARD_PROCS.clear()
+
+
+atexit.register(reap_all_clipboard_procs)
 
 
 def write_clipboard_text(
@@ -436,7 +476,11 @@ def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
 
 
 def get_monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
-    del hwnd
+    if hwnd > 1 and detect_display_server() == "x11":
+        win_rect = get_window_rect(hwnd)
+        work = get_monitor_work_rect_for_window_rect(win_rect)
+        if work is not None:
+            return work
     return get_cursor_monitor_work_rect()
 
 
@@ -452,12 +496,73 @@ def _proc_name_for_pid(pid_str: str) -> str:
     return ""
 
 
+def _find_sway_focused(node: dict[str, Any]) -> dict[str, Any] | None:
+    if node.get("focused") and (node.get("app_id") or node.get("window_properties")):
+        return node
+    for child in node.get("nodes") or ():
+        if isinstance(child, dict):
+            found = _find_sway_focused(child)
+            if found is not None:
+                return found
+    for child in node.get("floating_nodes") or ():
+        if isinstance(child, dict):
+            found = _find_sway_focused(child)
+            if found is not None:
+                return found
+    return None
+
+
+def _probe_wayland_active_window() -> tuple[str, str] | None:
+    """Query Hyprland or Sway IPC for the focused Wayland window app class and title."""
+    try:
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            proc = subprocess.run(
+                ["hyprctl", "activewindow", "-j"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=0.25,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict):
+                    proc_name = str(data.get("class") or data.get("initialClass") or "").strip()
+                    title = str(data.get("title") or "").strip()
+                    if proc_name:
+                        return proc_name, title
+        elif os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+            proc = subprocess.run(
+                ["swaymsg", "-t", "get_tree"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=0.25,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                tree = json.loads(proc.stdout)
+                if isinstance(tree, dict):
+                    node = _find_sway_focused(tree)
+                    if node is not None:
+                        props = node.get("window_properties") or {}
+                        proc_name = str(node.get("app_id") or props.get("class") or "").strip()
+                        title = str(node.get("name") or "").strip()
+                        if proc_name:
+                            return proc_name, title
+    except Exception:
+        pass
+    return None
+
+
 def capture_focused_target(
     snapshot_cls: type[Any],
     friendly_name_fn: Callable[[str], str],
     terminal_procs: frozenset[str],
 ):
-    """Capture active window metadata on X11 via xdotool or sentinel focus target on Wayland."""
+    """Capture active window metadata on X11 via xdotool or Wayland compositor probe/sentinel."""
     del terminal_procs
     session = detect_display_server()
     monitor_rect = get_cursor_monitor_work_rect()
@@ -479,6 +584,19 @@ def capture_focused_target(
                 window_title=title,
                 monitor_work_rect=win_monitor_rect,
                 window_rect=win_rect,
+                is_text_input=True,
+            )
+
+    if session == "wayland":
+        wl_info = _probe_wayland_active_window()
+        if wl_info is not None:
+            proc_name, title = wl_info
+            return snapshot_cls(
+                hwnd=1,
+                process_name=proc_name,
+                app_name=friendly_name_fn(proc_name),
+                window_title=title,
+                monitor_work_rect=monitor_rect,
                 is_text_input=True,
             )
 
