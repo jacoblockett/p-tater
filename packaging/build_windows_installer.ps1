@@ -124,7 +124,7 @@ if (-not $iscc) {
 }
 
 Write-Host "Compiling Windows Setup wizard via $iscc..."
-& $iscc (Join-Path $RepoRoot "packaging\ptater.iss")
+& $iscc "/DAppVersion=$Version" (Join-Path $RepoRoot "packaging\ptater.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed." }
 
 $SetupExe = Join-Path $RepoRoot "dist\installer\P-Tater-Setup-v$Version.exe"

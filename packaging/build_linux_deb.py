@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+import re
 import tarfile
 import time
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-_INIT_NS: dict[str, object] = {}
-exec((REPO_ROOT / "ptater" / "__init__.py").read_text(encoding="utf-8"), _INIT_NS)
-VERSION = str(_INIT_NS["__version__"])
+_INIT_TEXT = (REPO_ROOT / "ptater" / "__init__.py").read_text(encoding="utf-8")
+_VER_MATCH = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', _INIT_TEXT)
+if not _VER_MATCH:
+    raise RuntimeError("Could not parse __version__ from ptater/__init__.py")
+VERSION = _VER_MATCH.group(1)
 DEFAULT_OUTPUT = REPO_ROOT / "dist" / "installer" / f"p-tater_{VERSION}_all.deb"
 
 CONTROL_TEXT = f"""Package: p-tater
@@ -57,7 +60,7 @@ case "${1:-}" in
         "$VENV_DIR/bin/python" -m pip install --upgrade pip
         "$VENV_DIR/bin/python" -m pip install -e "$INSTALL_DIR"
         if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-            "$VENV_DIR/bin/python" -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 || true
+            "$VENV_DIR/bin/python" -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 onnxruntime-gpu || true
         fi
         "$VENV_DIR/bin/python" -m spacy download en_core_web_sm
 
@@ -212,7 +215,7 @@ def build_deb(repo_root: Path = REPO_ROOT, output_path: Path = DEFAULT_OUTPUT) -
     with tarfile.open(fileobj=data_buf, mode="w:gz") as tf:
         _add_tar_dir(tf, repo_root / "ptater", "./opt/p-tater/ptater", mtime=mtime)
         _add_tar_dir(tf, repo_root / "assets", "./opt/p-tater/assets", mtime=mtime)
-        for root_file in ("pyproject.toml", "README.md", "LICENSE"):
+        for root_file in ("pyproject.toml", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
             src = repo_root / root_file
             if src.is_file():
                 _add_tar_bytes(

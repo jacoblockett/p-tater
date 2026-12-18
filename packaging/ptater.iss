@@ -1,9 +1,13 @@
 ; Inno Setup 6 installer script for P-Tater
 
+#ifndef AppVersion
+  #define AppVersion "0.2.0"
+#endif
+
 [Setup]
 AppId={{8E9D5C4A-3B72-4D9E-A8F1-5C21B60A9E12}
 AppName=P-Tater
-AppVersion=0.2.0
+AppVersion={#AppVersion}
 AppPublisher=P-Tater
 AppPublisherURL=https://github.com/jacoblockett/p-tater
 AppSupportURL=https://github.com/jacoblockett/p-tater/issues
@@ -16,7 +20,7 @@ SetupIconFile=..\assets\potato.ico
 UninstallDisplayIcon={app}\P-Tater.exe
 UninstallDisplayName=P-Tater
 OutputDir=..\dist\installer
-OutputBaseFilename=P-Tater-Setup-v0.2.0
+OutputBaseFilename=P-Tater-Setup-v{#AppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern

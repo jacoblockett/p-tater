@@ -563,3 +563,52 @@ def test_cuda_env_disk_probe_and_user_agent(monkeypatch, tmp_path):
         assert cuda_env.has_cuda_files_on_disk(include_cudnn=True) is True
 
 
+def test_packaging_scripts_and_deb_notices(tmp_path):
+    import importlib.util
+    import io
+    import pathlib
+    import tarfile
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    appimage_bytes = (repo_root / "packaging" / "build_linux_appimage.sh").read_bytes()
+    assert b"\r\n" not in appimage_bytes
+    appimage_text = appimage_bytes.decode("utf-8")
+    assert "0.1.0" not in appimage_text
+    assert "ptater/__init__.py" in appimage_text
+
+    spec_text = (repo_root / "packaging" / "ptater.spec").read_text(encoding="utf-8")
+    assert "ptater.guardrail" not in spec_text
+    assert "assets/generate_icons.py" in spec_text
+    assert "ctranslate2/converters/" in spec_text
+
+    mod_path = repo_root / "packaging" / "build_linux_deb.py"
+    spec = importlib.util.spec_from_file_location("ptater_build_linux_deb_notices", mod_path)
+    assert spec is not None and spec.loader is not None
+    deb_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(deb_mod)
+
+    deb_path = deb_mod.build_deb(repo_root=repo_root, output_path=tmp_path / "p-tater_test.deb")
+    raw = deb_path.read_bytes()
+    assert raw.startswith(b"!<arch>\n")
+
+    # Parse ar entries to verify control.tar.gz and data.tar.gz contents
+    pos = 8
+    entries = {}
+    while pos < len(raw):
+        hdr = raw[pos : pos + 60]
+        pos += 60
+        name = hdr[:16].decode("ascii").strip()
+        size = int(hdr[48:58].decode("ascii").strip())
+        payload = raw[pos : pos + size]
+        pos += size + (size % 2)
+        entries[name] = payload
+
+    with tarfile.open(fileobj=io.BytesIO(entries["control.tar.gz"]), mode="r:gz") as ctf:
+        postinst = ctf.extractfile("./postinst").read().decode("utf-8")
+        assert "onnxruntime-gpu" in postinst
+
+    with tarfile.open(fileobj=io.BytesIO(entries["data.tar.gz"]), mode="r:gz") as dtf:
+        names = set(dtf.getnames())
+        assert "./opt/p-tater/THIRD_PARTY_NOTICES.txt" in names
+
+

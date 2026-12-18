@@ -25,7 +25,6 @@ hiddenimports: list[str] = [
     "ptater.config",
     "ptater.cuda_env",
     "ptater.denoiser",
-    "ptater.guardrail",
     "ptater.hotkey",
     "ptater.lookback",
     "ptater.platform_linux",
@@ -36,7 +35,9 @@ hiddenimports: list[str] = [
     "ptater.ui.history_dialog",
     "ptater.ui.overlay",
     "ptater.ui.settings_dialog",
+    "ptater.ui.theme",
     "ptater.vram_guard",
+    "ptater.win32_api",
     "deepfilter_stream",
     "onnx_asr",
     "onnxruntime",
@@ -49,7 +50,7 @@ hiddenimports: list[str] = [
     "spacy",
 ]
 
-for pkg in ("faster_whisper", "onnx_asr", "deepfilter_stream", "_sounddevice_data"):
+for pkg in ("faster_whisper", "deepfilter_stream", "_sounddevice_data"):
     try:
         datas += collect_data_files(pkg)
     except Exception:
@@ -180,6 +181,17 @@ def _keep_bundle_entry(entry: tuple[str, str, str]) -> bool:
     )
     if dest.startswith(blocked_prefixes):
         return False
+    if dest == "assets/generate_icons.py":
+        return False
+    if dest.startswith("ctranslate2/converters/"):
+        return False
+    if "/tests/" in dest or dest.startswith("tests/"):
+        return False
+    if dest.startswith("spacy/lang/"):
+        sub = dest[len("spacy/lang/") :]
+        head = sub.split("/", 1)[0]
+        if "/" in sub and head not in ("en", "xx", "__pycache__"):
+            return False
     if dest.endswith("opengl32sw.dll") or dest == "pyside6/opengl32sw.dll":
         return False
     if "onnxruntime_providers_tensorrt" in dest:
