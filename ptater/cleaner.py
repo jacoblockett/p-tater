@@ -222,6 +222,7 @@ class PurposeBuiltCleaner:
 
         drop: list[bool] = [False] * len(tokens)
         stripped_ellipsis_indices: set[int] = set()
+        replace_with_period_indices: set[int] = set()
         n = len(tokens)
 
         # Pass 1: Pure hesitation fillers ("um", "uh", "erm", "ooh", etc.), Whisper pause ellipses,
@@ -276,6 +277,10 @@ class PurposeBuiltCleaner:
                 if not keep and (comma_before or comma_after or prev_w in {"think", "guess", "well", "so"}):
                     drop[i] = True
                     drop[i + 1] = True
+
+            elif w1 == "i." and w2 == "mean":
+                replace_with_period_indices.add(i)
+                drop[i + 1] = True
 
             elif (
                 i + 2 < n
@@ -432,6 +437,12 @@ class PurposeBuiltCleaner:
             if drop[i]:
                 if i in stripped_ellipsis_indices:
                     saw_stripped_ellipsis = True
+                continue
+
+            if i in replace_with_period_indices:
+                if out_pieces and not out_pieces[-1].endswith((".", "?", "!", "—")):
+                    out_pieces[-1] = out_pieces[-1].rstrip(",;:") + "."
+                last_was_sentence_end = True
                 continue
 
             is_punct = self._is_punct_tok(tok)

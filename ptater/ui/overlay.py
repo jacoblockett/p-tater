@@ -409,13 +409,13 @@ class _OrbWindow(QWidget):
                 wire_path.lineTo(px, py)
         wire_path.closeSubpath()
 
-        halo_alpha = int(38 + 90 * self._amp)
+        halo_alpha = int(95 + 75 * self._amp)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, halo_alpha), 3.6))
+        painter.setPen(QPen(QColor(0, 0, 0, halo_alpha), 3.4))
         painter.drawPath(wire_path)
 
-        wire_alpha = int(175 + 80 * self._amp)
-        painter.setPen(QPen(QColor(255, 255, 255, wire_alpha), 1.5))
+        wire_alpha = int(185 + 70 * self._amp)
+        painter.setPen(QPen(QColor(255, 255, 255, wire_alpha), 1.6))
         painter.drawPath(wire_path)
 
         # Pure circular monochrome potato core
