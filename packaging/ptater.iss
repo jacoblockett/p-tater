@@ -47,6 +47,65 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\P-Tater.exe"; Description: "Launch P-Tater"; Flags: nowait postinstall skipifsilent
 
 [Code]
+function IsPTaterRunning(): Boolean;
+begin
+  Result := CheckForMutexes('Local\PTaterDictationSingleInstance');
+end;
+
+function StopPTaterProcess(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM P-Tater.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
+  Result := not IsPTaterRunning();
+end;
+
+function EnsurePTaterStopped(ActionText: String; IsSilent: Boolean): Boolean;
+begin
+  Result := True;
+  if not IsPTaterRunning() then
+    Exit;
+
+  if IsSilent then
+  begin
+    Result := StopPTaterProcess();
+    Exit;
+  end;
+
+  if MsgBox(
+    'P-Tater is currently running and must be closed before ' + ActionText + '.' + #13#10#13#10 +
+    'Close P-Tater now and continue?',
+    mbConfirmation,
+    MB_YESNO
+  ) = IDYES then
+  begin
+    if not StopPTaterProcess() then
+    begin
+      MsgBox(
+        'Could not close P-Tater automatically. Please quit P-Tater from the system tray and try again.',
+        mbError,
+        MB_OK
+      );
+      Result := False;
+    end;
+  end
+  else
+  begin
+    Result := False;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := EnsurePTaterStopped('installing or updating', WizardSilent);
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := EnsurePTaterStopped('uninstalling', UninstallSilent);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
