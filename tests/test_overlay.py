@@ -766,3 +766,66 @@ def test_orb_processing_peak_is_tight_and_unclipped():
         assert r_bot <= r_opp + 1
     finally:
         orb.close()
+
+
+def test_orb_glides_down_on_start_and_slides_up_calm_on_animated_hide():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        # 1. Start dictation glides down from above top edge
+        ov.show_listening(live_visible=True)
+        assert ov._lifecycle_mode == "enter"
+        _start_cx, start_cy = ov._orb.orb_global_center()
+        assert start_cy < ov._dead_center[1]
+
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and ov._lifecycle_mode == "enter":
+            app.processEvents()
+            time.sleep(0.015)
+
+        assert ov._lifecycle_mode == ""
+        assert ov._orb.orb_global_center() == ov._dead_center
+        assert ov._host.windowOpacity() >= 0.99
+        assert ov._orb.isVisible()
+
+        # 2. Finishing while suck-close is active waits for suck-close, then glides up calmly
+        ov.show_processing("Cleaning...")
+        assert ov._transition.isVisible()
+        ov.hide(animate=True)
+        assert ov._pending_exit_after_suck is True
+        # Duplicate animated hide call while pending/exiting stays idempotent
+        ov.hide(animate=True)
+        assert ov._pending_exit_after_suck is True
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and (ov._pending_exit_after_suck or ov._exiting or ov._host.isVisible()):
+            app.processEvents()
+            time.sleep(0.015)
+
+        assert ov._pending_exit_after_suck is False
+        assert ov._exiting is False
+        assert ov._orb._processing is False
+        assert not ov._orb.isVisible()
+        assert not ov._host.isVisible()
+
+        # 3. Calling show_listening mid-exit cancels exit and re-enters cleanly
+        ov.show_listening(live_visible=False, animate=False)
+        app.processEvents()
+        ov.hide(animate=True)
+        assert ov._exiting is True
+        assert ov._lifecycle_mode == "exit"
+
+        ov.show_listening(live_visible=True, animate=True)
+        assert ov._exiting is False
+        assert ov._lifecycle_mode == "enter"
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and ov._lifecycle_mode == "enter":
+            app.processEvents()
+            time.sleep(0.015)
+
+        assert ov._orb.isVisible()
+        assert ov._host.isVisible()
+        assert ov._orb.orb_global_center() == ov._dead_center
+        assert ov._host.windowOpacity() >= 0.99
+    finally:
+        ov.close()

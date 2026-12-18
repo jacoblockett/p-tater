@@ -481,6 +481,7 @@ class _OrbWindow(QWidget):
         self._spin_boost = 0.0
         self._processing = False
         self._proc_angle = 0.0
+        self._exiting = False
         self._was_idle_flat = False
 
         self._hovered = False
@@ -596,6 +597,7 @@ class _OrbWindow(QWidget):
         self._spin_boost = 0.0
         self._processing = False
         self._proc_angle = 0.0
+        self._exiting = False
         self._hovered = False
         self._sat_progress = 0.0
         self._retract_lock_until = 0.0
@@ -634,6 +636,7 @@ class _OrbWindow(QWidget):
         self._sat_anim.stop()
         self._tip_anim.stop()
         self._processing = False
+        self._exiting = False
         self._hovered = False
         self._sat_progress = 0.0
         self._retract_lock_until = 0.0
@@ -644,6 +647,31 @@ class _OrbWindow(QWidget):
         self._position_satellites(0.0)
         self.hide()
         self._notify_host()
+
+    def enter_calm_exit(self) -> None:
+        """Stop active animations and leave a calm neutral orb visible for exit glide."""
+        self._wire_timer.stop()
+        self._retract_timer.stop()
+        self._sat_anim.stop()
+        self._tip_anim.stop()
+        self._processing = False
+        self._hovered = False
+        self._sat_progress = 0.0
+        self._retract_lock_until = 0.0
+        self._spin_boost = 0.0
+        self._target_bands = [0.0] * 32
+        self._smooth_bands = [0.0] * 32
+        self._target_energy = 0.0
+        self._energy = 0.0
+        self._was_idle_flat = True
+        self._tip_text = ""
+        self._tip_progress = 0.0
+        self._tip_target = False
+        self._drag_offset = None
+        self._exiting = True
+        self.unsetCursor()
+        self._position_satellites(0.0)
+        self.update()
 
     def collapse_satellites(self, *, lock_s: float = 0.35) -> None:
         """Immediately retract the orbiting left menu and clear its tooltip."""
@@ -815,6 +843,8 @@ class _OrbWindow(QWidget):
             self._retract_timer.start()
 
     def mouseMoveEvent(self, event) -> None:
+        if self._exiting:
+            return
         pos = event.position().toPoint()
         if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
             new_top_left = event.globalPosition().toPoint() - self._drag_offset
@@ -841,6 +871,8 @@ class _OrbWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        if self._exiting:
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._is_in_orb(event.position().toPoint()):
             self._drag_offset = event.globalPosition().toPoint() - self.global_pos()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
@@ -1948,6 +1980,7 @@ class _StreamWindow(QWidget):
         *,
         all_screens: list[QRect] | None = None,
         show_window: bool = True,
+        fade: bool = True,
     ) -> None:
         self._flash_timer.stop()
         self._size_anim.stop()
@@ -1973,7 +2006,14 @@ class _StreamWindow(QWidget):
         self._set_exact_content_size(self.COMPACT_W, self.COMPACT_H)
         self._position_beside_orb()
         if show_window:
-            self._fade_in()
+            if fade:
+                self._fade_in()
+            else:
+                self._hiding_after_fade = False
+                self._fade_anim.stop()
+                self._fade_opacity = 1.0
+                self.show()
+                self._notify_host()
         else:
             self.hide()
 
@@ -2232,6 +2272,15 @@ class FloatingOverlay(QObject):
         self._orb_glide_anim = QVariantAnimation(self)
         self._orb_glide_anim.valueChanged.connect(self._on_orb_glide_step)
 
+        self._lifecycle_mode = ""  # "", "enter", "exit"
+        self._lifecycle_from = (960, 44)
+        self._lifecycle_to = (960, 44)
+        self._exiting = False
+        self._pending_exit_after_suck = False
+        self._lifecycle_anim = QVariantAnimation(self)
+        self._lifecycle_anim.valueChanged.connect(self._on_lifecycle_step)
+        self._lifecycle_anim.finished.connect(self._on_lifecycle_finished)
+
         self._orb.set_drag_bounds(
             self._all_screens,
             stream_size_provider=self._active_stream_size,
@@ -2303,13 +2352,100 @@ class FloatingOverlay(QObject):
         self._orb.center_on(cx, cy)
         self._stream.update_anchor(cx, cy)
 
+    def _cancel_lifecycle_anim(self, *, snap_enter_target: bool = False) -> None:
+        self._lifecycle_anim.stop()
+        self._pending_exit_after_suck = False
+        self._exiting = False
+        was_enter = self._lifecycle_mode == "enter"
+        self._lifecycle_mode = ""
+        if snap_enter_target and was_enter:
+            self._orb.center_on(*self._lifecycle_to)
+            if self._stream.isVisible():
+                self._stream.update_anchor(*self._lifecycle_to)
+        self._host.setWindowOpacity(1.0)
+
+    def _start_enter_glide(
+        self,
+        cx: int,
+        start_cy: int,
+        target_cy: int,
+        *,
+        duration_ms: int = 240,
+    ) -> None:
+        self._lifecycle_mode = "enter"
+        self._lifecycle_from = (cx, start_cy)
+        self._lifecycle_to = (cx, target_cy)
+        self._host.setWindowOpacity(0.0)
+        self._lifecycle_anim.setDuration(duration_ms)
+        self._lifecycle_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._lifecycle_anim.setStartValue(0.0)
+        self._lifecycle_anim.setEndValue(1.0)
+        self._lifecycle_anim.start()
+
+    def _start_exit_glide(self, *, duration_ms: int = 210) -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
+        self._lifecycle_anim.stop()
+        self._pending_exit_after_suck = False
+        self._exiting = True
+        self._stream.collapse_silent()
+        self._stream.hide()
+        self._orb.enter_calm_exit()
+        cur_cx, cur_cy = self._orb.orb_global_center()
+        scr = _nearest_screen_rect(cur_cx, cur_cy, self._all_screens)
+        off_top_y = scr.y() - 32
+        exit_cy = off_top_y if (cur_cy - off_top_y) <= 120 else (cur_cy - 96)
+        self._lifecycle_mode = "exit"
+        self._lifecycle_from = (cur_cx, cur_cy)
+        self._lifecycle_to = (cur_cx, exit_cy)
+        self._lifecycle_anim.setDuration(duration_ms)
+        self._lifecycle_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._lifecycle_anim.setStartValue(0.0)
+        self._lifecycle_anim.setEndValue(1.0)
+        self._lifecycle_anim.start()
+
+    def _on_lifecycle_step(self, val) -> None:
+        t = float(val)
+        cx = int(round(self._lifecycle_from[0] + (self._lifecycle_to[0] - self._lifecycle_from[0]) * t))
+        cy = int(round(self._lifecycle_from[1] + (self._lifecycle_to[1] - self._lifecycle_from[1]) * t))
+        self._orb.center_on(cx, cy)
+        if self._lifecycle_mode == "enter":
+            if self._stream.isVisible():
+                self._stream.update_anchor(cx, cy)
+            self._host.setWindowOpacity(min(1.0, t / 0.55))
+        elif self._lifecycle_mode == "exit":
+            self._host.setWindowOpacity(max(0.0, min(1.0, (1.0 - t) / 0.55)))
+
+    def _on_lifecycle_finished(self) -> None:
+        mode = self._lifecycle_mode
+        self._lifecycle_mode = ""
+        if mode == "enter":
+            self._orb.center_on(*self._lifecycle_to)
+            if self._stream.isVisible():
+                self._stream.update_anchor(*self._lifecycle_to)
+            self._host.setWindowOpacity(1.0)
+        elif mode == "exit":
+            self._exiting = False
+            self._orb.stop_active()
+            self._stream.hide()
+            self._host.setWindowOpacity(1.0)
+            self._host.hide()
+
+    def _on_processing_suck_finished(self) -> None:
+        if self._pending_exit_after_suck:
+            self._pending_exit_after_suck = False
+            if self._orb.isVisible():
+                self._start_exit_glide()
+
     def _on_orb_dragged(self, cx: int, cy: int) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=False)
         self._orb_glide_anim.stop()
         self._user_dragged = True
         self._user_anchor = (cx, cy)
         self._stream.update_anchor(cx, cy)
 
     def _on_stream_drawer_toggled(self, expanded: bool) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=True)
         if not self._live_visible:
             return
         tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=True, expanded=expanded)
@@ -2319,6 +2455,7 @@ class FloatingOverlay(QObject):
         self.set_live_visible(not self._live_visible, animate=True)
 
     def set_live_visible(self, visible: bool, *, animate: bool = True) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=True)
         want = bool(visible)
         if want == self._live_visible:
             return
@@ -2384,7 +2521,9 @@ class FloatingOverlay(QObject):
         monitor_rect: tuple[int, int, int, int] | None = None,
         *,
         live_visible: bool = True,
+        animate: bool = True,
     ) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=False)
         self._transition.cancel()
         self._orb_glide_anim.stop()
 
@@ -2407,16 +2546,32 @@ class FloatingOverlay(QObject):
         )
         self._orb.set_live_visible(self._live_visible)
         self._orb.set_drag_bounds(all_screens, stream_size_provider=self._active_stream_size)
-        self._orb.center_on(orb_cx, orb_cy)
-        self._orb.start_active()
-        self._stream.show_listening(
-            orb_cx,
-            orb_cy,
-            avail_geo,
-            all_screens=all_screens,
-            show_window=self._live_visible,
-        )
-        self._orb.raise_()
+        if animate:
+            entry_cy = avail_geo.y() - 28
+            self._orb.center_on(orb_cx, entry_cy)
+            self._orb.start_active()
+            self._stream.show_listening(
+                orb_cx,
+                entry_cy,
+                avail_geo,
+                all_screens=all_screens,
+                show_window=self._live_visible,
+                fade=False,
+            )
+            self._orb.raise_()
+            self._start_enter_glide(orb_cx, entry_cy, orb_cy)
+        else:
+            self._orb.center_on(orb_cx, orb_cy)
+            self._orb.start_active()
+            self._stream.show_listening(
+                orb_cx,
+                orb_cy,
+                avail_geo,
+                all_screens=all_screens,
+                show_window=self._live_visible,
+                fade=True,
+            )
+            self._orb.raise_()
 
     def update_live_audio(self, rms: float, elapsed_s: float) -> None:
         self._orb.set_rms(rms)
@@ -2435,6 +2590,7 @@ class FloatingOverlay(QObject):
 
     def show_processing(self, label: str = "Cleaning...") -> None:
         del label
+        self._cancel_lifecycle_anim(snap_enter_target=True)
         self._transition.cancel()
         self._orb_glide_anim.stop()
         self._orb.start_processing()
@@ -2451,6 +2607,7 @@ class FloatingOverlay(QObject):
                 orb_center_fn=self._orb.orb_global_center,
                 orb_end=(orb_cx, orb_cy),
                 duration_ms=230,
+                on_finished=self._on_processing_suck_finished,
             )
             self._orb.raise_()
         else:
@@ -2466,6 +2623,7 @@ class FloatingOverlay(QObject):
         can_paste_original: bool = True,
         can_paste_current: bool = True,
     ) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=False)
         self._transition.cancel()
         self._orb_glide_anim.stop()
         self._orb.stop_active()
@@ -2484,6 +2642,7 @@ class FloatingOverlay(QObject):
         duration_ms: int = 850,
         monitor_rect: tuple[int, int, int, int] | None = None,
     ) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=False)
         self._transition.cancel()
         self._orb_glide_anim.stop()
         self._orb.stop_active()
@@ -2496,7 +2655,17 @@ class FloatingOverlay(QObject):
             self._stream.update_anchor(orb_cx, orb_cy, avail_geo, all_screens)
         self._stream.show_status_flash(message, duration_ms=duration_ms)
 
-    def hide(self) -> None:
+    def hide(self, *, animate: bool = False) -> None:
+        if animate:
+            if self._exiting or self._pending_exit_after_suck:
+                return
+            if self._orb.isVisible():
+                if self._transition.isVisible() and self._transition._mode == "suck_close":
+                    self._pending_exit_after_suck = True
+                    return
+                self._start_exit_glide()
+                return
+        self._cancel_lifecycle_anim(snap_enter_target=False)
         self._transition.cancel()
         self._orb_glide_anim.stop()
         self._orb.stop_active()
@@ -2504,6 +2673,7 @@ class FloatingOverlay(QObject):
         self._host.hide()
 
     def close(self) -> None:
+        self._cancel_lifecycle_anim(snap_enter_target=False)
         self._transition.cancel()
         self._orb_glide_anim.stop()
         self._orb.stop_active()

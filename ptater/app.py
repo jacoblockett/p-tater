@@ -650,7 +650,7 @@ class PTaterApp(QObject):
         self._start_target = None
         self._state = "idle"
         self._update_tray_visuals()
-        self._overlay.hide()
+        self._overlay.hide(animate=True)
         self._apply_pending_asr_reload()
 
         if session is not None:
@@ -681,7 +681,7 @@ class PTaterApp(QObject):
 
     def _on_delivery_done(self, flash_msg: str, duration_ms: int) -> None:
         if not flash_msg:
-            self._overlay.hide()
+            self._overlay.hide(animate=True)
             return
         self._overlay.show_status_flash(
             flash_msg,
@@ -752,7 +752,7 @@ class PTaterApp(QObject):
 
         if not final_text.strip():
             release_target_snapshot(start_target)
-            self._overlay.hide()
+            self._overlay.hide(animate=True)
             self._apply_pending_asr_reload()
             return
 
@@ -780,7 +780,7 @@ class PTaterApp(QObject):
 
             if action == "paste_original" and start_target is not None:
                 same_spot = is_same_target(start_target, current_target)
-                self._overlay.hide()
+                self._overlay.hide(animate=True)
                 handed_to_delivery = True
                 self._deliver_async(
                     target=start_target,
@@ -792,7 +792,7 @@ class PTaterApp(QObject):
                 return
 
             if action == "paste_current" and current_target is not None:
-                self._overlay.hide()
+                self._overlay.hide(animate=True)
                 handed_to_delivery = True
                 self._deliver_async(
                     target=current_target,
