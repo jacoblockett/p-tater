@@ -281,8 +281,7 @@ def is_silence_hallucination(
 class StreamingSession:
     """Chunks an open recording stream in real time so recordings have no duration limit."""
 
-    SILENCE_RMS_THRESHOLD = 0.020
-    NOISE_FLOOR_MULTIPLIER = 2.4
+    SILENCE_RMS_THRESHOLD = 0.003
     SEAL_AFTER_SILENCE_S = 2.5
     MAX_ACTIVE_CHUNK_S = 24.0
     PARTIAL_INTERVAL_S = 0.55
@@ -305,6 +304,7 @@ class StreamingSession:
         self._committed_words: list[WordSpan] = []
         self._active_start_sample = 0
         self._speech_detected_in_active = False
+        self._active_has_words = False
         self._last_speech_ts = 0.0
         self._last_partial_ts = 0.0
 
@@ -313,6 +313,7 @@ class StreamingSession:
         self._committed_words.clear()
         self._active_start_sample = 0
         self._speech_detected_in_active = False
+        self._active_has_words = False
         now = time.monotonic()
         self._last_speech_ts = now
         self._last_partial_ts = now
@@ -358,6 +359,7 @@ class StreamingSession:
             committed_now = words
         self._active_start_sample = actual_end
         self._speech_detected_in_active = False
+        self._active_has_words = False
         self._emit_preview([])
         if committed_now and self._on_committed_words is not None:
             try:
@@ -366,8 +368,6 @@ class StreamingSession:
                 pass
 
     def _loop(self) -> None:
-        noise_samples: list[float] = []
-        noise_floor = 0.0
         while not self._stop_event.is_set():
             time.sleep(0.08)
             if self._stop_event.is_set():
@@ -375,13 +375,7 @@ class StreamingSession:
 
             now = time.monotonic()
             rms = self._recorder.get_recent_rms(int(SAMPLE_RATE * 0.16))
-            if len(noise_samples) < 3:
-                noise_samples.append(min(rms, 0.030))
-                noise_floor = sum(noise_samples) / len(noise_samples)
-            threshold = max(self.SILENCE_RMS_THRESHOLD, noise_floor * self.NOISE_FLOOR_MULTIPLIER)
-            if rms < threshold:
-                noise_floor = (noise_floor * 0.92) + (rms * 0.08)
-            else:
+            if rms >= self.SILENCE_RMS_THRESHOLD:
                 self._speech_detected_in_active = True
                 self._last_speech_ts = now
 
@@ -418,6 +412,12 @@ class StreamingSession:
                     initial_prompt=self._recent_prompt(),
                     fast_partial=True,
                 )
+                if partial_words:
+                    self._active_has_words = True
+                elif not self._active_has_words and active_s > 3.5:
+                    self._active_start_sample = max(
+                        self._active_start_sample, total - int(SAMPLE_RATE * 1.2)
+                    )
                 self._emit_preview(partial_words)
 
     def finalize(self) -> tuple[str, list[WordSpan], float]:
@@ -430,7 +430,7 @@ class StreamingSession:
         total_samples = int(full_audio.shape[0])
         duration_s = total_samples / float(SAMPLE_RATE)
 
-        if self._speech_detected_in_active and total_samples > self._active_start_sample:
+        if total_samples > self._active_start_sample:
             tail = full_audio[self._active_start_sample:total_samples]
             if tail.size >= int(SAMPLE_RATE * 0.12):
                 offset_s = self._active_start_sample / float(SAMPLE_RATE)
