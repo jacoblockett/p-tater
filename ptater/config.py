@@ -13,12 +13,29 @@ from ptater.hotkey import normalize_hotkey_mode
 
 
 def get_app_data_dir() -> Path:
-    """Return %APPDATA%\\P-Tater (or ~/.p-tater fallback)."""
-    appdata = os.environ.get("APPDATA")
-    base = Path(appdata) if appdata else Path.home()
-    data_dir = base / "P-Tater"
+    """Return %APPDATA%\\P-Tater on Windows or XDG config dir on Linux."""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home()
+        data_dir = base / "P-Tater"
+    else:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+        data_dir = base / "p-tater"
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
+
+
+def get_runtime_dir() -> Path:
+    """Return writable per-user runtime directory for locks and transient files."""
+    if os.name == "nt":
+        return get_app_data_dir()
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_rt:
+        rt_path = Path(xdg_rt)
+        if rt_path.is_dir() and os.access(rt_path, os.W_OK):
+            return rt_path
+    return Path("/tmp")
 
 
 def get_default_config_path() -> Path:

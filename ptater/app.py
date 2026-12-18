@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater.audio import AudioRecorder
 from ptater.cleaner import PurposeBuiltCleaner
-from ptater.config import AppConfig, get_app_data_dir, load_config, save_config
+from ptater.config import AppConfig, get_app_data_dir, get_runtime_dir, load_config, save_config
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
 from ptater.storage import HistoryStore
@@ -95,7 +95,7 @@ class PTaterApp(QObject):
         self._qt_app = app
         self._project_root = _project_root()
         self._assets = _assets_dir()
-        self._app_icon_path = self._assets / "potato.ico"
+        self._app_icon_path = self._assets / ("potato.ico" if os.name == "nt" else "potato.png")
         self._pill_logo_path = self._assets / "potato.png"
         self._tray_base_png = self._assets / "potato_tray.png"
 
@@ -227,6 +227,15 @@ class PTaterApp(QObject):
 
     def start(self) -> None:
         self._hotkey.start()
+        hotkey_err = getattr(self._hotkey, "last_error", None)
+        if hotkey_err:
+            _LOG.warning("Global hotkey listener warning: %s", hotkey_err)
+            self._tray.showMessage(
+                "P-Tater Hotkey Warning",
+                hotkey_err,
+                QSystemTrayIcon.MessageIcon.Warning,
+                7000,
+            )
         self._idle_timer.start()
         self._models_loading = True
         self._update_tray_visuals()
@@ -562,9 +571,26 @@ class PTaterApp(QObject):
             self._whisper.unload()
 
 
+_INSTANCE_LOCK_HANDLE: object | None = None
+
+
 def _acquire_single_instance_mutex() -> int | None:
+    global _INSTANCE_LOCK_HANDLE
     if os.name != "nt":
-        return 1
+        import fcntl
+
+        lock_path = get_runtime_dir() / "p-tater.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "w", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return None
+        fh.write(str(os.getpid()))
+        fh.flush()
+        _INSTANCE_LOCK_HANDLE = fh
+        return fh.fileno()
     import ctypes
     from ctypes import wintypes
 
@@ -579,7 +605,8 @@ def _acquire_single_instance_mutex() -> int | None:
     if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
         kernel32.CloseHandle(handle)
         return None
-    return int(handle) if handle else 1
+    _INSTANCE_LOCK_HANDLE = int(handle) if handle else 1
+    return _INSTANCE_LOCK_HANDLE
 
 
 def run_tray_app() -> int:
