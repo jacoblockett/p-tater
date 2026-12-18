@@ -50,12 +50,20 @@ static void adjust_python_variant(wchar_t *path, DWORD cap) {
     const wchar_t *to_suffix = L"pythonw.exe";
 #endif
     size_t from_len = wcslen(from_suffix);
-    if (len > from_len && _wcsicmp(path + (len - from_len), from_suffix) == 0) {
-        wchar_t candidate[2048];
-        wcscpy_s(candidate, 2048, path);
-        wcscpy_s(candidate + (len - from_len), 2048 - (len - from_len), to_suffix);
-        if (file_exists_w(candidate)) {
-            wcscpy_s(path, cap, candidate);
+    size_t to_len = wcslen(to_suffix);
+    if (len > from_len && len < 2048) {
+        size_t prefix_len = len - from_len;
+        if (prefix_len + to_len < 2048 && _wcsicmp(path + prefix_len, from_suffix) == 0) {
+            wchar_t candidate[2048];
+            if (wcscpy_s(candidate, 2048, path) != 0) {
+                return;
+            }
+            if (wcscpy_s(candidate + prefix_len, 2048 - prefix_len, to_suffix) != 0) {
+                return;
+            }
+            if (file_exists_w(candidate)) {
+                wcscpy_s(path, cap, candidate);
+            }
         }
     }
 }
@@ -65,18 +73,21 @@ static int try_candidate_path(const wchar_t *raw_path, wchar_t *out, DWORD cap) 
         return 0;
     }
     wchar_t candidate[2048];
-    wcscpy_s(candidate, 2048, raw_path);
+    if (wcscpy_s(candidate, 2048, raw_path) != 0) {
+        return 0;
+    }
     adjust_python_variant(candidate, 2048);
     if (file_exists_w(candidate)) {
-        wcscpy_s(out, cap, candidate);
-        return 1;
+        return wcscpy_s(out, cap, candidate) == 0;
     }
     return 0;
 }
 
 static int read_python_path_file(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
     wchar_t cfg_path[2048];
-    swprintf_s(cfg_path, 2048, L"%ls\\python_path.txt", exe_dir);
+    if (swprintf_s(cfg_path, 2048, L"%ls\\python_path.txt", exe_dir) < 0) {
+        return 0;
+    }
     HANDLE fh = CreateFileW(cfg_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) {
         return 0;
@@ -138,12 +149,12 @@ static int resolve_python_exe(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
     // 3. Local .venv or venv next to P-Tater.exe
     const wchar_t *venv_dirs[] = {L".venv", L"venv"};
     for (int i = 0; i < 2; ++i) {
-        swprintf_s(probe, 2048, L"%ls\\%ls\\Scripts\\%ls", exe_dir, venv_dirs[i], kPyTargetName);
-        if (try_candidate_path(probe, out, cap)) {
+        if (swprintf_s(probe, 2048, L"%ls\\%ls\\Scripts\\%ls", exe_dir, venv_dirs[i], kPyTargetName) >= 0
+            && try_candidate_path(probe, out, cap)) {
             return 1;
         }
-        swprintf_s(probe, 2048, L"%ls\\%ls\\Scripts\\python.exe", exe_dir, venv_dirs[i]);
-        if (try_candidate_path(probe, out, cap)) {
+        if (swprintf_s(probe, 2048, L"%ls\\%ls\\Scripts\\python.exe", exe_dir, venv_dirs[i]) >= 0
+            && try_candidate_path(probe, out, cap)) {
             return 1;
         }
     }
@@ -152,8 +163,8 @@ static int resolve_python_exe(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
     env_len = GetEnvironmentVariableW(L"CONDA_PREFIX", probe, 1900);
     if (env_len > 0 && env_len < 1900) {
         wchar_t conda_py[2048];
-        swprintf_s(conda_py, 2048, L"%ls\\%ls", probe, kPyTargetName);
-        if (try_candidate_path(conda_py, out, cap)) {
+        if (swprintf_s(conda_py, 2048, L"%ls\\%ls", probe, kPyTargetName) >= 0
+            && try_candidate_path(conda_py, out, cap)) {
             return 1;
         }
     }
@@ -167,8 +178,8 @@ static int resolve_python_exe(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
             L"anaconda3\\envs\\p-tater",
         };
         for (int i = 0; i < 3; ++i) {
-            swprintf_s(probe, 2048, L"%ls\\%ls\\%ls", user_profile, conda_subpaths[i], kPyTargetName);
-            if (try_candidate_path(probe, out, cap)) {
+            if (swprintf_s(probe, 2048, L"%ls\\%ls\\%ls", user_profile, conda_subpaths[i], kPyTargetName) >= 0
+                && try_candidate_path(probe, out, cap)) {
                 return 1;
             }
         }
@@ -186,13 +197,68 @@ static int resolve_python_exe(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
     return 0;
 }
 
-static void build_quoted_args(wchar_t *dst, size_t cap, int argc, wchar_t **argv) {
+static int append_wchar(wchar_t *dst, size_t cap, size_t *pos, wchar_t ch) {
+    if (*pos + 1 >= cap) {
+        return 0;
+    }
+    dst[*pos] = ch;
+    (*pos)++;
+    dst[*pos] = L'\0';
+    return 1;
+}
+
+static int build_quoted_args(wchar_t *dst, size_t cap, int argc, wchar_t **argv) {
+    size_t pos = 0;
+    if (cap == 0) {
+        return 0;
+    }
     dst[0] = L'\0';
     for (int i = 1; i < argc; ++i) {
-        wcscat_s(dst, cap, L" \"");
-        wcscat_s(dst, cap, argv[i]);
-        wcscat_s(dst, cap, L"\"");
+        const wchar_t *arg = argv[i] ? argv[i] : L"";
+        if (!append_wchar(dst, cap, &pos, L' ') || !append_wchar(dst, cap, &pos, L'"')) {
+            return 0;
+        }
+        size_t j = 0;
+        while (arg[j] != L'\0') {
+            size_t bs = 0;
+            while (arg[j] == L'\\') {
+                ++bs;
+                ++j;
+            }
+            if (arg[j] == L'\0') {
+                for (size_t k = 0; k < bs * 2; ++k) {
+                    if (!append_wchar(dst, cap, &pos, L'\\')) {
+                        return 0;
+                    }
+                }
+                break;
+            } else if (arg[j] == L'"') {
+                for (size_t k = 0; k < bs * 2 + 1; ++k) {
+                    if (!append_wchar(dst, cap, &pos, L'\\')) {
+                        return 0;
+                    }
+                }
+                if (!append_wchar(dst, cap, &pos, L'"')) {
+                    return 0;
+                }
+                ++j;
+            } else {
+                for (size_t k = 0; k < bs; ++k) {
+                    if (!append_wchar(dst, cap, &pos, L'\\')) {
+                        return 0;
+                    }
+                }
+                if (!append_wchar(dst, cap, &pos, arg[j])) {
+                    return 0;
+                }
+                ++j;
+            }
+        }
+        if (!append_wchar(dst, cap, &pos, L'"')) {
+            return 0;
+        }
     }
+    return 1;
 }
 
 static int is_already_running(void) {
@@ -225,11 +291,11 @@ static int run_launcher(int argc, wchar_t **argv) {
     wchar_t py_exe[2048];
     if (!resolve_python_exe(exe_dir, py_exe, 2048)) {
 #ifdef PTATER_CONSOLE
-        fwprintf(stderr, L"Python environment for P-Tater was not found.\nRun install.bat or scripts\\install_windows.ps1 to set up P-Tater.\n");
+        fwprintf(stderr, L"Python environment for P-Tater was not found.\nCreate the p-tater Conda environment or .venv, set PTATER_PYTHON, or add python_path.txt next to P-Tater.exe.\n");
 #else
         MessageBoxW(
             NULL,
-            L"Could not locate a Python environment for P-Tater.\n\nRun install.bat (or scripts\\install_windows.ps1) to set up P-Tater, or create python_path.txt next to P-Tater.exe.",
+            L"Could not locate a Python environment for P-Tater.\n\nSet PTATER_PYTHON, create a local .venv or p-tater Conda environment, or place python_path.txt next to P-Tater.exe.",
             L"P-Tater Launch Error",
             MB_OK | MB_ICONERROR
         );
@@ -238,10 +304,24 @@ static int run_launcher(int argc, wchar_t **argv) {
     }
 
     wchar_t extra_args[4096];
-    build_quoted_args(extra_args, 4096, argc, argv);
+    if (!build_quoted_args(extra_args, 4096, argc, argv)) {
+#ifdef PTATER_CONSOLE
+        fwprintf(stderr, L"Command line arguments exceed launcher buffer limit.\n");
+#else
+        MessageBoxW(NULL, L"Command line arguments exceed launcher buffer limit.", L"P-Tater Launch Error", MB_OK | MB_ICONERROR);
+#endif
+        return 1;
+    }
 
     wchar_t cmdline[8192];
-    swprintf_s(cmdline, 8192, L"\"%ls\" -m ptater%ls", py_exe, extra_args);
+    if (swprintf_s(cmdline, 8192, L"\"%ls\" -m ptater%ls", py_exe, extra_args) < 0) {
+#ifdef PTATER_CONSOLE
+        fwprintf(stderr, L"Command line exceeds maximum launcher length.\n");
+#else
+        MessageBoxW(NULL, L"Command line exceeds maximum launcher length.", L"P-Tater Launch Error", MB_OK | MB_ICONERROR);
+#endif
+        return 1;
+    }
 
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -249,12 +329,18 @@ static int run_launcher(int argc, wchar_t **argv) {
     ZeroMemory(&pi, sizeof(pi));
     si.cb = sizeof(si);
 
+#ifdef PTATER_CONSOLE
+    BOOL inherit_handles = TRUE;
+#else
+    BOOL inherit_handles = FALSE;
+#endif
+
     BOOL ok = CreateProcessW(
         py_exe,
         cmdline,
         NULL,
         NULL,
-        TRUE,
+        inherit_handles,
         0,
         NULL,
         exe_dir,
@@ -268,7 +354,9 @@ static int run_launcher(int argc, wchar_t **argv) {
         fwprintf(stderr, L"Failed to start P-Tater (%lu). Python: %ls\n", err, py_exe);
 #else
         wchar_t msg[2560];
-        swprintf_s(msg, 2560, L"Failed to start P-Tater (error %lu).\nResolved Python:\n%ls", err, py_exe);
+        if (swprintf_s(msg, 2560, L"Failed to start P-Tater (error %lu).\nResolved Python:\n%ls", err, py_exe) < 0) {
+            wcscpy_s(msg, 2560, L"Failed to start P-Tater.");
+        }
         MessageBoxW(NULL, msg, L"P-Tater Launch Error", MB_OK | MB_ICONERROR);
 #endif
         return 1;
