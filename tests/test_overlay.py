@@ -529,3 +529,109 @@ def test_stream_set_focusable_preserves_visibility():
         assert stream.isVisible()
     finally:
         ov.close()
+
+
+def test_overlay_uses_single_unified_host_window():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        app.processEvents()
+
+        handles = ov.window_handles()
+        assert len(handles) == 1
+        assert ov._host.windowTitle() == "P-Tater"
+        assert ov._orb.window() is ov._host
+        assert ov._stream.window() is ov._host
+        assert ov._transition.window() is ov._host
+
+        both_geo = ov._host.geometry()
+        assert both_geo.contains(ov._orb.global_rect())
+        assert both_geo.contains(ov._stream.global_rect())
+
+        ov.set_live_visible(False, animate=False)
+        app.processEvents()
+        orb_only_geo = ov._host.geometry()
+        assert orb_only_geo.width() < both_geo.width()
+        assert orb_only_geo == ov._orb.global_rect()
+    finally:
+        ov.close()
+
+
+def test_suck_close_animation_converges_into_right_center_of_orb():
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+
+    _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        orb_cx, orb_cy = 120, 120
+        start_tl = QPoint(orb_cx + 20, orb_cy - 34)
+        pix = QPixmap(338, 68)
+        pix.fill(QColor(213, 213, 213, 255))
+
+        img = QImage(520, 240, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        ov._transition.render_frame(
+            painter,
+            origin_x=0,
+            origin_y=0,
+            mode="suck_close",
+            pixmap=pix,
+            t=0.5,
+            orb_cx=orb_cx,
+            orb_cy=orb_cy,
+            start_top_left=start_tl,
+            pad=14,
+        )
+        painter.end()
+
+        found = 0
+        min_x = 9999
+        min_y = 9999
+        max_y = -1
+        for y in range(img.height()):
+            for x in range(img.width()):
+                if img.pixelColor(x, y).alpha() > 10:
+                    found += 1
+                    if x < min_x:
+                        min_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+        assert found > 0
+        assert min_x >= orb_cx + 6
+        assert min_y >= orb_cy - 40
+        assert max_y <= orb_cy + 40
+    finally:
+        ov.close()
+
+
+def test_toggle_live_button_collapses_satellite_menu_immediately():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        app.processEvents()
+
+        orb = ov._orb
+        orb._animate_satellites(True)
+        orb._sat_anim.stop()
+        orb._position_satellites(1.0)
+        orb._tip_text = "Hide Live Text"
+        orb._tip_progress = 1.0
+        orb._tip_target = True
+
+        orb._toggle_live_btn.clicked.emit()
+        app.processEvents()
+
+        assert orb._hovered is False
+        assert orb._tip_text == ""
+        assert orb._tip_target is False
+        assert orb._tip_progress == 0.0
+        assert ov._live_visible is False
+        assert orb._retract_lock_until > 0.0
+    finally:
+        ov.close()
