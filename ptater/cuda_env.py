@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import json
@@ -109,6 +110,101 @@ def _configure_linux_cuda_libs() -> list[Path]:
     return loaded
 
 
+@contextmanager
+def _win_suppress_error_mode():
+    """Suppress Windows critical error dialogs while probing DLLs on this thread."""
+    if sys.platform != "win32":
+        yield
+        return
+    kernel32 = None
+    old_mode = ctypes.c_uint(0)
+    changed = False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        sem_failcriticalerrors = 0x0001
+        sem_noopenfileerrorbox = 0x8000
+        changed = bool(
+            kernel32.SetThreadErrorMode(sem_failcriticalerrors | sem_noopenfileerrorbox, ctypes.byref(old_mode))
+        )
+    except Exception:
+        changed = False
+    try:
+        yield
+    finally:
+        if changed and kernel32 is not None:
+            try:
+                kernel32.SetThreadErrorMode(old_mode.value, None)
+            except Exception:
+                pass
+
+
+def _candidate_win_cuda_dirs() -> list[Path]:
+    """Return existing Windows CUDA DLL directories in strict priority order."""
+    raw: list[Path] = []
+    frozen = getattr(sys, "frozen", False)
+
+    def _add_frozen_dirs() -> None:
+        meipass = getattr(sys, "_MEIPASS", None)
+        for frozen_root in (meipass, str(Path(sys.executable).parent)):
+            if frozen_root:
+                raw.append(Path(frozen_root))
+
+    def _add_site_package_dirs() -> None:
+        for sp in _candidate_site_packages():
+            nvidia_dir = sp / "nvidia"
+            if nvidia_dir.is_dir():
+                for bin_dir in sorted(nvidia_dir.glob("*/bin")):
+                    raw.append(bin_dir)
+            raw.append(sp / "torch" / "lib")
+
+    def _add_cuda_path_bin() -> None:
+        cuda_path = os.environ.get("CUDA_PATH")
+        if cuda_path:
+            raw.append(Path(cuda_path) / "bin")
+
+    if frozen:
+        _add_frozen_dirs()
+        _add_cuda_path_bin()
+        raw.append(get_managed_cuda_dir())
+    else:
+        _add_site_package_dirs()
+        _add_cuda_path_bin()
+        raw.append(get_managed_cuda_dir())
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in raw:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if path.is_dir() and resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique
+
+
+def _has_cublas_pair(directory: Path) -> bool:
+    """Return True if a directory contains both matching cuBLAS 12 DLLs."""
+    return (directory / "cublas64_12.dll").is_file() and (directory / "cublasLt64_12.dll").is_file()
+
+
+def _load_win_cublas_pair_from_dir(directory: Path) -> bool:
+    """Load cublasLt64_12.dll then cublas64_12.dll from one matched directory."""
+    cublas_lt = directory / "cublasLt64_12.dll"
+    cublas = directory / "cublas64_12.dll"
+    if not cublas_lt.is_file() or not cublas.is_file():
+        return False
+    with _win_suppress_error_mode():
+        try:
+            lt_handle = ctypes.WinDLL(str(cublas_lt))
+            bl_handle = ctypes.WinDLL(str(cublas))
+            _DLL_HANDLES.extend((lt_handle, bl_handle))
+            return True
+        except OSError:
+            return False
+
+
 def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
     """Register managed, frozen, and site-packages CUDA library directories."""
     global _CONFIGURED
@@ -121,68 +217,44 @@ def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
     if os.name != "nt":
         return []
 
-    added: list[Path] = []
-    path_parts = os.environ.get("PATH", "").split(os.pathsep)
-    existing_path = {p.lower() for p in path_parts if p}
+    candidates = _candidate_win_cuda_dirs()
+    matched_pair = next((d for d in candidates if _has_cublas_pair(d)), None)
+    selected = [matched_pair] if matched_pair is not None else candidates
 
-    managed = get_managed_cuda_dir()
-    if managed.is_dir():
-        added.append(managed)
+    path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    selected_lower = {str(d).lower() for d in selected}
+    remaining_path = [p for p in path_parts if p.lower() not in selected_lower]
 
-    if getattr(sys, "frozen", False):
-        meipass = getattr(sys, "_MEIPASS", None)
-        for frozen_root in (meipass, str(Path(sys.executable).parent)):
-            if frozen_root:
-                fp = Path(frozen_root)
-                if fp.is_dir():
-                    added.append(fp)
-
-    for sp in _candidate_site_packages():
-        torch_lib = sp / "torch" / "lib"
-        if torch_lib.is_dir():
-            added.append(torch_lib)
-
-        nvidia_dir = sp / "nvidia"
-        if nvidia_dir.is_dir():
-            for bin_dir in sorted(nvidia_dir.glob("*/bin")):
-                if bin_dir.is_dir():
-                    added.append(bin_dir)
-
-    for dll_dir in added:
+    new_entries: list[str] = []
+    for dll_dir in selected:
         dll_str = str(dll_dir)
         if hasattr(os, "add_dll_directory"):
             try:
                 _DLL_HANDLES.append(os.add_dll_directory(dll_str))
             except OSError:
                 pass
-        if dll_str.lower() not in existing_path:
-            path_parts.insert(0, dll_str)
-            existing_path.add(dll_str.lower())
+        new_entries.append(dll_str)
 
-    if added:
-        os.environ["PATH"] = os.pathsep.join(path_parts)
+    if new_entries:
+        os.environ["PATH"] = os.pathsep.join(new_entries + remaining_path)
 
     _CONFIGURED = True
-    return added
+    return selected
 
 
 def is_cublas_available() -> bool:
     """Return True if cuBLAS 12 can be loaded in the current process."""
     configure_cuda_dlls()
     if sys.platform == "win32":
-        candidates = [
-            get_managed_cuda_dir() / "cublas64_12.dll",
-            "cublas64_12.dll",
-        ]
-        for cand in candidates:
-            if isinstance(cand, Path) and not cand.is_file():
-                continue
+        for candidate_dir in _candidate_win_cuda_dirs():
+            if _load_win_cublas_pair_from_dir(candidate_dir):
+                return True
+        with _win_suppress_error_mode():
             try:
-                ctypes.WinDLL(str(cand))
+                _DLL_HANDLES.append(ctypes.WinDLL("cublas64_12.dll"))
                 return True
             except OSError:
-                continue
-        return False
+                return False
 
     if sys.platform.startswith("linux"):
         rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0x100)
