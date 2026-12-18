@@ -27,7 +27,30 @@ function Find-ISCC {
     return $null
 }
 
-Write-Host "Building standalone PyInstaller bundle..."
+function Invoke-FrozenExe {
+    param(
+        [string]$ExePath,
+        [string]$ArgString
+    )
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $proc = Start-Process -FilePath $ExePath -ArgumentList $ArgString -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $stdout = if (Test-Path $outFile) { Get-Content -LiteralPath $outFile -Raw } else { "" }
+        $stderr = if (Test-Path $errFile) { Get-Content -LiteralPath $errFile -Raw } else { "" }
+        if ($stdout) { Write-Host $stdout.TrimEnd() }
+        if ($stderr) { Write-Host $stderr.TrimEnd() }
+        if ($proc.ExitCode -ne 0) {
+            throw "$ExePath $ArgString failed with exit code $($proc.ExitCode)"
+        }
+        return "$stdout`n$stderr"
+    }
+    finally {
+        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host "Building standalone lean PyInstaller bundle..."
 Push-Location $RepoRoot
 try {
     & $PythonExe -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "packaging\ptater.spec")
@@ -38,27 +61,51 @@ finally {
 }
 
 $BundleDir = Join-Path $RepoRoot "dist\P-Tater"
-$ConsoleExe = Join-Path $BundleDir "P-TaterConsole.exe"
-if (-not (Test-Path -LiteralPath $ConsoleExe)) {
-    throw "Missing frozen console exe at $ConsoleExe"
+$MainExe = Join-Path $BundleDir "P-Tater.exe"
+if (-not (Test-Path -LiteralPath $MainExe)) {
+    throw "Missing frozen executable at $MainExe"
+}
+
+$unpackedMB = [math]::Round(((Get-ChildItem $BundleDir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
+Write-Host "`nUnpacked bundle size: $unpackedMB MB"
+Write-Host "Top 10 largest files:"
+Get-ChildItem $BundleDir -Recurse -File | Sort-Object Length -Descending | Select-Object -First 10 | ForEach-Object {
+    $rel = $_.FullName.Substring($BundleDir.Length + 1)
+    Write-Host ("{0,8:N1} MB  {1}" -f ($_.Length / 1MB), $rel)
+}
+Write-Host "`nTop 10 largest folders in _internal:"
+Get-ChildItem (Join-Path $BundleDir "_internal") -Directory | ForEach-Object {
+    $sum = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+    [PSCustomObject]@{ Name = $_.Name; MB = [math]::Round($sum / 1MB, 1) }
+} | Sort-Object MB -Descending | Select-Object -First 10 | Format-Table -AutoSize
+
+if ($unpackedMB -gt 450) {
+    throw "Unpacked bundle exceeds 450 MB limit ($unpackedMB MB)."
 }
 
 Write-Host "Verifying frozen bundle with isolated PATH..."
 $origPath = $env:PATH
 $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 try {
-    & $ConsoleExe --check-env
-    if ($LASTEXITCODE -ne 0) { throw "Frozen --check-env failed." }
+    $envOut = Invoke-FrozenExe -ExePath $MainExe -ArgString "--check-env"
+    if ($envOut -notmatch "Environment check OK\.") {
+        throw "Frozen --check-env did not confirm Environment check OK."
+    }
 
-    & $ConsoleExe --test-pipeline
-    if ($LASTEXITCODE -ne 0) { throw "Frozen --test-pipeline failed." }
+    $pipeOut = Invoke-FrozenExe -ExePath $MainExe -ArgString "--test-pipeline"
+    if ($pipeOut -notmatch "Loaded large-v3-turbo on cuda") {
+        throw "Frozen --test-pipeline did not run large-v3-turbo on cuda."
+    }
+    if ($pipeOut -notmatch "Pipeline test finished cleanly\.") {
+        throw "Frozen --test-pipeline did not finish cleanly."
+    }
 }
 finally {
     $env:PATH = $origPath
 }
 
 if ($SkipInstaller) {
-    Write-Host "Standalone bundle verified cleanly at $BundleDir"
+    Write-Host "Standalone lean bundle verified cleanly at $BundleDir ($unpackedMB MB)"
     exit 0
 }
 
@@ -78,3 +125,6 @@ if (-not (Test-Path -LiteralPath $SetupExe)) {
 
 $mb = [math]::Round((Get-Item $SetupExe).Length / 1MB, 1)
 Write-Host "Built native Windows installer: $SetupExe ($mb MB)"
+if ($mb -gt 200) {
+    throw "Installer exceeds 200 MB limit ($mb MB)."
+}

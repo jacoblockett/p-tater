@@ -1,11 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller specification for P-Tater standalone multi-executable distribution."""
+"""PyInstaller specification for P-Tater standalone single-executable distribution."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
-import site
 import sys
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
@@ -47,13 +45,29 @@ hiddenimports: list[str] = [
     "spacy",
 ]
 
-for pkg in ("faster_whisper", "deepfilter_stream", "sounddevice", "_sounddevice_data"):
+for pkg in ("faster_whisper", "deepfilter_stream", "_sounddevice_data"):
     try:
         datas += collect_data_files(pkg)
     except Exception:
         pass
 
-for full_pkg in ("en_core_web_sm", "spacy", "thinc", "blis", "cymem", "preshed", "murmurhash", "srsly", "catalogue", "spacy_legacy", "spacy_loggers", "langcodes", "language_data", "ctranslate2", "onnxruntime"):
+for full_pkg in (
+    "en_core_web_sm",
+    "spacy",
+    "thinc",
+    "blis",
+    "cymem",
+    "preshed",
+    "murmurhash",
+    "srsly",
+    "catalogue",
+    "spacy_legacy",
+    "spacy_loggers",
+    "langcodes",
+    "language_data",
+    "ctranslate2",
+    "onnxruntime",
+):
     try:
         p_datas, p_bins, p_hidden = collect_all(full_pkg)
         datas += p_datas
@@ -68,39 +82,20 @@ if IS_WIN:
         hiddenimports += collect_submodules("comtypes")
     except Exception:
         pass
-
-    cuda_dll_names = (
-        "cublas64_12.dll",
-        "cublasLt64_12.dll",
-        "cudart64_12.dll",
-        "cudnn64_9.dll",
-        "cudnn_graph64_9.dll",
-        "cudnn_ops64_9.dll",
-        "cudnn_cnn64_9.dll",
-    )
-    search_roots: list[Path] = []
-    for sp_str in site.getsitepackages() + [str(Path(sys.prefix) / "Lib" / "site-packages")]:
-        sp = Path(sp_str)
-        torch_lib = sp / "torch" / "lib"
-        if torch_lib.is_dir():
-            search_roots.append(torch_lib)
-        nvidia_dir = sp / "nvidia"
-        if nvidia_dir.is_dir():
-            search_roots.extend(sorted(p for p in nvidia_dir.glob("*/bin") if p.is_dir()))
-
-    found_dlls: set[str] = set()
-    for root in search_roots:
-        for dll_name in cuda_dll_names:
-            if dll_name in found_dlls:
-                continue
-            cand = root / dll_name
-            if cand.is_file():
-                binaries.append((str(cand), "."))
-                found_dlls.add(dll_name)
 else:
     hiddenimports += ["evdev", "fcntl", "select"]
 
 excludes = [
+    "av",
+    "PIL",
+    "Pillow",
+    "transformers",
+    "sympy",
+    "networkx",
+    "pyarrow",
+    "pandas",
+    "datasets",
+    "onnx",
     "torch",
     "torchvision",
     "torchaudio",
@@ -156,13 +151,47 @@ a = Analysis(
     hiddenimports=list(dict.fromkeys(hiddenimports)),
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(REPO / "packaging" / "rthook_stub_av.py")],
     excludes=excludes,
     noarchive=False,
 )
 
-pyz = PYZ(a.pure)
 
+def _keep_bundle_entry(entry: tuple[str, str, str]) -> bool:
+    dest = entry[0].replace("\\", "/").lower()
+    blocked_prefixes = (
+        "torch/",
+        "transformers/",
+        "av/",
+        "av.libs/",
+        "pil/",
+        "pil.libs/",
+        "pyside6/translations/",
+        "pyside6/qml/",
+        "matplotlib/",
+        "scipy/",
+        "pandas/",
+        "onnx/",
+    )
+    if dest.startswith(blocked_prefixes):
+        return False
+    if dest.endswith("opengl32sw.dll") or dest == "pyside6/opengl32sw.dll":
+        return False
+    base = dest.rsplit("/", 1)[-1]
+    cuda_tokens = ("cublas", "cudnn", "cudart", "nvrtc", "curand", "cufft", "cusparse", "cusolver")
+    if any(token in base for token in cuda_tokens):
+        return False
+    if dest.startswith("_sounddevice_data/"):
+        if IS_WIN:
+            return dest.endswith("libportaudio64bit.dll")
+        return "portaudio" in base and ".so" in base
+    return True
+
+
+a.binaries = [e for e in a.binaries if _keep_bundle_entry(e)]
+a.datas = [e for e in a.datas if _keep_bundle_entry(e)]
+
+pyz = PYZ(a.pure)
 icon_file = str(REPO / "assets" / ("potato.ico" if IS_WIN else "potato.png"))
 
 exe_gui = EXE(
@@ -179,23 +208,8 @@ exe_gui = EXE(
     icon=icon_file,
 )
 
-exe_console = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="P-TaterConsole",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    console=True,
-    icon=icon_file,
-)
-
 coll = COLLECT(
     exe_gui,
-    exe_console,
     a.binaries,
     a.datas,
     strip=False,
