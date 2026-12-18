@@ -45,6 +45,10 @@ def _cmd_check_env() -> int:
         print(f"Linux session type: {info['session_type']}")
         print(f"Clipboard tools: read={info['clipboard_read_tool']} write={info['clipboard_write_tool']}")
         print(f"Paste tool: {info['paste_tool']} | Window tool: {info['window_tool']}")
+        if info["paste_tool"] == "ydotool":
+            print(f"ydotoold running: {info['ydotoold_running']}")
+            if not info["ydotoold_running"]:
+                print("Hint: start ydotoold so ydotool can simulate Ctrl+V on Wayland.")
         print(f"evdev available: {info['evdev_available']} | /dev/input readable: {info['input_readable']}")
         print(f"Linux target probe: {snap.display_label if snap else 'none'}")
     else:

@@ -65,6 +65,43 @@ def build_clipboard_write_cmd(
     return None
 
 
+def build_paste_cmds(
+    session_type: str,
+    *,
+    is_terminal: bool = False,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    env: Mapping[str, str] | None = None,
+) -> list[list[str]]:
+    """Return ordered keystroke simulation commands for Ctrl+V (or Ctrl+Shift+V in terminals)."""
+    ydotool_cmd = (
+        ["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
+        if is_terminal
+        else ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"]
+    )
+    wtype_cmd = (
+        ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+        if is_terminal
+        else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+    )
+    xdotool_cmd = ["xdotool", "key", "--clearmodifiers", "ctrl+shift+v" if is_terminal else "ctrl+v"]
+
+    cmds: list[list[str]] = []
+    if session_type == "wayland":
+        if which_fn("ydotool"):
+            cmds.append(ydotool_cmd)
+        if which_fn("wtype"):
+            cmds.append(wtype_cmd)
+        if _has_x11_fallback(env) and which_fn("xdotool"):
+            cmds.append(xdotool_cmd)
+        return cmds
+
+    if which_fn("xdotool"):
+        cmds.append(xdotool_cmd)
+    if which_fn("ydotool"):
+        cmds.append(ydotool_cmd)
+    return cmds
+
+
 def build_paste_cmd(
     session_type: str,
     *,
@@ -72,29 +109,44 @@ def build_paste_cmd(
     which_fn: Callable[[str], str | None] = shutil.which,
     env: Mapping[str, str] | None = None,
 ) -> list[str] | None:
-    """Build the keystroke simulation command for Ctrl+V (or Ctrl+Shift+V in terminals)."""
-    if session_type == "wayland":
-        if which_fn("ydotool"):
-            if is_terminal:
-                return ["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
-            return ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"]
-        if which_fn("wtype"):
-            if is_terminal:
-                return ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
-            return ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
-        if _has_x11_fallback(env) and which_fn("xdotool"):
-            combo = "ctrl+shift+v" if is_terminal else "ctrl+v"
-            return ["xdotool", "key", "--clearmodifiers", combo]
-        return None
+    """Return the highest-priority keystroke simulation command for Ctrl+V."""
+    cmds = build_paste_cmds(
+        session_type,
+        is_terminal=is_terminal,
+        which_fn=which_fn,
+        env=env,
+    )
+    return cmds[0] if cmds else None
 
-    if which_fn("xdotool"):
-        combo = "ctrl+shift+v" if is_terminal else "ctrl+v"
-        return ["xdotool", "key", "--clearmodifiers", combo]
-    if which_fn("ydotool"):
-        if is_terminal:
-            return ["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
-        return ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"]
-    return None
+
+def is_ydotoold_running(env: Mapping[str, str] | None = None) -> bool:
+    """Check if the ydotoold daemon or its socket appears active."""
+    source = env if env is not None else os.environ
+    socket_candidates: list[str] = []
+    if source.get("YDOTOOL_SOCKET"):
+        socket_candidates.append(str(source["YDOTOOL_SOCKET"]))
+    if hasattr(os, "getuid"):
+        socket_candidates.append(f"/run/user/{os.getuid()}/.ydotool_socket")
+    socket_candidates.append("/tmp/.ydotool_socket")
+    for sock in socket_candidates:
+        try:
+            if Path(sock).exists():
+                return True
+        except OSError:
+            pass
+    if shutil.which("pgrep"):
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-x", "ydotoold"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            pass
+    return False
 
 
 def _has_readable_evdev_input() -> bool:
@@ -144,6 +196,7 @@ def probe_linux_tools(
         "window_tool": window_tool,
         "evdev_available": evdev_available,
         "input_readable": _has_readable_evdev_input() if evdev_available else False,
+        "ydotoold_running": is_ydotoold_running(env=env) if (paste_cmd and paste_cmd[0] == "ydotool") else None,
     }
 
 
@@ -185,6 +238,20 @@ def read_clipboard_text(
     return None
 
 
+_CLIPBOARD_PROCS: list[Any] = []
+
+
+def _reap_clipboard_procs() -> None:
+    still_alive: list[Any] = []
+    for proc in _CLIPBOARD_PROCS:
+        try:
+            if proc.poll() is None:
+                still_alive.append(proc)
+        except Exception:
+            pass
+    _CLIPBOARD_PROCS[:] = still_alive
+
+
 def write_clipboard_text(
     text: str,
     *,
@@ -199,6 +266,7 @@ def write_clipboard_text(
     if cmd is not None:
         try:
             if cmd[0] in ("wl-copy", "xclip"):
+                _reap_clipboard_procs()
                 proc = popen_fn(
                     cmd,
                     stdin=subprocess.PIPE,
@@ -212,6 +280,8 @@ def write_clipboard_text(
                     proc.stdin.close()
                 time.sleep(0.03)
                 rc = proc.poll()
+                if rc is None:
+                    _CLIPBOARD_PROCS.append(proc)
                 return rc is None or rc == 0
 
             res = run_fn(
@@ -255,8 +325,8 @@ def paste_text_preserving_clipboard(
     writer = write_clip_fn or (lambda val: write_clipboard_text(val, which_fn=which_fn, run_fn=run_fn, env=env))
 
     session = detect_display_server(env)
-    paste_cmd = build_paste_cmd(session, is_terminal=is_terminal, which_fn=which_fn, env=env)
-    if paste_cmd is None:
+    paste_cmds = build_paste_cmds(session, is_terminal=is_terminal, which_fn=which_fn, env=env)
+    if not paste_cmds:
         return False
 
     prev_text = reader()
@@ -264,22 +334,49 @@ def paste_text_preserving_clipboard(
         return False
 
     sleep_fn(0.03)
-    try:
-        res = run_fn(
-            paste_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-            check=False,
-        )
-        ok = getattr(res, "returncode", 1) == 0
-    except Exception:
-        ok = False
+    ok = False
+    for paste_cmd in paste_cmds:
+        try:
+            res = run_fn(
+                paste_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+            if getattr(res, "returncode", 1) == 0:
+                ok = True
+                break
+        except Exception:
+            continue
 
     sleep_fn(0.16)
     if prev_text is not None:
         writer(prev_text)
     return ok
+
+
+def get_monitor_work_rect_for_window_rect(
+    win_rect: tuple[int, int, int, int] | None,
+) -> tuple[int, int, int, int] | None:
+    """Return available monitor work area containing the center of an X11 window rect."""
+    if win_rect is None:
+        return None
+    try:
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QGuiApplication
+
+        if QGuiApplication.instance() is None:
+            return None
+        left, top, right, bottom = win_rect
+        center = QPoint((left + right) // 2, (top + bottom) // 2)
+        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return None
+        g = screen.availableGeometry()
+        return (int(g.left()), int(g.top()), int(g.right()) + 1, int(g.bottom()) + 1)
+    except Exception:
+        return None
 
 
 def get_cursor_monitor_work_rect() -> tuple[int, int, int, int] | None:
@@ -374,12 +471,13 @@ def capture_focused_target(
             proc_name = _proc_name_for_pid(pid_str)
             app_name = friendly_name_fn(proc_name) if proc_name else "Active Window"
             win_rect = get_window_rect(wid)
+            win_monitor_rect = get_monitor_work_rect_for_window_rect(win_rect) or monitor_rect
             return snapshot_cls(
                 hwnd=wid,
                 process_name=proc_name,
                 app_name=app_name,
                 window_title=title,
-                monitor_work_rect=monitor_rect,
+                monitor_work_rect=win_monitor_rect,
                 window_rect=win_rect,
                 is_text_input=True,
             )
