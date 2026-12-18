@@ -1,15 +1,19 @@
-"""Windows UI Automation and Win32 target detection, monitor resolution, and clipboard-safe paste."""
+"""Cross-platform window target detection, monitor resolution, and clipboard-safe paste."""
 
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
+
+if os.name == "nt":
+    from ctypes import wintypes
+
 
 
 def _configure_win32_prototypes() -> None:
@@ -108,6 +112,26 @@ PROCESS_NAME_FRIENDLY: dict[str, str] = {
     "explorer.exe": "File Explorer",
     "obsidian.exe": "Obsidian",
     "notion.exe": "Notion",
+    "antigravity": "Antigravity",
+    "code": "VS Code",
+    "cursor": "Cursor",
+    "google-chrome": "Google Chrome",
+    "chrome": "Google Chrome",
+    "chromium": "Chromium",
+    "firefox": "Firefox",
+    "brave": "Brave",
+    "discord": "Discord",
+    "slack": "Slack",
+    "obsidian": "Obsidian",
+    "kitty": "Kitty",
+    "alacritty": "Alacritty",
+    "wezterm-gui": "WezTerm",
+    "gnome-terminal-server": "GNOME Terminal",
+    "gnome-terminal": "GNOME Terminal",
+    "konsole": "Konsole",
+    "foot": "Foot",
+    "ghostty": "Ghostty",
+    "tilix": "Tilix",
 }
 
 
@@ -245,13 +269,28 @@ TERMINAL_PROCESSES: frozenset[str] = frozenset(
         "mintty.exe",
         "alacritty.exe",
         "wezterm-gui.exe",
+        "kitty",
+        "alacritty",
+        "wezterm-gui",
+        "gnome-terminal-server",
+        "gnome-terminal",
+        "konsole",
+        "foot",
+        "ghostty",
+        "tilix",
+        "xterm",
+        "urxvt",
     }
 )
 
 
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """Return physical (left, top, right, bottom) screen coordinates of hwnd."""
-    if not hwnd:
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.get_window_rect(hwnd)
+    if os.name != "nt" or not hwnd:
         return None
     try:
         rect = wintypes.RECT()
@@ -262,18 +301,23 @@ def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     return None
 
 
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcMonitor", wintypes.RECT),
-        ("rcWork", wintypes.RECT),
-        ("dwFlags", wintypes.DWORD),
-    ]
+if os.name == "nt":
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
 
 
 def get_monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """Return (left, top, right, bottom) of the monitor work area containing hwnd."""
-    if not hwnd:
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.get_monitor_work_rect(hwnd)
+    if os.name != "nt" or not hwnd:
         return None
     try:
         user32 = ctypes.windll.user32
@@ -293,6 +337,12 @@ def get_monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
 
 def get_cursor_monitor_work_rect() -> tuple[int, int, int, int] | None:
     """Return (left, top, right, bottom) of the monitor work area under the mouse cursor."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.get_cursor_monitor_work_rect()
+    if os.name != "nt":
+        return None
     try:
         user32 = ctypes.windll.user32
         pt = wintypes.POINT()
@@ -402,7 +452,17 @@ def _get_process_name(hwnd: int) -> str:
 
 
 def capture_focused_target() -> TargetSnapshot | None:
-    """Capture the active Win32 window, monitor work area, and focused UIA element safely."""
+    """Capture the active window, monitor work area, and focused input metadata."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.capture_focused_target(
+            TargetSnapshot,
+            friendly_app_name,
+            TERMINAL_PROCESSES,
+        )
+    if os.name != "nt":
+        return None
     user32 = ctypes.windll.user32
     hwnd = int(user32.GetForegroundWindow() or 0)
     if not hwnd:
@@ -507,6 +567,12 @@ def capture_focused_target() -> TargetSnapshot | None:
 
 def read_char_before_caret(snapshot: TargetSnapshot | None = None) -> str:
     """Return the single character immediately before the focused caret via bounded UIA TextPattern."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.read_char_before_caret(snapshot)
+    if os.name != "nt":
+        return ""
     _zw_chars = "\u200b\u200c\u200d\ufeff"
 
     def _query_char(uia) -> str:
@@ -567,15 +633,23 @@ def read_char_before_caret(snapshot: TargetSnapshot | None = None) -> str:
 
 
 def is_target_alive(snapshot: TargetSnapshot | None) -> bool:
-    """Instant non-blocking Win32 window liveness check (never touches cross-process COM)."""
-    if snapshot is None or not snapshot.hwnd:
+    """Instant non-blocking window liveness check."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.is_target_alive(snapshot)
+    if os.name != "nt" or snapshot is None or not snapshot.hwnd:
         return False
     return bool(ctypes.windll.user32.IsWindow(snapshot.hwnd))
 
 
 def refocus_target(snapshot: TargetSnapshot) -> bool:
-    """Bring the target window to the foreground and restore focus cleanly without UIA stalls."""
-    if not is_target_alive(snapshot):
+    """Bring the target window to the foreground and restore focus cleanly."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.refocus_target(snapshot)
+    if os.name != "nt" or not is_target_alive(snapshot):
         return False
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
@@ -647,7 +721,13 @@ def _read_clipboard_text() -> str | None:
 
 
 def write_clipboard_text(text: str) -> bool:
-    """Write Unicode text to the Windows clipboard."""
+    """Write Unicode text to the system clipboard."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.write_clipboard_text(text)
+    if os.name != "nt":
+        return False
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
 
@@ -740,8 +820,14 @@ def _send_ctrl_v() -> None:
     user32.SendInput(4, events, ctypes.sizeof(INPUT))
 
 
-def paste_text_preserving_clipboard(text: str) -> bool:
-    """Save current clipboard text, paste new text via Ctrl+V, and restore clipboard."""
+def paste_text_preserving_clipboard(text: str, *, is_terminal: bool = False) -> bool:
+    """Save current clipboard text, paste new text, and restore clipboard."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.paste_text_preserving_clipboard(text, is_terminal=is_terminal)
+    if os.name != "nt":
+        return False
     prev_text = _read_clipboard_text()
     if not write_clipboard_text(text):
         return False

@@ -21,6 +21,7 @@ from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
 from ptater.storage import HistoryStore
 from ptater.targeting import (
+    TERMINAL_PROCESSES,
     TargetSnapshot,
     capture_focused_target,
     decide_delivery_action,
@@ -377,7 +378,8 @@ class PTaterApp(QObject):
                 return False
         char_before = read_char_before_caret(target)
         spaced_text = self._cleaner.format_for_caret(text, char_before)
-        return paste_text_preserving_clipboard(spaced_text)
+        is_terminal = bool(target and target.process_name.lower() in TERMINAL_PROCESSES)
+        return paste_text_preserving_clipboard(spaced_text, is_terminal=is_terminal)
 
     def _on_finalize_done(
         self,

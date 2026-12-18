@@ -38,7 +38,17 @@ def _cmd_check_env() -> int:
     print("DeepFilterNet3 denoiser ready")
 
     snap = capture_focused_target()
-    print(f"UIA/Win32 target probe: {snap.display_label if snap else 'none'}")
+    if sys.platform.startswith("linux"):
+        from ptater.platform_linux import probe_linux_tools
+
+        info = probe_linux_tools()
+        print(f"Linux session type: {info['session_type']}")
+        print(f"Clipboard tools: read={info['clipboard_read_tool']} write={info['clipboard_write_tool']}")
+        print(f"Paste tool: {info['paste_tool']} | Window tool: {info['window_tool']}")
+        print(f"evdev available: {info['evdev_available']} | /dev/input readable: {info['input_readable']}")
+        print(f"Linux target probe: {snap.display_label if snap else 'none'}")
+    else:
+        print(f"UIA/Win32 target probe: {snap.display_label if snap else 'none'}")
     print("Environment check OK.")
     return 0
 
@@ -167,8 +177,8 @@ def _cmd_test_pipeline() -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="ptater", description="P-Tater local Windows dictation")
-    parser.add_argument("--check-env", action="store_true", help="Verify CUDA, packages, spaCy, and UIA")
+    parser = argparse.ArgumentParser(prog="ptater", description="P-Tater local desktop dictation")
+    parser.add_argument("--check-env", action="store_true", help="Verify CUDA, packages, spaCy, and platform hooks")
     parser.add_argument("--download-models", action="store_true", help="Pre-download Whisper and verify spaCy")
     parser.add_argument("--test-pipeline", action="store_true", help="Run headless GPU + spaCy verification suite")
     args = parser.parse_args()
