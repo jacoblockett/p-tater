@@ -119,28 +119,114 @@ def test_clamp_orb_center_keeps_orb_and_stream_locked_inside_monitor():
     assert clamp_orb_center(1024, -40, avail, 310, 40) == (1024, 44)
     assert clamp_orb_center(1024, 20, avail, 310, 40) == (1024, 44)
     assert clamp_orb_center(10, 100, avail, 310, 40) == (64, 100)
-    assert clamp_orb_center(2000, 100, avail, 310, 40) == (1686, 100)
+    assert clamp_orb_center(2000, 100, avail, 310, 40) == (1694, 100)
     assert clamp_orb_center(1024, 1050, avail, 370, 224) == (1024, 890)
 
     neg_avail = QRect(-2560, 0, 2048, 1104)
     assert clamp_orb_center(-2550, -10, neg_avail, 310, 40) == (-2496, 44)
 
 
-def test_satellite_positions_and_no_compact_expand_arrow():
-    from PySide6.QtCore import Qt
+def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
+    from PySide6.QtCore import QRect
     from PySide6.QtWidgets import QApplication
-    from ptater.ui.overlay import FloatingOverlay
+    from ptater.ui.overlay import FloatingOverlay, _OrbWindow, _StreamWindow
 
     app = QApplication.instance() or QApplication([])
-    del app
     ov = FloatingOverlay(icon_path=None)
-    assert not hasattr(ov._stream, "_expand_btn")
-    assert ov._orb.testAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips) is True
-    assert ov._orb._stop_btn.testAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips) is True
-    assert ov._orb._stop_btn.toolTip() == "Stop Recording"
-    ov._orb._position_satellites(1.0)
-    cancel_cy = ov._orb._cancel_btn.y() + ov._orb._cancel_btn.height() // 2
-    stop_cy = ov._orb._stop_btn.y() + ov._orb._stop_btn.height() // 2
-    assert cancel_cy == 35
-    assert stop_cy == 73
-    ov.close()
+    try:
+        assert 2 * int(_OrbWindow.ORB_RADIUS) == _StreamWindow.COMPACT_H == 40
+        assert not hasattr(ov._stream, "_expand_btn")
+        assert ov._orb._stop_btn.toolTip() == ""
+        assert ov._orb._cancel_btn.toolTip() == ""
+        assert ov._orb._stop_btn.tooltip_text == "Stop Recording"
+        assert ov._orb._cancel_btn.tooltip_text == "Cancel Recording"
+
+        ov._orb._position_satellites(1.0)
+        cancel_cy = ov._orb._cancel_btn.y() + ov._orb._cancel_btn.height() // 2
+        stop_cy = ov._orb._stop_btn.y() + ov._orb._stop_btn.height() // 2
+        assert cancel_cy == 29
+        assert stop_cy == 59
+
+        ov._orb._stop_btn.hover_changed.emit(True)
+        app.processEvents()
+        assert ov._orb._tip_text == "Stop Recording"
+        assert ov._orb._tip_target is True
+
+        ov._orb._cancel_btn.hover_changed.emit(True)
+        app.processEvents()
+        assert ov._orb._tip_text == "Cancel Recording"
+
+        ov._orb._cancel_btn.hover_changed.emit(False)
+        app.processEvents()
+        assert ov._orb._tip_target is False
+
+        ov._stream.show_listening(960, 44, QRect(0, 0, 1920, 1040))
+        app.processEvents()
+        ov._stream.expand_drawer()
+        ov._stream._size_anim.stop()
+        ov._stream._set_exact_content_size(_StreamWindow.EXPANDED_W, _StreamWindow.EXPANDED_H)
+        app.processEvents()
+
+        lines_50 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(50))
+        ov.update_live_transcript(lines_50, "sample text")
+        app.processEvents()
+        sb = ov._stream._raw_drawer.verticalScrollBar()
+        assert sb.maximum() > 0
+
+        sb.setValue(0)
+        app.processEvents()
+        assert sb.value() == 0
+
+        lines_60 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(60))
+        ov.update_live_transcript(lines_60, "sample text")
+        app.processEvents()
+        assert sb.value() == 0
+
+        sb.setValue(sb.maximum())
+        app.processEvents()
+        lines_65 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(65))
+        ov.update_live_transcript(lines_65, "sample text")
+        app.processEvents()
+        assert sb.value() == sb.maximum()
+    finally:
+        ov.close()
+
+
+def test_spectrum_normalizer_and_voice_fft_bands():
+    import numpy as np
+    from ptater.audio import SAMPLE_RATE, extract_voice_bands
+    from ptater.ui.overlay import _SpectrumNormalizer
+
+    silent = np.zeros(512, dtype=np.float32)
+    silent_bands = extract_voice_bands(silent, SAMPLE_RATE, 32)
+    assert len(silent_bands) == 32
+    assert all(b == 0.0 for b in silent_bands)
+
+    t = np.arange(512, dtype=np.float32) / float(SAMPLE_RATE)
+    vocal = (0.04 * np.sin(2.0 * np.pi * 240.0 * t) + 0.03 * np.sin(2.0 * np.pi * 920.0 * t)).astype(
+        np.float32
+    )
+    vocal_bands = extract_voice_bands(vocal, SAMPLE_RATE, 32)
+    assert len(vocal_bands) == 32
+    assert max(vocal_bands) > 0.01
+
+    norm = _SpectrumNormalizer(32)
+    for _ in range(10):
+        b_idle, e_idle = norm.update([0.0002] * 32)
+    assert e_idle == 0.0
+    assert all(v == 0.0 for v in b_idle)
+
+    b_voice, e_voice = norm.update(vocal_bands)
+    assert e_voice > 0.25
+    assert max(b_voice) > 0.25
+
+
+def test_overlay_uses_strictly_neutral_monochrome_palette():
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent / "ptater" / "ui" / "overlay.py").read_text(
+        encoding="utf-8"
+    )
+    banned = ("#2E313B", "#31343D", "#17181D", "#8E919B", "#9A9DA8", "#16181D", "#24262E")
+    for hx in banned:
+        assert hx not in src
