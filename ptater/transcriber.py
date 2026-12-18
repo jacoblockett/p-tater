@@ -538,6 +538,8 @@ class ParakeetEngine:
         self._model = None
         self._device = "cpu"
         self._lock = threading.Lock()
+        self._gen_lock = threading.Lock()
+        self._load_gen = 0
         self.last_used_ts = 0.0
 
     @property
@@ -548,10 +550,27 @@ class ParakeetEngine:
     def device(self) -> str:
         return self._device
 
+    def ensure_model_files_on_disk(self, on_status: Callable[[str], None] | None = None) -> Path:
+        """Verify or download Parakeet ONNX files on disk without loading into VRAM."""
+        configure_cuda_dlls()
+        import onnxruntime as ort
+
+        cuda_ready = (
+            "CUDAExecutionProvider" in ort.get_available_providers()
+            and ensure_cuda_runtime(include_cudnn=True, on_status=on_status)
+        )
+        quant = "fp16" if cuda_ready else "int8"
+        return ensure_local_parakeet_model(self.model_name, quantization=quant, on_status=on_status)
+
     def load(self, on_status: Callable[[str], None] | None = None) -> None:
+        with self._gen_lock:
+            gen = self._load_gen
         with self._lock:
             if self._model is not None:
                 return
+            with self._gen_lock:
+                if gen != self._load_gen:
+                    return
             configure_cuda_dlls()
             import onnx_asr
             import onnxruntime as ort
@@ -579,6 +598,9 @@ class ParakeetEngine:
                         providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
                     )
                     if _session_uses_cuda(base):
+                        with self._gen_lock:
+                            if gen != self._load_gen:
+                                return
                         self._model = base.with_timestamps()
                         self._device = "cuda"
                         self.last_used_ts = time.monotonic()
@@ -598,11 +620,16 @@ class ParakeetEngine:
                 quantization="int8",
                 providers=["CPUExecutionProvider"],
             )
+            with self._gen_lock:
+                if gen != self._load_gen:
+                    return
             self._model = base.with_timestamps()
             self._device = "cpu"
             self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:
+        with self._gen_lock:
+            self._load_gen += 1
         with self._lock:
             if self._model is None:
                 return
@@ -691,6 +718,8 @@ class WhisperEngine:
         self._model = None
         self._device = "cuda"
         self._lock = threading.Lock()
+        self._gen_lock = threading.Lock()
+        self._load_gen = 0
         self.last_used_ts = 0.0
 
     @property
@@ -701,10 +730,19 @@ class WhisperEngine:
     def device(self) -> str:
         return self._device
 
+    def ensure_model_files_on_disk(self, on_status: Callable[[str], None] | None = None) -> Path:
+        """Verify or download Whisper files on disk without loading into VRAM."""
+        return ensure_local_whisper_model(self.model_name, on_status=on_status)
+
     def load(self, on_status: Callable[[str], None] | None = None) -> None:
+        with self._gen_lock:
+            gen = self._load_gen
         with self._lock:
             if self._model is not None:
                 return
+            with self._gen_lock:
+                if gen != self._load_gen:
+                    return
             configure_cuda_dlls()
             from faster_whisper import WhisperModel
 
@@ -715,12 +753,16 @@ class WhisperEngine:
 
             if cuda_ready:
                 try:
-                    self._model = WhisperModel(
+                    loaded = WhisperModel(
                         str(model_dir),
                         device="cuda",
                         compute_type="float16",
                         local_files_only=True,
                     )
+                    with self._gen_lock:
+                        if gen != self._load_gen:
+                            return
+                    self._model = loaded
                     self._device = "cuda"
                     self.last_used_ts = time.monotonic()
                     return
@@ -730,12 +772,16 @@ class WhisperEngine:
                         include_cudnn=True, on_status=on_status
                     ):
                         try:
-                            self._model = WhisperModel(
+                            loaded = WhisperModel(
                                 str(model_dir),
                                 device="cuda",
                                 compute_type="float16",
                                 local_files_only=True,
                             )
+                            with self._gen_lock:
+                                if gen != self._load_gen:
+                                    return
+                            self._model = loaded
                             self._device = "cuda"
                             self.last_used_ts = time.monotonic()
                             return
@@ -743,16 +789,22 @@ class WhisperEngine:
                             _LOG.warning("CUDA Whisper retry with cuDNN failed: %s", retry_exc)
 
             _LOG.warning("Loading Whisper on CPU fallback.")
-            self._model = WhisperModel(
+            loaded = WhisperModel(
                 str(model_dir),
                 device="cpu",
                 compute_type="int8",
                 local_files_only=True,
             )
+            with self._gen_lock:
+                if gen != self._load_gen:
+                    return
+            self._model = loaded
             self._device = "cpu"
             self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:
+        with self._gen_lock:
+            self._load_gen += 1
         with self._lock:
             if self._model is None:
                 return
@@ -904,6 +956,7 @@ class StreamingSession:
         engine: ParakeetEngine | WhisperEngine,
         on_partial: Callable[[str, str], None] | None = None,
         on_committed_words: Callable[[list[WordSpan]], None] | None = None,
+        live_preview_enabled: bool = True,
     ) -> None:
         self._recorder = recorder
         self._engine = engine
@@ -912,6 +965,8 @@ class StreamingSession:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._live_lock = threading.Lock()
+        self._live_preview_enabled = bool(live_preview_enabled)
 
         self._committed_words: list[WordSpan] = []
         self._active_start_sample = 0
@@ -919,6 +974,21 @@ class StreamingSession:
         self._active_has_words = False
         self._last_speech_ts = 0.0
         self._last_partial_ts = 0.0
+
+    def is_live_preview_enabled(self) -> bool:
+        with self._live_lock:
+            return self._live_preview_enabled
+
+    def set_live_preview_enabled(self, enabled: bool) -> None:
+        """Toggle live partial preview emissions; turning ON catches up from buffered audio."""
+        val = bool(enabled)
+        with self._live_lock:
+            was = self._live_preview_enabled
+            self._live_preview_enabled = val
+            if val and not was:
+                self._last_partial_ts = 0.0
+                if not self._committed_words and self._recorder.total_samples > 0:
+                    self._speech_detected_in_active = True
 
     def start(self) -> None:
         self._stop_event.clear()
@@ -946,7 +1016,7 @@ class StreamingSession:
         return "... " + " ".join(toks[-max_words:])
 
     def _emit_preview(self, partial_words: list[WordSpan]) -> None:
-        if self._on_partial is None:
+        if self._on_partial is None or not self.is_live_preview_enabled():
             return
         all_words = self._committed_words + partial_words
         full_raw = words_to_plain_text(all_words)
@@ -1001,15 +1071,30 @@ class StreamingSession:
                 self._speech_detected_in_active = True
                 self._last_speech_ts = now
 
+            if not getattr(self._engine, "is_loaded", True):
+                # Keep sample 0 intact while cold ASR load warms in background so zero speech is dropped.
+                self._last_partial_ts = 0.0
+                continue
+
             total = self._recorder.total_samples
             active_samples = total - self._active_start_sample
             active_s = active_samples / float(SAMPLE_RATE)
             silence_s = now - self._last_speech_ts
+            live_on = self.is_live_preview_enabled()
+
+            if not live_on:
+                if hasattr(self._engine, "transcribe_full_audio"):
+                    continue
+                if self._speech_detected_in_active and active_s >= self.MAX_ACTIVE_CHUNK_S:
+                    if self._stop_event.is_set():
+                        break
+                    self._commit_slice(total, overlap_tail=True)
+                continue
 
             if not self._speech_detected_in_active:
-                # Trim leading dead silence cleanly so active buffer never piles up silence.
+                # Trim leading dead silence only once live transcription is actively catching up.
                 keep_samples = int(SAMPLE_RATE * 0.4)
-                if active_samples > keep_samples:
+                if active_samples > keep_samples and self._committed_words:
                     self._active_start_sample = total - keep_samples
                 continue
 
@@ -1041,14 +1126,14 @@ class StreamingSession:
                 )
                 if partial_words:
                     self._active_has_words = True
-                elif not self._active_has_words and active_s > 3.5:
+                elif not self._active_has_words and active_s > 3.5 and self._committed_words:
                     self._active_start_sample = max(
                         self._active_start_sample, total - int(SAMPLE_RATE * 1.2)
                     )
                 self._emit_preview(partial_words)
 
     def finalize(self) -> tuple[str, list[WordSpan], float]:
-        """Stop recording stream, flush tail audio with high accuracy, and return raw words."""
+        """Stop recording stream, wait for any in-flight engine load, and return raw words."""
         self._stop_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=8.0)
@@ -1056,6 +1141,9 @@ class StreamingSession:
         full_audio = self._recorder.stop()
         total_samples = int(full_audio.shape[0])
         duration_s = total_samples / float(SAMPLE_RATE)
+
+        if duration_s >= 0.12 and not getattr(self._engine, "is_loaded", True):
+            self._engine.load()
 
         if hasattr(self._engine, "transcribe_full_audio") and duration_s >= 0.12:
             final_words = self._engine.transcribe_full_audio(full_audio)
@@ -1081,3 +1169,10 @@ class StreamingSession:
 
         raw_text = words_to_plain_text(self._committed_words)
         return raw_text, list(self._committed_words), duration_s
+
+    def cancel(self) -> None:
+        """Stop recording and worker thread immediately without loading or running ASR."""
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=4.0)
+        self._recorder.stop()
