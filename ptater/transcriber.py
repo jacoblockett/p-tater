@@ -237,7 +237,8 @@ def _ensure_local_model_dir(
                 if delay > 0.0:
                     time.sleep(delay)
 
-    raise RuntimeError(f"Failed to prepare {label} model {model_name!r}: {last_exc}")
+    engine_name = label.split(" ", 1)[0]
+    raise RuntimeError(f"Failed to prepare {engine_name} model {model_name!r}: {last_exc}")
 
 
 def ensure_local_whisper_model(
