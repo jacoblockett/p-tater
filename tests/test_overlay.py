@@ -215,6 +215,21 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         ov.update_live_transcript(lines_65, "sample text")
         app.processEvents()
         assert sb.value() == sb.maximum()
+
+        # 5) Confirm-delivery target cards preserve full long window/input labels without truncation
+        orig_label = "Message input in Antigravity"
+        curr_label = "Type an RCS message to Alex Tessler, David in Brave"
+        ov.show_confirm_delivery(
+            final_text="Ready to paste cleanly without truncating target labels.",
+            original_label=orig_label,
+            original_alive=True,
+            current_label=curr_label,
+            can_paste_original=True,
+            can_paste_current=True,
+        )
+        app.processEvents()
+        assert ov._stream._paste_orig_btn.target_label == orig_label
+        assert ov._stream._paste_curr_btn.target_label == curr_label
     finally:
         ov.close()
 
@@ -244,6 +259,11 @@ def test_spectrum_normalizer_sensitivity_and_orb_spin():
     assert e_idle == 0.0
     assert all(v == 0.0 for v in b_idle)
 
+    fan_hum = [0.0018] + [0.0001] * 31
+    b_fan, e_fan = norm.update(fan_hum)
+    assert e_fan == 0.0
+    assert all(v == 0.0 for v in b_fan)
+
     b_soft, e_soft = norm.update([0.0025] * 32)
     assert e_soft > 0.35
     assert max(b_soft) > 0.35
@@ -258,8 +278,8 @@ def test_spectrum_normalizer_sensitivity_and_orb_spin():
     try:
         spin0 = orb._spin_angle
         orb._tick_wire()
-        orb._tick_wire()
-        assert orb._spin_angle > spin0
+        delta = orb._spin_angle - spin0
+        assert 0.0 < delta < 0.01
     finally:
         orb.close()
 
