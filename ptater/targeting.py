@@ -13,86 +13,7 @@ import time
 
 if os.name == "nt":
     from ctypes import wintypes
-
-
-
-def _configure_win32_prototypes() -> None:
-    """Declare explicit 64-bit safe argtypes/restype on all Win32 ctypes functions."""
-    if os.name != "nt":
-        return
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-
-    user32.GetForegroundWindow.argtypes = []
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.IsWindow.argtypes = [wintypes.HWND]
-    user32.IsWindow.restype = wintypes.BOOL
-    user32.IsIconic.argtypes = [wintypes.HWND]
-    user32.IsIconic.restype = wintypes.BOOL
-    user32.BringWindowToTop.argtypes = [wintypes.HWND]
-    user32.BringWindowToTop.restype = wintypes.BOOL
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-    user32.SetForegroundWindow.restype = wintypes.BOOL
-    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    user32.ShowWindow.restype = wintypes.BOOL
-    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-    user32.GetWindowTextLengthW.restype = ctypes.c_int
-    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    user32.GetWindowTextW.restype = ctypes.c_int
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.GetWindowRect.restype = wintypes.BOOL
-    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
-    user32.AttachThreadInput.restype = wintypes.BOOL
-    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-    user32.MonitorFromWindow.restype = wintypes.HMONITOR
-    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
-    user32.MonitorFromPoint.restype = wintypes.HMONITOR
-    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
-    user32.GetMonitorInfoW.restype = wintypes.BOOL
-    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
-    user32.GetCursorPos.restype = wintypes.BOOL
-
-    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
-    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
-    user32.OpenClipboard.argtypes = [wintypes.HWND]
-    user32.OpenClipboard.restype = wintypes.BOOL
-    user32.CloseClipboard.argtypes = []
-    user32.CloseClipboard.restype = wintypes.BOOL
-    user32.EmptyClipboard.argtypes = []
-    user32.EmptyClipboard.restype = wintypes.BOOL
-    user32.GetClipboardData.argtypes = [wintypes.UINT]
-    user32.GetClipboardData.restype = wintypes.HANDLE
-    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
-    user32.SetClipboardData.restype = wintypes.HANDLE
-    user32.SendInput.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.c_int]
-    user32.SendInput.restype = wintypes.UINT
-
-    kernel32.GetCurrentThreadId.argtypes = []
-    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
-    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
-    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalLock.restype = ctypes.c_void_p
-    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalUnlock.restype = wintypes.BOOL
-    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
-    kernel32.GlobalFree.restype = wintypes.HGLOBAL
-
-
-_configure_win32_prototypes()
+    from ptater import win32_api
 
 
 PROCESS_NAME_FRIENDLY: dict[str, str] = {
@@ -347,6 +268,14 @@ TERMINAL_PROCESSES: frozenset[str] = frozenset(
     }
 )
 
+WIN_CTRL_SHIFT_V_TERMINALS: frozenset[str] = frozenset(
+    {
+        "mintty.exe",
+        "alacritty.exe",
+        "wezterm-gui.exe",
+    }
+)
+
 
 def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     """Return physical (left, top, right, bottom) screen coordinates of hwnd."""
@@ -358,21 +287,11 @@ def get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
         return None
     try:
         rect = wintypes.RECT()
-        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        if win32_api.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
     except Exception:
         pass
     return None
-
-
-if os.name == "nt":
-    class _MONITORINFO(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("rcMonitor", wintypes.RECT),
-            ("rcWork", wintypes.RECT),
-            ("dwFlags", wintypes.DWORD),
-        ]
 
 
 def get_monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
@@ -384,13 +303,13 @@ def get_monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
     if os.name != "nt" or not hwnd:
         return None
     try:
-        user32 = ctypes.windll.user32
+        user32 = win32_api.user32
         MONITOR_DEFAULTTONEAREST = 2
         hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
         if not hmon:
             return None
-        info = _MONITORINFO()
-        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        info = win32_api.MONITORINFO()
+        info.cbSize = ctypes.sizeof(win32_api.MONITORINFO)
         if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
             r = info.rcWork
             return (int(r.left), int(r.top), int(r.right), int(r.bottom))
@@ -408,7 +327,7 @@ def get_cursor_monitor_work_rect() -> tuple[int, int, int, int] | None:
     if os.name != "nt":
         return None
     try:
-        user32 = ctypes.windll.user32
+        user32 = win32_api.user32
         pt = wintypes.POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             return None
@@ -416,8 +335,8 @@ def get_cursor_monitor_work_rect() -> tuple[int, int, int, int] | None:
         hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
         if not hmon:
             return None
-        info = _MONITORINFO()
-        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        info = win32_api.MONITORINFO()
+        info.cbSize = ctypes.sizeof(win32_api.MONITORINFO)
         if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
             r = info.rcWork
             return (int(r.left), int(r.top), int(r.right), int(r.bottom))
@@ -430,7 +349,7 @@ class _BoundedUIAWorker:
     """Runs cross-process UI Automation COM calls on a dedicated STA thread with strict timeouts."""
 
     def __init__(self) -> None:
-        self._q: queue.Queue[tuple[object, threading.Event, dict[str, object]]] = queue.Queue()
+        self._q: queue.Queue[tuple[object, threading.Event, dict[str, object], float]] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._uia_client = None
@@ -463,7 +382,11 @@ class _BoundedUIAWorker:
             self._uia_mod = None
 
         while True:
-            task, done_evt, box = self._q.get()
+            task, done_evt, box, deadline = self._q.get()
+            if time.monotonic() > deadline:
+                box["result"] = None
+                done_evt.set()
+                continue
             try:
                 box["result"] = task(self._uia_client)
             except Exception:
@@ -475,17 +398,38 @@ class _BoundedUIAWorker:
         self._ensure_started()
         done_evt = threading.Event()
         box: dict[str, object] = {}
-        self._q.put((fn, done_evt, box))
+        deadline = time.monotonic() + max(0.01, float(timeout_s))
+        self._q.put((fn, done_evt, box, deadline))
         if not done_evt.wait(timeout=timeout_s):
             return None
         return box.get("result")
+
+    def release(self, com_obj: object) -> None:
+        """Drop a COM reference safely on the STA apartment thread that created it."""
+        if com_obj is None:
+            return
+        with self._lock:
+            alive = self._thread is not None and self._thread.is_alive()
+        if not alive:
+            return
+        done_evt = threading.Event()
+        self._q.put((lambda _uia, _obj=com_obj: None, done_evt, {}, time.monotonic() + 0.5))
 
 
 _UIA_WORKER = _BoundedUIAWorker()
 
 
+def release_target_snapshot(snapshot: TargetSnapshot | None) -> None:
+    """Release any STA COM pointer held by a TargetSnapshot on the UIA worker thread."""
+    if snapshot is None or snapshot.uia_element is None:
+        return
+    elem = snapshot.uia_element
+    snapshot.uia_element = None
+    _UIA_WORKER.release(elem)
+
+
 def _get_window_title(hwnd: int) -> str:
-    user32 = ctypes.windll.user32
+    user32 = win32_api.user32
     length = user32.GetWindowTextLengthW(hwnd)
     if length <= 0:
         return ""
@@ -495,8 +439,8 @@ def _get_window_title(hwnd: int) -> str:
 
 
 def _get_process_name(hwnd: int) -> str:
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32 = win32_api.user32
+    kernel32 = win32_api.kernel32
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if not pid.value:
@@ -527,7 +471,7 @@ def capture_focused_target() -> TargetSnapshot | None:
         )
     if os.name != "nt":
         return None
-    user32 = ctypes.windll.user32
+    user32 = win32_api.user32
     hwnd = int(user32.GetForegroundWindow() or 0)
     if not hwnd:
         return None
@@ -576,22 +520,13 @@ def capture_focused_target() -> TargetSnapshot | None:
         elif is_terminal:
             is_text = True
         else:
-            has_text_pat = False
-            text_pat_unk = None
-            for pat_id in (10014, 10024):
-                try:
-                    pat_unk = elem.GetCurrentPattern(pat_id)
-                    if pat_unk is not None:
-                        has_text_pat = True
-                        if pat_id == 10014 and text_pat_unk is None:
-                            text_pat_unk = pat_unk
-                except Exception:
-                    pass
-
             has_value_pat = False
             value_is_readonly: bool | None = None
             legacy_is_readonly: bool | None = None
             text_attr_readonly: bool | None = None
+            has_text_pat = False
+            text_pat_unk = None
+
             if uia_mod is not None:
                 try:
                     val_unk = elem.GetCurrentPattern(10002)
@@ -610,7 +545,19 @@ def capture_focused_target() -> TargetSnapshot | None:
                 except Exception:
                     pass
 
-                if ct == "Document" and text_pat_unk is not None:
+            if ct != "Edit" or (value_is_readonly is None and legacy_is_readonly is None):
+                for pat_id in (10014, 10024):
+                    try:
+                        pat_unk = elem.GetCurrentPattern(pat_id)
+                        if pat_unk is not None:
+                            has_text_pat = True
+                            if pat_id == 10014:
+                                text_pat_unk = pat_unk
+                            break
+                    except Exception:
+                        pass
+
+                if ct == "Document" and text_pat_unk is not None and uia_mod is not None:
                     try:
                         tp = text_pat_unk.QueryInterface(uia_mod.IUIAutomationTextPattern)
                         doc_range = tp.DocumentRange
@@ -735,7 +682,7 @@ def is_target_alive(snapshot: TargetSnapshot | None) -> bool:
         return platform_linux.is_target_alive(snapshot)
     if os.name != "nt" or snapshot is None or not snapshot.hwnd:
         return False
-    return bool(ctypes.windll.user32.IsWindow(snapshot.hwnd))
+    return bool(win32_api.user32.IsWindow(snapshot.hwnd))
 
 
 def refocus_target(snapshot: TargetSnapshot) -> bool:
@@ -746,8 +693,8 @@ def refocus_target(snapshot: TargetSnapshot) -> bool:
         return platform_linux.refocus_target(snapshot)
     if os.name != "nt" or not is_target_alive(snapshot):
         return False
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32 = win32_api.user32
+    kernel32 = win32_api.kernel32
 
     SW_RESTORE = 9
     if user32.IsIconic(snapshot.hwnd):
@@ -763,7 +710,7 @@ def refocus_target(snapshot: TargetSnapshot) -> bool:
     try:
         if fg_tid and fg_tid != cur_tid:
             attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
-        if target_tid and target_tid != cur_tid:
+        if target_tid and target_tid != cur_tid and target_tid != fg_tid:
             attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
 
         user32.BringWindowToTop(snapshot.hwnd)
@@ -788,8 +735,8 @@ GMEM_MOVEABLE = 0x0002
 
 def _read_clipboard_text() -> str | None:
     try:
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
+        user32 = win32_api.user32
+        kernel32 = win32_api.kernel32
         if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
             return None
         for _ in range(3):
@@ -823,8 +770,8 @@ def write_clipboard_text(text: str) -> bool:
         return platform_linux.write_clipboard_text(text)
     if os.name != "nt":
         return False
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32 = win32_api.user32
+    kernel32 = win32_api.kernel32
 
     for _ in range(5):
         if user32.OpenClipboard(None):
@@ -853,52 +800,14 @@ def write_clipboard_text(text: str) -> bool:
         user32.CloseClipboard()
 
 
-def _send_ctrl_v() -> None:
-    user32 = ctypes.windll.user32
-
+def _send_ctrl_v(*, ctrl_shift_v: bool = False) -> None:
     INPUT_KEYBOARD = 1
     KEYEVENTF_KEYUP = 0x0002
+    VK_SHIFT = 0x10
     VK_CONTROL = 0x11
     VK_V = 0x56
-
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [
-            ("wVk", wintypes.WORD),
-            ("wScan", wintypes.WORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ctypes.c_size_t),
-        ]
-
-    class MOUSEINPUT(ctypes.Structure):
-        _fields_ = [
-            ("dx", wintypes.LONG),
-            ("dy", wintypes.LONG),
-            ("mouseData", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ctypes.c_size_t),
-        ]
-
-    class HARDWAREINPUT(ctypes.Structure):
-        _fields_ = [
-            ("uMsg", wintypes.DWORD),
-            ("wParamL", wintypes.WORD),
-            ("wParamH", wintypes.WORD),
-        ]
-
-    class _INPUT_UNION(ctypes.Union):
-        _fields_ = [
-            ("mi", MOUSEINPUT),
-            ("ki", KEYBDINPUT),
-            ("hi", HARDWAREINPUT),
-        ]
-
-    class INPUT(ctypes.Structure):
-        _fields_ = [
-            ("type", wintypes.DWORD),
-            ("union", _INPUT_UNION),
-        ]
+    INPUT = win32_api.INPUT
+    KEYBDINPUT = win32_api.KEYBDINPUT
 
     def make_key(vk: int, flags: int = 0) -> INPUT:
         inp = INPUT()
@@ -906,28 +815,48 @@ def _send_ctrl_v() -> None:
         inp.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
         return inp
 
-    events = (INPUT * 4)(
-        make_key(VK_CONTROL, 0),
-        make_key(VK_V, 0),
-        make_key(VK_V, KEYEVENTF_KEYUP),
-        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
-    )
-    user32.SendInput(4, events, ctypes.sizeof(INPUT))
+    if ctrl_shift_v:
+        seq = (
+            make_key(VK_CONTROL, 0),
+            make_key(VK_SHIFT, 0),
+            make_key(VK_V, 0),
+            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(VK_SHIFT, KEYEVENTF_KEYUP),
+            make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+        )
+    else:
+        seq = (
+            make_key(VK_CONTROL, 0),
+            make_key(VK_V, 0),
+            make_key(VK_V, KEYEVENTF_KEYUP),
+            make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+        )
+    events = (INPUT * len(seq))(*seq)
+    win32_api.user32.SendInput(len(seq), events, ctypes.sizeof(INPUT))
 
 
-def paste_text_preserving_clipboard(text: str, *, is_terminal: bool = False) -> bool:
-    """Save current clipboard text, paste new text, and restore clipboard."""
+def paste_text_preserving_clipboard(
+    text: str,
+    *,
+    is_terminal: bool = False,
+    use_ctrl_shift_v: bool | None = None,
+) -> bool:
+    """Save current clipboard text (if CF_UNICODETEXT is present), paste new text, and restore text.
+
+    Note: Non-text clipboard formats (images, file drops) cannot be restored via plain Unicode text.
+    """
     if sys.platform.startswith("linux"):
         from ptater import platform_linux
 
-        return platform_linux.paste_text_preserving_clipboard(text, is_terminal=is_terminal)
+        term_flag = bool(use_ctrl_shift_v) if use_ctrl_shift_v is not None else is_terminal
+        return platform_linux.paste_text_preserving_clipboard(text, is_terminal=term_flag)
     if os.name != "nt":
         return False
     prev_text = _read_clipboard_text()
     if not write_clipboard_text(text):
         return False
     time.sleep(0.02)
-    _send_ctrl_v()
+    _send_ctrl_v(ctrl_shift_v=bool(use_ctrl_shift_v))
     time.sleep(0.14)
     if prev_text is not None:
         write_clipboard_text(prev_text)

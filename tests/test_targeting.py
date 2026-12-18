@@ -244,3 +244,48 @@ def test_classify_uia_text_input_rejects_readonly_browser_documents_and_chrome()
     assert classify_uia_text_input(control_type="Pane", is_terminal=True)
     assert not classify_uia_text_input(control_type="TabItem", is_terminal=True)
     assert not classify_uia_text_input(control_type="Button", is_terminal=True)
+
+
+def test_bounded_uia_worker_skips_expired_tasks_and_send_ctrl_shift_v():
+    import time
+    from unittest.mock import patch
+    from ptater import targeting
+
+    # Expired task waiting behind slow task must NOT execute after timeout
+    ran_stale = []
+    worker = targeting._BoundedUIAWorker()
+    assert worker.call(lambda _u: (time.sleep(0.12), "first")[1], timeout_s=0.03) is None
+    assert worker.call(lambda _u: (ran_stale.append(True), "second")[1], timeout_s=0.02) is None
+    time.sleep(0.16)
+    # Give worker a moment to drain the queue
+    assert worker.call(lambda _u: "ok", timeout_s=0.5) == "ok"
+    assert ran_stale == []
+
+    snap = TargetSnapshot(
+        hwnd=123,
+        process_name="alacritty.exe",
+        app_name="Alacritty",
+        window_title="bash",
+        uia_element=object(),
+    )
+    targeting.release_target_snapshot(snap)
+    assert snap.uia_element is None
+
+    if sys.platform == "win32":
+        from ptater import win32_api
+
+        sent_counts: list[int] = []
+
+        def fake_send_input(n, _events, _sz):
+            sent_counts.append(int(n))
+            return int(n)
+
+        with (
+            patch.object(win32_api.user32, "SendInput", side_effect=fake_send_input),
+            patch.object(targeting, "_read_clipboard_text", return_value="old"),
+            patch.object(targeting, "write_clipboard_text", return_value=True),
+            patch.object(targeting.time, "sleep", lambda _s: None),
+        ):
+            assert targeting.paste_text_preserving_clipboard("hi", is_terminal=True, use_ctrl_shift_v=True) is True
+            assert targeting.paste_text_preserving_clipboard("hi", is_terminal=True, use_ctrl_shift_v=False) is True
+        assert sent_counts == [6, 4]
