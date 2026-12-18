@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 from typing import Any
 
@@ -70,6 +71,14 @@ class NoiseSuppressor:
             from deepfilter_stream import DeepFilterModel
 
             self._model = DeepFilterModel()
+
+    def unload(self) -> None:
+        """Release the shared DeepFilterNet3 ONNX model from memory."""
+        with self._lock:
+            if self._model is None:
+                return
+            self._model = None
+        gc.collect()
 
     def create_session(self, level: str = "medium", sample_rate: int = 16000) -> DenoiserSession | None:
         """Create a fresh streaming DenoiserSession, or None when noise suppression is off."""
