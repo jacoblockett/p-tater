@@ -36,6 +36,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRegion,
     QShortcut,
+    QTextCharFormat,
     QTextCursor,
 )
 from PySide6.QtSvg import QSvgRenderer
@@ -478,6 +479,8 @@ class _OrbWindow(QWidget):
         self._phase = 0.0
         self._spin_angle = 0.0
         self._spin_boost = 0.0
+        self._processing = False
+        self._proc_angle = 0.0
         self._was_idle_flat = False
 
         self._hovered = False
@@ -591,6 +594,8 @@ class _OrbWindow(QWidget):
         self._was_idle_flat = False
         self._spin_angle = 0.0
         self._spin_boost = 0.0
+        self._processing = False
+        self._proc_angle = 0.0
         self._hovered = False
         self._sat_progress = 0.0
         self._retract_lock_until = 0.0
@@ -605,11 +610,30 @@ class _OrbWindow(QWidget):
         self.show()
         self._notify_host()
 
+    def start_processing(self) -> None:
+        """Switch the orb into a calm orbiting single-peak processing state."""
+        self.collapse_satellites(lock_s=0.0)
+        self._processing = True
+        self._proc_angle = 0.0
+        self._target_bands = [0.0] * 32
+        self._smooth_bands = [0.0] * 32
+        self._target_energy = 0.0
+        self._energy = 0.0
+        self._spin_boost = 0.0
+        self._was_idle_flat = False
+        if not self._wire_timer.isActive():
+            self._wire_timer.start()
+        if self._host is not None:
+            self._host.setWindowOpacity(1.0)
+        self.show()
+        self._notify_host()
+
     def stop_active(self) -> None:
         self._wire_timer.stop()
         self._retract_timer.stop()
         self._sat_anim.stop()
         self._tip_anim.stop()
+        self._processing = False
         self._hovered = False
         self._sat_progress = 0.0
         self._retract_lock_until = 0.0
@@ -669,6 +693,10 @@ class _OrbWindow(QWidget):
         return pix
 
     def _tick_wire(self) -> None:
+        if self._processing:
+            self._proc_angle = (self._proc_angle + 0.105) % math.tau
+            self.update()
+            return
         for i in range(32):
             tgt = self._target_bands[i]
             cur = self._smooth_bands[i]
@@ -805,7 +833,7 @@ class _OrbWindow(QWidget):
 
         if self._is_in_hover_zone(pos):
             self._retract_timer.stop()
-            if not self._hovered and time.monotonic() >= self._retract_lock_until:
+            if not self._processing and not self._hovered and time.monotonic() >= self._retract_lock_until:
                 self._animate_satellites(True)
         else:
             if self._hovered and not self._retract_timer.isActive():
@@ -900,19 +928,26 @@ class _OrbWindow(QWidget):
         ring_pts: list[QPointF] = []
         for k in range(pts):
             theta = (k / float(pts)) * math.tau + self._spin_angle
-            env = (
-                0.22 * ring16[(k - 1) % pts]
-                + 0.56 * ring16[k]
-                + 0.22 * ring16[(k + 1) % pts]
-            )
-            if env <= 0.0:
-                disp = 0.0
-            else:
-                wave = (
-                    math.sin(self._phase * 2.2 + k * 0.45) * 0.65
-                    + math.cos(self._phase * 3.3 - k * 0.75) * 0.35
+            if self._processing:
+                diff = math.atan2(
+                    math.sin(theta - self._proc_angle),
+                    math.cos(theta - self._proc_angle),
                 )
-                disp = max(-2.4, min(7.5, env * (2.6 + 4.9 * wave)))
+                disp = 5.2 * math.exp(-0.5 * (diff / 0.38) ** 2)
+            else:
+                env = (
+                    0.22 * ring16[(k - 1) % pts]
+                    + 0.56 * ring16[k]
+                    + 0.22 * ring16[(k + 1) % pts]
+                )
+                if env <= 0.0:
+                    disp = 0.0
+                else:
+                    wave = (
+                        math.sin(self._phase * 2.2 + k * 0.45) * 0.65
+                        + math.cos(self._phase * 3.3 - k * 0.75) * 0.35
+                    )
+                    disp = max(-2.4, min(7.5, env * (2.6 + 4.9 * wave)))
             rad = r + disp
             ring_pts.append(QPointF(cx + rad * math.cos(theta), cy + rad * math.sin(theta)))
 
@@ -950,8 +985,12 @@ class _OrbWindow(QWidget):
             painter.drawPixmap(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0).toRect(), self._pixmap)
             painter.restore()
 
-        border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), self._energy)
-        border_w = 1.0 + 0.55 * self._energy
+        if self._processing:
+            border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), 0.35)
+            border_w = 1.25
+        else:
+            border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), self._energy)
+            border_w = 1.0 + 0.55 * self._energy
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_col, border_w))
         painter.drawPath(wire_path)
@@ -968,6 +1007,7 @@ class _ScrollingTickerWidget(QWidget):
         super().__init__(parent)
         self._text = "Listening..."
         self._is_placeholder = True
+        self._settled_len: int | None = None
         self._font = _clean_font(10.0, QFont.Weight.Medium)
         self._fm = QFontMetrics(self._font)
         self._text_w = self._fm.horizontalAdvance(self._text)
@@ -981,12 +1021,27 @@ class _ScrollingTickerWidget(QWidget):
         self._glide_timer.setInterval(16)
         self._glide_timer.timeout.connect(self._tick)
 
-    def set_text(self, text: str, placeholder: bool = False) -> None:
+    def set_text(
+        self,
+        text: str,
+        placeholder: bool = False,
+        settled_len: int | None = None,
+    ) -> None:
         cleaned = " ".join(text.split()) or "Listening..."
-        if cleaned == self._text and placeholder == self._is_placeholder:
+        norm_settled = (
+            None
+            if (placeholder or settled_len is None)
+            else max(0, min(len(cleaned), int(settled_len)))
+        )
+        if (
+            cleaned == self._text
+            and placeholder == self._is_placeholder
+            and norm_settled == self._settled_len
+        ):
             return
         self._text = cleaned
         self._is_placeholder = placeholder
+        self._settled_len = norm_settled
         self._text_w = self._fm.horizontalAdvance(self._text)
         avail = max(10, self.width() - 8)
         self._target_scroll = max(0.0, float(self._text_w - avail))
@@ -999,6 +1054,7 @@ class _ScrollingTickerWidget(QWidget):
     def reset(self, placeholder: str = "Listening...") -> None:
         self._text = placeholder
         self._is_placeholder = True
+        self._settled_len = None
         self._text_w = self._fm.horizontalAdvance(self._text)
         self._target_scroll = 0.0
         self._current_scroll = 0.0
@@ -1046,6 +1102,25 @@ class _ScrollingTickerWidget(QWidget):
         baseline_y = (self.height() + fm.ascent() - fm.descent()) // 2
         painter.setClipRect(self.rect())
 
+        def _draw_styled(p: QPainter) -> None:
+            if (
+                not self._is_placeholder
+                and self._settled_len is not None
+                and 0 <= self._settled_len < len(self._text)
+            ):
+                settled_part = self._text[: self._settled_len]
+                draft_part = self._text[self._settled_len :]
+                cur_x = draw_x
+                if settled_part:
+                    p.setPen(QColor(TEXT_PRIMARY))
+                    p.drawText(cur_x, baseline_y, settled_part)
+                    cur_x += fm.horizontalAdvance(settled_part)
+                p.setPen(QColor("#848484"))
+                p.drawText(cur_x, baseline_y, draft_part)
+            else:
+                p.setPen(text_color)
+                p.drawText(draw_x, baseline_y, self._text)
+
         if text_w > avail:
             grad = QLinearGradient(0, 0, self.width(), 0)
             fade_stop = min(0.35, 44.0 / max(1.0, float(self.width())))
@@ -1068,15 +1143,13 @@ class _ScrollingTickerWidget(QWidget):
             bp = QPainter(self._fade_buf)
             bp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             bp.setFont(self._font)
-            bp.setPen(text_color)
-            bp.drawText(draw_x, baseline_y, self._text)
+            _draw_styled(bp)
             bp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
             bp.fillRect(0, 0, self.width(), self.height(), grad)
             bp.end()
             painter.drawImage(0, 0, self._fade_buf)
         else:
-            painter.setPen(text_color)
-            painter.drawText(draw_x, baseline_y, self._text)
+            _draw_styled(painter)
 
 
 class _StreamTransitionOverlay(QWidget):
@@ -1159,7 +1232,8 @@ class _StreamTransitionOverlay(QWidget):
         orb_center_fn: Callable[[], tuple[int, int]],
         orb_start: tuple[int, int],
         orb_end: tuple[int, int],
-        duration_ms: int = 220,
+        start_top_left: QPoint | None = None,
+        duration_ms: int = 240,
         on_finished: Callable[[], None] | None = None,
     ) -> None:
         self.cancel()
@@ -1172,11 +1246,13 @@ class _StreamTransitionOverlay(QWidget):
 
         lw = int(round(pixmap.deviceIndependentSize().width()))
         lh = int(round(pixmap.deviceIndependentSize().height()))
-        min_x = min(orb_start[0], orb_end[0]) - pad - 16
-        max_x = max(orb_start[0], orb_end[0]) + lw + 40
-        min_y = min(orb_start[1], orb_end[1]) - lh // 2 - pad - 16
-        max_y = max(orb_start[1], orb_end[1]) + lh // 2 + pad + 16
-        bounds = QRect(min_x, min_y, max(120, max_x - min_x), max(80, max_y - min_y))
+        if start_top_left is None:
+            start_top_left = QPoint(orb_end[0] + 34 - pad, orb_end[1] - 20 - pad)
+        self._start_top_left = start_top_left
+        stream_rect = QRect(start_top_left.x(), start_top_left.y(), lw, lh)
+        orb_r1 = QRect(orb_start[0] - 32, orb_start[1] - 32, 64, 64)
+        orb_r2 = QRect(orb_end[0] - 32, orb_end[1] - 32, 64, 64)
+        bounds = stream_rect.united(orb_r1).united(orb_r2).adjusted(-12, -12, 12, 12)
         self._global_pos = bounds.topLeft()
         if self._host is not None:
             self.setFixedSize(bounds.width(), bounds.height())
@@ -1200,7 +1276,7 @@ class _StreamTransitionOverlay(QWidget):
         start_top_left: QPoint,
         orb_center_fn: Callable[[], tuple[int, int]],
         orb_end: tuple[int, int],
-        duration_ms: int = 220,
+        duration_ms: int = 230,
         on_finished: Callable[[], None] | None = None,
     ) -> None:
         self.cancel()
@@ -1236,6 +1312,73 @@ class _StreamTransitionOverlay(QWidget):
 
     play_swirl_close = play_suck_close
 
+    @staticmethod
+    def _render_genie_slurp(
+        painter: QPainter,
+        *,
+        origin_x: int,
+        origin_y: int,
+        pixmap: QPixmap,
+        s: float,
+        orb_cx: int,
+        orb_cy: int,
+        start_top_left: QPoint,
+        pad: int,
+    ) -> None:
+        """Render a fluid horizontal Genie S-curve suction/inflation anchored to the orb's right rim."""
+        dpr = pixmap.devicePixelRatio() or 1.0
+        lw = float(pixmap.width()) / dpr
+        lh = float(pixmap.height()) / dpr
+        vis_w = max(1.0, lw - 2.0 * pad)
+
+        clamped_s = max(0.0, min(1.0, float(s)))
+        slices = max(64, int(round(lw / 2.0)))
+        sw_log = lw / float(slices)
+        sw_phys = float(pixmap.width()) / float(slices)
+        loc_cx = float(orb_cx - origin_x)
+        loc_cy = float(orb_cy - origin_y)
+        intake_x = loc_cx + 18.0
+        intake_y = loc_cy
+        start_x = float(start_top_left.x() - origin_x)
+        start_y = float(start_top_left.y() - origin_y)
+
+        painter.save()
+        painter.setClipRect(QRectF(loc_cx + 6.0, -4000.0, 8000.0, 8000.0))
+
+        xs: list[tuple[float, float, float]] = []
+        for i in range(slices):
+            u = i / float(max(1, slices - 1))
+            local_t = max(0.0, min(1.0, (clamped_s * 1.38) - (u * 0.38)))
+            slide = local_t ** 2.15
+            sx0 = start_x + (i + 0.5) * sw_log
+            sy0 = start_y + (lh * 0.5)
+            cx_s = sx0 + (intake_x - sx0) * slide
+            dist_norm = max(0.0, min(1.0, (cx_s - intake_x) / max(1.0, vis_w)))
+            throat = max(0.0, min(1.0, dist_norm / 0.58))
+            bell = 0.5 - 0.5 * math.cos(math.pi * throat)
+            pinch_strength = min(1.0, clamped_s * 1.75)
+            sy_scale = 1.0 - (1.0 - max(0.05, bell)) * pinch_strength
+            cy_s = sy0 + (intake_y - sy0) * (1.0 - sy_scale)
+            xs.append((cx_s, cy_s, sy_scale))
+
+        for i in range(slices):
+            cx_s, cy_s, sy_scale = xs[i]
+            if cx_s <= loc_cx + 4.0:
+                continue
+            seg_next = min(slices - 1, i + 1) if i < slices - 1 else i - 1
+            seg_dx = abs(xs[seg_next][0] - cx_s)
+            dst_w = max(1.0, max(sw_log, seg_dx) + 0.65)
+            dst_h = lh * sy_scale
+            alpha = max(0.0, min(1.0, (cx_s - intake_x) / 28.0)) if cx_s < intake_x + 28.0 else 1.0
+            if alpha <= 0.01:
+                continue
+
+            src_rect = QRectF(i * sw_phys, 0.0, sw_phys, float(pixmap.height()))
+            dst_rect = QRectF(cx_s - dst_w * 0.5, cy_s - dst_h * 0.5, dst_w, dst_h)
+            painter.setOpacity(alpha)
+            painter.drawPixmap(dst_rect, pixmap, src_rect)
+        painter.restore()
+
     def render_frame(
         self,
         painter: QPainter,
@@ -1253,68 +1396,18 @@ class _StreamTransitionOverlay(QWidget):
         """Render a deterministic transition frame into painter (used live and for visual checks)."""
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-        dpr = pixmap.devicePixelRatio() or 1.0
-        lw = float(pixmap.width()) / dpr
-        lh = float(pixmap.height()) / dpr
-        vis_w = max(1.0, lw - 2.0 * pad)
-
-        if mode == "reveal":
-            loc_cx = float(orb_cx - origin_x)
-            loc_cy = float(orb_cy - origin_y)
-            vis_x = (loc_cx + 14.0 - vis_w) + ((vis_w + 20.0) * t)
-            vis_y = loc_cy - 20.0
-            painter.save()
-            painter.setClipRect(QRectF(loc_cx + 6.0, vis_y - pad - 10.0, vis_w + 120.0, lh + 20.0))
-            painter.setOpacity(max(0.0, min(1.0, 0.20 + 0.80 * t)))
-            painter.drawPixmap(QPointF(vis_x - pad, vis_y - pad), pixmap)
-            painter.restore()
-            return
-
-        # Directional right-center suck-in: upright vertical slices funnel into the right edge of the orb
-        slices = 48
-        sw_log = lw / float(slices)
-        sw_phys = float(pixmap.width()) / float(slices)
-        loc_cx = float(orb_cx - origin_x)
-        loc_cy = float(orb_cy - origin_y)
-        intake_x = loc_cx + 18.0
-        intake_y = loc_cy
-        start_x = float(start_top_left.x() - origin_x)
-        start_y = float(start_top_left.y() - origin_y)
-
-        painter.save()
-        painter.setClipRect(QRectF(loc_cx + 6.0, -4000.0, 8000.0, 8000.0))
-
-        pts: list[tuple[float, float, float, float]] = []
-        for i in range(slices):
-            u = i / float(max(1, slices - 1))
-            p_i = max(0.0, min(1.0, (t * 1.42) - (u * 0.42)))
-            sp = p_i * p_i * (3.0 - 2.0 * p_i)
-            pull = p_i * p_i
-            sx0 = start_x + (i + 0.5) * sw_log
-            sy0 = start_y + (lh * 0.5)
-            cx_s = sx0 + (intake_x - sx0) * (0.35 * sp + 0.65 * pull)
-            cy_s = sy0 + (intake_y - sy0) * sp
-            pts.append((cx_s, cy_s, p_i, sp))
-
-        for i in range(slices):
-            cx_s, cy_s, p_i, sp = pts[i]
-            if p_i >= 0.992:
-                continue
-
-            seg_next = min(slices - 1, i + 1) if i < slices - 1 else i - 1
-            seg_dx = abs(pts[seg_next][0] - cx_s)
-            dst_w = max(sw_log * 1.35, seg_dx * 1.35)
-            sy_scale = max(0.03, (1.0 - sp) ** 1.15)
-            dst_h = lh * sy_scale
-            alpha = max(0.0, 1.0 - (p_i ** 2.8))
-
-            src_rect = QRectF(i * sw_phys, 0.0, sw_phys, float(pixmap.height()))
-            dst_rect = QRectF(cx_s - dst_w * 0.5, cy_s - dst_h * 0.5, dst_w, dst_h)
-
-            painter.setOpacity(alpha)
-            painter.drawPixmap(dst_rect, pixmap, src_rect)
-        painter.restore()
+        s = (1.0 - max(0.0, min(1.0, float(t)))) if mode == "reveal" else max(0.0, min(1.0, float(t)))
+        self._render_genie_slurp(
+            painter,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            pixmap=pixmap,
+            s=s,
+            orb_cx=orb_cx,
+            orb_cy=orb_cy,
+            start_top_left=start_top_left,
+            pad=pad,
+        )
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
@@ -1380,6 +1473,7 @@ class _StreamWindow(QWidget):
         self._follow_raw_bottom = True
         self._updating_raw_scroll = False
         self._last_raw_text = ""
+        self._last_committed_len = -1
         self._last_elapsed_label = ""
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._all_screens: list[QRect] = [QRect(0, 0, 1920, 1040)]
@@ -1784,7 +1878,7 @@ class _StreamWindow(QWidget):
         ):
             return
         sb = self._raw_drawer.verticalScrollBar()
-        self._follow_raw_bottom = value >= max(0, sb.maximum() - 4)
+        self._follow_raw_bottom = value >= sb.maximum()
 
     def _snap_raw_to_bottom(self) -> None:
         self._updating_raw_scroll = True
@@ -1862,6 +1956,7 @@ class _StreamWindow(QWidget):
         self._expanded = False
         self._follow_raw_bottom = True
         self._last_raw_text = ""
+        self._last_committed_len = -1
         self._avail_geo = avail_geo
         self._all_screens = list(all_screens) if all_screens else [avail_geo]
         self._orb_center = (orb_cx, orb_cy)
@@ -1892,22 +1987,66 @@ class _StreamWindow(QWidget):
 
     @staticmethod
     def _bound_ticker_text(full_raw: str, ticker_tail: str, max_chars: int = 220) -> str:
+        bounded, _ = _StreamWindow._bound_ticker_text_with_offset(full_raw, ticker_tail, -1, max_chars)
+        return bounded
+
+    @staticmethod
+    def _bound_ticker_text_with_offset(
+        full_raw: str,
+        ticker_tail: str,
+        committed_len: int,
+        max_chars: int = 220,
+    ) -> tuple[str, int | None]:
         text = full_raw or ticker_tail
         if len(text) <= max_chars:
-            return text
-        tail = text[-max_chars:]
+            if full_raw and committed_len >= 0:
+                return text, max(0, min(len(text), int(committed_len)))
+            return text, None
+        tail_start = len(text) - max_chars
+        tail = text[tail_start:]
         sp = tail.find(" ")
         if 0 < sp < len(tail) - 1:
-            return "..." + tail[sp + 1 :]
-        return tail
+            cut = tail_start + sp + 1
+            bounded = "..." + text[cut:]
+            if full_raw and committed_len >= 0:
+                mapped = 3 + max(0, int(committed_len) - cut)
+                return bounded, min(len(bounded), mapped)
+            return bounded, None
+        if full_raw and committed_len >= 0:
+            return tail, max(0, min(len(tail), int(committed_len) - tail_start))
+        return tail, None
 
-    def update_live_transcript(self, full_raw: str, ticker_tail: str) -> None:
+    def _apply_raw_two_tone_formatting(self, total_len: int, committed_len: int) -> None:
+        if committed_len < 0 or total_len <= 0:
+            return
+        split = max(0, min(total_len, int(committed_len)))
+        doc = self._raw_drawer.document()
+        settled_fmt = QTextCharFormat()
+        settled_fmt.setForeground(QColor(TEXT_PRIMARY))
+        draft_fmt = QTextCharFormat()
+        draft_fmt.setForeground(QColor("#848484"))
+        cur = QTextCursor(doc)
+        if split > 0:
+            cur.setPosition(0)
+            cur.setPosition(split, QTextCursor.MoveMode.KeepAnchor)
+            cur.setCharFormat(settled_fmt)
+        if split < total_len:
+            cur.setPosition(split)
+            cur.setPosition(total_len, QTextCursor.MoveMode.KeepAnchor)
+            cur.setCharFormat(draft_fmt)
+
+    def update_live_transcript(
+        self,
+        full_raw: str,
+        ticker_tail: str,
+        committed_len: int = -1,
+    ) -> None:
         if self._state != "listening":
             return
-        text = self._bound_ticker_text(full_raw, ticker_tail)
+        text, ticker_settled = self._bound_ticker_text_with_offset(full_raw, ticker_tail, committed_len)
         if text:
-            self._ticker.set_text(text, placeholder=False)
-        if full_raw == self._last_raw_text:
+            self._ticker.set_text(text, placeholder=False, settled_len=ticker_settled)
+        if full_raw == self._last_raw_text and committed_len == self._last_committed_len:
             return
 
         sb = self._raw_drawer.verticalScrollBar()
@@ -1921,15 +2060,21 @@ class _StreamWindow(QWidget):
         self._updating_raw_scroll = True
         try:
             prev_text = self._last_raw_text
+            text_changed = full_raw != prev_text
             self._last_raw_text = full_raw
-            if prev_text and full_raw.startswith(prev_text):
-                delta = full_raw[len(prev_text) :]
-                if delta:
-                    append_cur = QTextCursor(self._raw_drawer.document())
-                    append_cur.movePosition(QTextCursor.MoveOperation.End)
-                    append_cur.insertText(delta)
-            else:
-                self._raw_drawer.setPlainText(full_raw)
+            self._last_committed_len = committed_len
+            if text_changed:
+                if prev_text and full_raw.startswith(prev_text):
+                    delta = full_raw[len(prev_text) :]
+                    if delta:
+                        append_cur = QTextCursor(self._raw_drawer.document())
+                        append_cur.movePosition(QTextCursor.MoveOperation.End)
+                        append_cur.insertText(delta)
+                else:
+                    self._raw_drawer.setPlainText(full_raw)
+
+            if committed_len >= 0:
+                self._apply_raw_two_tone_formatting(len(full_raw), committed_len)
 
             if has_sel:
                 new_len = len(full_raw)
@@ -2125,13 +2270,7 @@ class FloatingOverlay(QObject):
         else:
             sw, sh = self._stream.COMPACT_W, self._stream.COMPACT_H
 
-        if self._user_dragged:
-            ax, ay = self._user_anchor
-        elif not live_visible:
-            ax, ay = self._dead_center
-        else:
-            offset_x = (14 + self._stream.COMPACT_W) // 2
-            ax, ay = (self._dead_center[0] - offset_x, self._dead_center[1])
+        ax, ay = self._user_anchor if self._user_dragged else self._dead_center
 
         return clamp_orb_to_screens(
             ax,
@@ -2177,7 +2316,6 @@ class FloatingOverlay(QObject):
         self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=190, easing=QEasingCurve.Type.OutCubic)
 
     def _on_orb_toggle_live_clicked(self) -> None:
-        self._orb.collapse_satellites()
         self.set_live_visible(not self._live_visible, animate=True)
 
     def set_live_visible(self, visible: bool, *, animate: bool = True) -> None:
@@ -2201,15 +2339,17 @@ class FloatingOverlay(QObject):
                 return
 
             pixmap = self._stream.prepare_compact_snapshot(tgt_cx, tgt_cy)
+            start_tl = self._stream.global_pos()
             self._stream.hide()
-            self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=220, easing=QEasingCurve.Type.OutCubic)
+            self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=240, easing=QEasingCurve.Type.OutCubic)
             self._transition.play_reveal(
                 pixmap,
                 pad=self._stream.PAD,
                 orb_center_fn=self._orb.orb_global_center,
                 orb_start=start_orb,
                 orb_end=(tgt_cx, tgt_cy),
-                duration_ms=220,
+                start_top_left=start_tl,
+                duration_ms=240,
                 on_finished=lambda: (
                     self._stream.show_immediate() if self._live_visible and self._stream.state == "listening" else None,
                     self._orb.raise_() if self._orb.isVisible() else None,
@@ -2285,21 +2425,36 @@ class FloatingOverlay(QObject):
     def update_live_spectrum(self, bands: list[float]) -> None:
         self._orb.set_spectrum(bands)
 
-    def update_live_transcript(self, full_raw: str, ticker_tail: str) -> None:
-        self._stream.update_live_transcript(full_raw, ticker_tail)
+    def update_live_transcript(
+        self,
+        full_raw: str,
+        ticker_tail: str,
+        committed_len: int = -1,
+    ) -> None:
+        self._stream.update_live_transcript(full_raw, ticker_tail, committed_len)
 
     def show_processing(self, label: str = "Cleaning...") -> None:
+        del label
         self._transition.cancel()
         self._orb_glide_anim.stop()
-        self._orb.set_rms(0.0)
-        self._orb.set_spectrum([0.0] * 32)
-        if not self._live_visible:
+        self._orb.start_processing()
+        if self._live_visible and self._stream.isVisible():
+            start_tl = self._stream.global_pos()
+            pixmap = self._stream.grab_transparent()
+            orb_cx, orb_cy = self._orb.orb_global_center()
+            self._stream.collapse_silent()
             self._stream.set_processing_hidden()
-            return
-        tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=True, expanded=False)
-        self._orb.center_on(tgt_cx, tgt_cy)
-        self._stream.update_anchor(tgt_cx, tgt_cy, self._avail_geo, self._all_screens)
-        self._stream.show_processing(label)
+            self._transition.play_suck_close(
+                pixmap,
+                pad=self._stream.PAD,
+                start_top_left=start_tl,
+                orb_center_fn=self._orb.orb_global_center,
+                orb_end=(orb_cx, orb_cy),
+                duration_ms=230,
+            )
+            self._orb.raise_()
+        else:
+            self._stream.set_processing_hidden()
 
     def show_confirm_delivery(
         self,

@@ -355,10 +355,10 @@ def test_multi_monitor_outer_edge_clamping_and_anchor_restoration():
         ov._dead_center = (3840, 44)
         ov._orb.set_drag_bounds(screens, stream_size_provider=ov._active_stream_size)
 
-        # Unmoved orb spawns dead-center on monitor; opening live text shifts left; closing returns dead-center
+        # Unmoved orb stays anchored dead-center as the origin whether live text is open or closed
         assert ov._compute_target_orb_center(live_visible=False, expanded=False) == (3840, 44)
         open_center = ov._compute_target_orb_center(live_visible=True, expanded=False)
-        assert open_center[0] < 3840
+        assert open_center == (3840, 44)
         assert ov._compute_target_orb_center(live_visible=False, expanded=False) == (3840, 44)
 
         # Dragged to bottom-right corner with orb-only
@@ -609,7 +609,7 @@ def test_suck_close_animation_converges_into_right_center_of_orb():
         ov.close()
 
 
-def test_toggle_live_button_collapses_satellite_menu_immediately():
+def test_toggle_live_keeps_satellite_menu_natural_and_processing_collapses_it():
     app = _qt_app()
     ov = FloatingOverlay(icon_path=None)
     try:
@@ -624,15 +624,78 @@ def test_toggle_live_button_collapses_satellite_menu_immediately():
         orb._tip_progress = 1.0
         orb._tip_target = True
 
+        # Clicking toggle live while orb stays anchored leaves hovering menu naturally open
         orb._toggle_live_btn.clicked.emit()
         app.processEvents()
+        assert ov._live_visible is False
+        assert orb._hovered is True
+        assert orb._tip_text == "Show Live Text"
 
+        # Transitioning to processing collapses satellites and starts single-peak orbiting indicator
+        ov.show_processing("Cleaning...")
+        app.processEvents()
+        assert orb._processing is True
         assert orb._hovered is False
         assert orb._tip_text == ""
-        assert orb._tip_target is False
-        assert orb._tip_progress == 0.0
-        assert ov._live_visible is False
-        assert orb._retract_lock_until > 0.0
+        assert not ov._stream.isVisible()
+        p0 = orb._proc_angle
+        orb._tick_wire()
+        assert orb._proc_angle > p0
+    finally:
+        ov.close()
+
+
+def test_expanded_drawer_single_line_scroll_up_locks_follow():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        lines = "\n".join(f"Line {i:02d} scroll test speech" for i in range(45))
+        ov.update_live_transcript(lines, "scroll test speech", committed_len=len(lines))
+        ov._stream.expand_drawer()
+        ov._stream._size_anim.stop()
+        ov._stream._on_size_anim_finished()
+        app.processEvents()
+
+        sb = ov._stream._raw_drawer.verticalScrollBar()
+        assert sb.maximum() > 5
+        assert sb.value() == sb.maximum()
+        assert ov._stream._follow_raw_bottom is True
+
+        # Even a single notch (1 unit) above maximum immediately locks follow OFF
+        sb.setValue(sb.maximum() - 1)
+        app.processEvents()
+        assert ov._stream._follow_raw_bottom is False
+
+        more = lines + "\nNew incoming line appended"
+        ov.update_live_transcript(more, "New incoming line appended", committed_len=len(lines))
+        app.processEvents()
+        assert sb.value() == sb.maximum() - 1 or sb.value() < sb.maximum()
+        assert ov._stream._follow_raw_bottom is False
+
+        # Scrolling strictly back to maximum re-sticks live follow
+        sb.setValue(sb.maximum())
+        app.processEvents()
+        assert ov._stream._follow_raw_bottom is True
+    finally:
+        ov.close()
+
+
+def test_two_tone_live_transcript_colors_settled_and_draft():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        full = "Settled words stay bright while draft words dim"
+        ov.update_live_transcript(full, full, committed_len=25)
+        app.processEvents()
+
+        assert ov._stream._ticker._settled_len == 25
+        cur = ov._stream._raw_drawer.textCursor()
+        cur.setPosition(5)
+        assert cur.charFormat().foreground().color().name().lower() == "#d5d5d5"
+        cur.setPosition(35)
+        assert cur.charFormat().foreground().color().name().lower() == "#848484"
     finally:
         ov.close()
 
