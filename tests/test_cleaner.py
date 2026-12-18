@@ -44,6 +44,10 @@ def test_discourse_you_know_and_i_mean_vs_real_clauses(cleaner: PurposeBuiltClea
     assert "you know how" in real_res.text.lower()
     assert "i mean what i said" in real_res.text.lower()
 
+    split_res = cleaner.clean("Okay let's take a look I. Mean it's better.")
+    assert "I. Mean" not in split_res.text
+    assert "look. It's better." in split_res.text
+
 
 def test_collapses_stutters_while_keeping_three_sentence_reiteration(cleaner: PurposeBuiltCleaner):
     stutter_res = cleaner.clean("I, I think I'm not, I'm not able to open the the config")

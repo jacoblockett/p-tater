@@ -277,6 +277,17 @@ class PurposeBuiltCleaner:
                     drop[i] = True
                     drop[i + 1] = True
 
+            elif (
+                i + 2 < n
+                and w1 == "i"
+                and tokens[i + 1].text == "."
+                and not drop[i + 2]
+                and tokens[i + 2].lower_ == "mean"
+            ):
+                # Collapse Whisper-split "I. Mean" discourse filler while keeping the sentence break.
+                drop[i] = True
+                drop[i + 2] = True
+
             elif w1 == "i" and w2 == "mean":
                 next_w_idx = self._adjacent_word_idx(tokens, i + 1, 1)
                 next_w = tokens[next_w_idx].lower_ if next_w_idx is not None else ""
