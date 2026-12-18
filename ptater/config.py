@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from ptater.denoiser import normalize_suppression_level
+
 
 def get_app_data_dir() -> Path:
     """Return %APPDATA%\\P-Tater (or ~/.p-tater fallback)."""
@@ -30,6 +32,7 @@ class AppConfig:
     cleanup_enabled: bool = True
     whisper_model: str = "large-v3-turbo"
     input_device: int | str | None = None
+    noise_suppression: str = "medium"
     pause_threshold_s: float = 0.85
     long_pause_threshold_s: float = 1.8
     idle_unload_minutes: int = 0
@@ -55,6 +58,8 @@ def load_config(path: Path | None = None) -> AppConfig:
 
     valid_keys = {f.name for f in fields(AppConfig)}
     filtered = {k: v for k, v in raw.items() if k in valid_keys}
+    if "noise_suppression" in filtered:
+        filtered["noise_suppression"] = normalize_suppression_level(filtered["noise_suppression"])
     return AppConfig(**filtered)
 
 

@@ -19,6 +19,7 @@ def _cmd_check_env() -> int:
     import spacy
     import torch
     from ptater import __app_name__, __version__
+    from ptater.denoiser import NoiseSuppressor
     from ptater.targeting import capture_focused_target
 
     print(f"{__app_name__} v{__version__}")
@@ -32,6 +33,10 @@ def _cmd_check_env() -> int:
     nlp = spacy.load("en_core_web_sm", disable=["ner"])
     print(f"spaCy model ready: {nlp.meta.get('name')} v{nlp.meta.get('version')}")
 
+    denoiser = NoiseSuppressor()
+    denoiser.load()
+    print("DeepFilterNet3 denoiser ready")
+
     snap = capture_focused_target()
     print(f"UIA/Win32 target probe: {snap.display_label if snap else 'none'}")
     print("Environment check OK.")
@@ -41,6 +46,7 @@ def _cmd_check_env() -> int:
 def _cmd_download_models() -> int:
     from ptater.cleaner import PurposeBuiltCleaner
     from ptater.config import load_config
+    from ptater.denoiser import NoiseSuppressor
     from ptater.transcriber import WhisperEngine
 
     cfg = load_config()
@@ -53,7 +59,10 @@ def _cmd_download_models() -> int:
     print("Verifying spaCy en_core_web_sm...")
     cleaner = PurposeBuiltCleaner()
     cleaner.load()
-    print("Purpose-built cleaner ready.")
+    print("Verifying DeepFilterNet3 ONNX denoiser...")
+    denoiser = NoiseSuppressor()
+    denoiser.load()
+    print("DeepFilterNet3 denoiser ready.")
     return 0
 
 

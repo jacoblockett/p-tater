@@ -150,6 +150,13 @@ class SettingsDialog(QDialog):
         self._mic_combo = QComboBox(self)
         form.addRow("Microphone:", self._mic_combo)
 
+        self._noise_combo = QComboBox(self)
+        self._noise_combo.addItem("Off", "off")
+        self._noise_combo.addItem("Low", "low")
+        self._noise_combo.addItem("Medium (Recommended)", "medium")
+        self._noise_combo.addItem("High", "high")
+        form.addRow("Noise Cancellation:", self._noise_combo)
+
         self._pause_s = QDoubleSpinBox(self)
         self._pause_s.setRange(0.3, 3.0)
         self._pause_s.setSingleStep(0.05)
@@ -217,6 +224,9 @@ class SettingsDialog(QDialog):
             if mic_idx >= 0:
                 self._mic_combo.setCurrentIndex(mic_idx)
 
+        noise_idx = self._noise_combo.findData(self._config.noise_suppression)
+        self._noise_combo.setCurrentIndex(max(0, noise_idx))
+
         self._pause_s.setValue(self._config.pause_threshold_s)
         self._long_pause_s.setValue(self._config.long_pause_threshold_s)
         self._idle_unload_min.setValue(self._config.idle_unload_minutes)
@@ -230,6 +240,7 @@ class SettingsDialog(QDialog):
         self._config.double_tap_ms = int(self._double_tap_ms.value())
         self._config.cleanup_enabled = bool(self._cleanup_enabled.isChecked())
         self._config.input_device = self._mic_combo.currentData()
+        self._config.noise_suppression = str(self._noise_combo.currentData() or "medium")
         self._config.pause_threshold_s = float(self._pause_s.value())
         self._config.long_pause_threshold_s = float(self._long_pause_s.value())
         self._config.idle_unload_minutes = int(self._idle_unload_min.value())

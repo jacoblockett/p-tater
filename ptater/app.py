@@ -11,12 +11,13 @@ import threading
 import time
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater.audio import AudioRecorder
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import AppConfig, get_app_data_dir, load_config, save_config
+from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
 from ptater.hotkey import GlobalHotkeyListener
 from ptater.storage import HistoryStore
 from ptater.targeting import (
@@ -102,6 +103,7 @@ class PTaterApp(QObject):
         self._store = HistoryStore()
         self._whisper = WhisperEngine(self._config.whisper_model)
         self._cleaner = PurposeBuiltCleaner()
+        self._denoiser = NoiseSuppressor()
 
         self._state = "idle"
         self._models_loading = False
@@ -118,6 +120,7 @@ class PTaterApp(QObject):
         self._tray_menu = QMenu()
         self._toggle_action = QAction("Start Dictation", self)
         self._cleanup_action = QAction("Stage 2 Verbatim Cleanup", self)
+        self._noise_actions: dict[str, QAction] = {}
         self._unload_action = QAction("Unload GPU Memory Now", self)
 
         self._hotkey = GlobalHotkeyListener(
@@ -163,6 +166,19 @@ class PTaterApp(QObject):
         self._cleanup_action.setChecked(self._config.cleanup_enabled)
         self._cleanup_action.triggered.connect(self._toggle_cleanup_mode)
         self._tray_menu.addAction(self._cleanup_action)
+
+        noise_menu = self._tray_menu.addMenu("Noise Cancellation")
+        noise_group = QActionGroup(self)
+        noise_group.setExclusive(True)
+        current_noise = normalize_suppression_level(self._config.noise_suppression)
+        for lvl in NOISE_SUPPRESSION_LEVELS:
+            act = QAction(lvl.capitalize(), self)
+            act.setCheckable(True)
+            act.setChecked(lvl == current_noise)
+            act.triggered.connect(lambda _chk=False, level=lvl: self._set_noise_suppression(level))
+            noise_group.addAction(act)
+            noise_menu.addAction(act)
+            self._noise_actions[lvl] = act
 
         self._tray_menu.addSeparator()
 
@@ -220,10 +236,13 @@ class PTaterApp(QObject):
         self._update_tray_visuals()
 
         need_whisper = self._config.preload_whisper
+        need_denoiser = normalize_suppression_level(self._config.noise_suppression) != "off"
 
         def preload_worker() -> None:
             try:
                 self._cleaner.load()
+                if need_denoiser:
+                    self._denoiser.load()
                 if need_whisper:
                     self._whisper.load()
             finally:
@@ -262,10 +281,15 @@ class PTaterApp(QObject):
                 else get_cursor_monitor_work_rect()
             )
 
+            denoiser_session = None
+            if normalize_suppression_level(self._config.noise_suppression) != "off":
+                denoiser_session = self._denoiser.create_session(self._config.noise_suppression)
+
             self._recorder = AudioRecorder(
                 device=self._config.input_device,
                 on_level=self._sig_audio_level.emit,
                 on_spectrum=self._sig_audio_spectrum.emit,
+                denoiser=denoiser_session,
             )
             self._session = StreamingSession(
                 recorder=self._recorder,
@@ -477,6 +501,15 @@ class PTaterApp(QObject):
         self._config.cleanup_enabled = bool(checked)
         save_config(self._config)
 
+    def _set_noise_suppression(self, level: str) -> None:
+        norm = normalize_suppression_level(level)
+        self._config.noise_suppression = norm
+        save_config(self._config)
+        for key, act in self._noise_actions.items():
+            act.setChecked(key == norm)
+        if norm != "off" and not self._denoiser.is_loaded:
+            threading.Thread(target=self._denoiser.load, name="PTaterLoadDenoiser", daemon=True).start()
+
     def _open_history(self) -> None:
         if self._history_dialog is None:
             self._history_dialog = HistoryDialog(self._store, icon_path=self._app_icon_path)
@@ -500,6 +533,11 @@ class PTaterApp(QObject):
         self._config = new_cfg
         save_config(self._config)
         self._cleanup_action.setChecked(self._config.cleanup_enabled)
+        norm_noise = normalize_suppression_level(self._config.noise_suppression)
+        for key, act in self._noise_actions.items():
+            act.setChecked(key == norm_noise)
+        if norm_noise != "off" and not self._denoiser.is_loaded:
+            threading.Thread(target=self._denoiser.load, name="PTaterLoadDenoiser", daemon=True).start()
         self._hotkey.reconfigure(
             self._config.hotkey_mode,
             self._config.hotkey_key,
