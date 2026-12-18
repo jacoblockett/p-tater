@@ -178,6 +178,120 @@ class _SpectrumNormalizer:
         return (norm_bands, energy)
 
 
+def _nearest_screen_rect(x: int, y: int, screens: list[QRect]) -> QRect:
+    """Return the screen containing (x, y), or the nearest screen by Euclidean distance."""
+    for s in screens:
+        if s.contains(x, y):
+            return s
+    best = screens[0]
+    best_dist = float("inf")
+    for s in screens:
+        cx = max(s.x(), min(x, s.x() + s.width() - 1))
+        cy = max(s.y(), min(y, s.y() + s.height() - 1))
+        d = (x - cx) ** 2 + (y - cy) ** 2
+        if d < best_dist:
+            best_dist = d
+            best = s
+    return best
+
+
+def resolve_all_screen_available_geometries() -> list[QRect]:
+    """Return Qt availableGeometry for every attached monitor."""
+    screens = QGuiApplication.screens()
+    if not screens:
+        return [QRect(0, 0, 1920, 1040)]
+    return [s.availableGeometry() for s in screens]
+
+
+def clamp_orb_to_screens(
+    orb_cx: int,
+    orb_cy: int,
+    screens: list[QRect],
+    *,
+    stream_w: int = 0,
+    stream_h: int = 0,
+    compact_h: int = 40,
+    margin: int = 10,
+) -> tuple[int, int]:
+    """Clamp (orb_cx, orb_cy) to true physical outer edges across multi-monitor layouts."""
+    if not screens:
+        return (int(orb_cx), int(orb_cy))
+
+    gap_tol = 16
+    left_ext = 64
+    right_ext = (margin + 34 + max(0, int(stream_w))) if stream_w > 0 else 34
+    top_ext = 44
+    bot_ext = (
+        max(44, margin + max(0, int(stream_h) - (compact_h // 2)))
+        if stream_h > 0
+        else 44
+    )
+
+    host = _nearest_screen_rect(int(orb_cx), int(orb_cy), screens)
+    ref_y = max(host.y(), min(int(orb_cy), host.y() + host.height() - 1))
+
+    # Expand horizontally connected monitor chain at ref_y so interior monitor seams stay free.
+    h_chain: list[QRect] = [host]
+    changed = True
+    while changed:
+        changed = False
+        cur_left = min(s.x() for s in h_chain)
+        cur_right = max(s.x() + s.width() for s in h_chain)
+        for s in screens:
+            if s in h_chain:
+                continue
+            if not (s.y() - gap_tol <= ref_y <= s.y() + s.height() + gap_tol):
+                continue
+            s_left, s_right = s.x(), s.x() + s.width()
+            if s_left <= cur_right + gap_tol and s_right >= cur_left - gap_tol:
+                h_chain.append(s)
+                changed = True
+
+    outer_left = min(s.x() for s in h_chain)
+    outer_right = max(s.x() + s.width() for s in h_chain)
+    min_cx = outer_left + left_ext
+    max_cx = max(min_cx, outer_right - right_ext)
+    cx = max(min_cx, min(int(orb_cx), max_cx))
+
+    def _vertical_col_bounds(seed: QRect) -> tuple[int, int]:
+        v_chain = [seed]
+        v_changed = True
+        while v_changed:
+            v_changed = False
+            c_top = min(v.y() for v in v_chain)
+            c_bot = max(v.y() + v.height() for v in v_chain)
+            s_l, s_r = seed.x(), seed.x() + seed.width()
+            for v in screens:
+                if v in v_chain:
+                    continue
+                if v.x() + v.width() <= s_l + 40 or v.x() >= s_r - 40:
+                    continue
+                if v.y() <= c_bot + gap_tol and (v.y() + v.height()) >= c_top - gap_tol:
+                    v_chain.append(v)
+                    v_changed = True
+        return min(v.y() for v in v_chain), max(v.y() + v.height() for v in v_chain)
+
+    foot_left = cx - (left_ext - margin)
+    foot_right = cx + (right_ext - margin)
+    overlapping = [
+        s for s in h_chain if (s.x() + s.width()) > foot_left and s.x() < foot_right
+    ] or [host]
+
+    col_bounds = [_vertical_col_bounds(s) for s in overlapping]
+    safe_top = max(tb[0] for tb in col_bounds)
+    safe_bot = min(tb[1] for tb in col_bounds)
+    if safe_top + top_ext > safe_bot - bot_ext:
+        safe_top, safe_bot = _vertical_col_bounds(host)
+        h_min_cx = host.x() + left_ext
+        h_max_cx = max(h_min_cx, host.x() + host.width() - right_ext)
+        cx = max(h_min_cx, min(cx, h_max_cx))
+
+    min_cy = safe_top + top_ext
+    max_cy = max(min_cy, safe_bot - bot_ext)
+    cy = max(min_cy, min(int(orb_cy), max_cy))
+    return (int(cx), int(cy))
+
+
 def clamp_orb_center(
     orb_cx: int,
     orb_cy: int,
@@ -187,16 +301,13 @@ def clamp_orb_center(
     compact_h: int = 40,
 ) -> tuple[int, int]:
     """Clamp (orb_cx, orb_cy) so orb and right-side stream stay locked cleanly inside avail_geo."""
-    min_cx = avail_geo.x() + 64
-    max_cx = max(min_cx, avail_geo.x() + avail_geo.width() - 10 - 34 - max(0, int(stream_w)))
-    min_cy = avail_geo.y() + 44
-    max_cy = max(
-        min_cy,
-        avail_geo.y() + avail_geo.height() - max(44, 10 + max(0, int(stream_h) - compact_h // 2)),
-    )
-    return (
-        max(min_cx, min(int(orb_cx), max_cx)),
-        max(min_cy, min(int(orb_cy), max_cy)),
+    return clamp_orb_to_screens(
+        orb_cx,
+        orb_cy,
+        [avail_geo],
+        stream_w=stream_w,
+        stream_h=stream_h,
+        compact_h=compact_h,
     )
 
 
@@ -290,6 +401,7 @@ class _VectorCircleButton(QWidget):
         super().__init__(parent)
         self._kind = kind
         self.tooltip_text = tooltip
+        self._live_visible = True
         self._opacity = 1.0 if kind == "collapse" else 0.0
         self._hovered = False
         self._pressed = False
@@ -297,6 +409,11 @@ class _VectorCircleButton(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def set_active_state(self, visible: bool) -> None:
+        self._live_visible = bool(visible)
+        self.tooltip_text = "Hide Live Text" if self._live_visible else "Show Live Text"
+        self.update()
 
     def set_progress(self, progress: float) -> None:
         self._opacity = max(0.0, min(1.0, float(progress)))
@@ -378,6 +495,38 @@ class _VectorCircleButton(QWidget):
             d = 3.5
             p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
             p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+        elif self._kind == "live_toggle":
+            if self._pressed:
+                fill = QColor(BG_PRESSED)
+                ring = QColor(BORDER_HOVER)
+            elif self._hovered:
+                fill = QColor(BG_HOVER)
+                ring = QColor(BORDER_HOVER)
+            else:
+                fill = QColor(BG_SURFACE)
+                ring = QColor(BORDER_MAIN)
+            p.setPen(QPen(ring, 1.0))
+            p.setBrush(fill)
+            p.drawEllipse(circle)
+
+            fg = QColor(TEXT_PRIMARY) if (self._live_visible or self._hovered) else QColor(TEXT_MUTED)
+            bar_pen = QPen(fg, 1.5)
+            bar_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(bar_pen)
+            p.drawLine(QPointF(cx - 4.4, cy - 3.0), QPointF(cx + 4.4, cy - 3.0))
+            p.drawLine(QPointF(cx - 4.4, cy), QPointF(cx + 4.4, cy))
+            p.drawLine(QPointF(cx - 4.4, cy + 3.0), QPointF(cx + 1.6, cy + 3.0))
+
+            if not self._live_visible:
+                halo_pen = QPen(fill, 3.0)
+                halo_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(halo_pen)
+                p.drawLine(QPointF(cx - 4.8, cy + 4.8), QPointF(cx + 4.8, cy - 4.8))
+
+                slash_pen = QPen(QColor(TEXT_PRIMARY), 1.5)
+                slash_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(slash_pen)
+                p.drawLine(QPointF(cx - 4.8, cy + 4.8), QPointF(cx + 4.8, cy - 4.8))
         else:
             if self._pressed:
                 p.setPen(Qt.PenStyle.NoPen)
@@ -714,12 +863,13 @@ class _OrbWindow(QWidget):
 
     stop_requested = Signal()
     cancel_requested = Signal()
+    toggle_live_requested = Signal()
     orb_moved = Signal(int, int)
 
-    CANVAS_W = 248
-    CANVAS_H = 88
-    ORB_CX = 204
-    ORB_CY = 44
+    CANVAS_W = 256
+    CANVAS_H = 104
+    ORB_CX = 212
+    ORB_CY = 52
     ORB_RADIUS = 20.0
     ICON_RADIUS = 16.0
 
@@ -759,15 +909,17 @@ class _OrbWindow(QWidget):
         self._energy = 0.0
         self._phase = 0.0
         self._spin_angle = 0.0
+        self._spin_boost = 0.0
 
         self._hovered = False
         self._sat_progress = 0.0
         self._drag_offset: QPoint | None = None
-        self._avail_geo = QRect(0, 0, 1920, 1040)
+        self._screens: list[QRect] = [QRect(0, 0, 1920, 1040)]
         self._stream_size_provider: Callable[[], tuple[int, int]] | None = None
 
         self._tip_text = ""
-        self._tip_cy = 59.0
+        self._tip_cy = 52.0
+        self._tip_right_base = 160.0
         self._tip_progress = 0.0
         self._tip_target = False
         self._tip_font = _clean_font(9.0, QFont.Weight.Medium)
@@ -776,11 +928,21 @@ class _OrbWindow(QWidget):
 
         self._cancel_btn = _VectorCircleButton("cancel", "Cancel", self, size=24)
         self._cancel_btn.clicked.connect(self.cancel_requested.emit)
-        self._cancel_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Cancel", 29.0, h))
+        self._cancel_btn.hover_changed.connect(
+            lambda h: self._on_satellite_hover("Cancel", 22.0, 160.0, h)
+        )
+
+        self._toggle_live_btn = _VectorCircleButton("live_toggle", "Hide Live Text", self, size=24)
+        self._toggle_live_btn.clicked.connect(self.toggle_live_requested.emit)
+        self._toggle_live_btn.hover_changed.connect(
+            lambda h: self._on_satellite_hover(self._toggle_live_btn.tooltip_text, 52.0, 148.0, h)
+        )
 
         self._stop_btn = _VectorCircleButton("stop", "Stop", self, size=24)
         self._stop_btn.clicked.connect(self.stop_requested.emit)
-        self._stop_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Stop", 59.0, h))
+        self._stop_btn.hover_changed.connect(
+            lambda h: self._on_satellite_hover("Stop", 82.0, 160.0, h)
+        )
 
         self._wire_timer = QTimer(self)
         self._wire_timer.setInterval(16)
@@ -803,12 +965,25 @@ class _OrbWindow(QWidget):
 
     def set_drag_bounds(
         self,
-        avail_geo: QRect,
+        avail_or_screens: QRect | list[QRect],
         stream_size_provider: Callable[[], tuple[int, int]] | None = None,
     ) -> None:
-        self._avail_geo = avail_geo
+        if isinstance(avail_or_screens, QRect):
+            self._screens = [avail_or_screens]
+        elif avail_or_screens:
+            self._screens = list(avail_or_screens)
         if stream_size_provider is not None:
             self._stream_size_provider = stream_size_provider
+
+    def set_live_visible(self, visible: bool) -> None:
+        self._toggle_live_btn.set_active_state(visible)
+        if self._tip_target and abs(self._tip_cy - 52.0) < 1.0:
+            self._tip_text = self._toggle_live_btn.tooltip_text
+            self.update()
+
+    def trigger_swirl_spin_boost(self) -> None:
+        """Briefly boost waveform ring rotation while absorbing the closing live box."""
+        self._spin_boost = 1.0
 
     def center_on(self, orb_cx: int, orb_cy: int) -> None:
         self.move(orb_cx - self.ORB_CX, orb_cy - self.ORB_CY)
@@ -826,6 +1001,7 @@ class _OrbWindow(QWidget):
         self._target_energy = 0.0
         self._energy = 0.0
         self._spin_angle = 0.0
+        self._spin_boost = 0.0
         self._hovered = False
         self._sat_progress = 0.0
         self._tip_text = ""
@@ -843,6 +1019,7 @@ class _OrbWindow(QWidget):
         self._tip_anim.stop()
         self._hovered = False
         self._sat_progress = 0.0
+        self._spin_boost = 0.0
         self._tip_text = ""
         self._tip_progress = 0.0
         self._tip_target = False
@@ -883,7 +1060,13 @@ class _OrbWindow(QWidget):
         if self._energy < 0.003 and self._target_energy <= 0.001:
             self._energy = 0.0
         self._phase += 0.10 + self._energy * 0.14
-        self._spin_angle = (self._spin_angle + 0.0025 + self._energy * 0.0045) % math.tau
+        if self._spin_boost > 0.001:
+            self._spin_boost *= 0.90
+        else:
+            self._spin_boost = 0.0
+        self._spin_angle = (
+            self._spin_angle + 0.0025 + self._energy * 0.0045 + self._spin_boost * 0.055
+        ) % math.tau
         self.update()
 
     def _on_tip_anim_step(self, value) -> None:
@@ -892,10 +1075,11 @@ class _OrbWindow(QWidget):
             self._tip_text = ""
         self.update()
 
-    def _on_satellite_hover(self, label: str, cy: float, hovered: bool) -> None:
+    def _on_satellite_hover(self, label: str, cy: float, right_base: float, hovered: bool) -> None:
         if hovered:
             self._tip_text = label
             self._tip_cy = cy
+            self._tip_right_base = right_base
             self._tip_target = True
             self._tip_anim.stop()
             self._tip_anim.setDuration(130)
@@ -914,15 +1098,20 @@ class _OrbWindow(QWidget):
 
     def _position_satellites(self, p: float) -> None:
         self._sat_progress = p
-        c_cx = self.ORB_CX + (164.0 - self.ORB_CX) * p
-        c_cy = self.ORB_CY + (29.0 - self.ORB_CY) * p
-        s_cx = self.ORB_CX + (164.0 - self.ORB_CX) * p
-        s_cy = self.ORB_CY + (59.0 - self.ORB_CY) * p
+        c_cx = self.ORB_CX + (176.0 - self.ORB_CX) * p
+        c_cy = self.ORB_CY + (22.0 - self.ORB_CY) * p
+        t_cx = self.ORB_CX + (164.0 - self.ORB_CX) * p
+        t_cy = self.ORB_CY + (52.0 - self.ORB_CY) * p
+        s_cx = self.ORB_CX + (176.0 - self.ORB_CX) * p
+        s_cy = self.ORB_CY + (82.0 - self.ORB_CY) * p
         half_c = self._cancel_btn.width() / 2.0
+        half_t = self._toggle_live_btn.width() / 2.0
         half_s = self._stop_btn.width() / 2.0
         self._cancel_btn.move(int(round(c_cx - half_c)), int(round(c_cy - half_c)))
+        self._toggle_live_btn.move(int(round(t_cx - half_t)), int(round(t_cy - half_t)))
         self._stop_btn.move(int(round(s_cx - half_s)), int(round(s_cy - half_s)))
         self._cancel_btn.set_progress(p)
+        self._toggle_live_btn.set_progress(p)
         self._stop_btn.set_progress(p)
 
     def _on_sat_anim_step(self, value) -> None:
@@ -947,7 +1136,7 @@ class _OrbWindow(QWidget):
         if self._is_in_orb(pos):
             return True
         if self._hovered or self._sat_progress > 0.05:
-            return 146 <= pos.x() <= 236 and 10 <= pos.y() <= 78
+            return 146 <= pos.x() <= 246 and 6 <= pos.y() <= 98
         return False
 
     def enterEvent(self, event) -> None:
@@ -966,9 +1155,11 @@ class _OrbWindow(QWidget):
             raw_cx = new_top_left.x() + self.ORB_CX
             raw_cy = new_top_left.y() + self.ORB_CY
             stream_w, stream_h = (
-                self._stream_size_provider() if self._stream_size_provider is not None else (310, 40)
+                self._stream_size_provider() if self._stream_size_provider is not None else (0, 0)
             )
-            cx, cy = clamp_orb_center(raw_cx, raw_cy, self._avail_geo, stream_w, stream_h)
+            cx, cy = clamp_orb_to_screens(
+                raw_cx, raw_cy, self._screens, stream_w=stream_w, stream_h=stream_h
+            )
             self.center_on(cx, cy)
             self.orb_moved.emit(cx, cy)
             event.accept()
@@ -1007,7 +1198,7 @@ class _OrbWindow(QWidget):
         fm = QFontMetrics(self._tip_font)
         tip_w = float(fm.horizontalAdvance(self._tip_text) + 18)
         tip_h = 24.0
-        right_x = 152.0 - 6.0 * p
+        right_x = self._tip_right_base - 6.0 * p
         left_x = max(2.0, right_x - tip_w)
         top_y = self._tip_cy - tip_h / 2.0
         rect = QRectF(left_x + 0.5, top_y + 0.5, tip_w - 1.0, tip_h - 1.0)
@@ -1246,6 +1437,251 @@ class _ScrollingTickerWidget(QWidget):
             painter.drawText(draw_x, baseline_y, self._text)
 
 
+CLOSE_ANIMATION_STYLE = "swirl"
+
+
+class _StreamTransitionOverlay(QWidget):
+    """Frameless layered canvas rendering Slide-Out Reveal and Black-Hole Swirl Close transitions."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._mode = ""
+        self._pixmap: QPixmap | None = None
+        self._pad = 14
+        self._start_top_left = QPoint(0, 0)
+        self._orb_center_fn: Callable[[], tuple[int, int]] = lambda: (0, 0)
+        self._on_finished: Callable[[], None] | None = None
+        self._progress = 0.0
+
+        self._anim = QVariantAnimation(self)
+        self._anim.valueChanged.connect(self._on_step)
+        self._anim.finished.connect(self._on_anim_finished)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        _apply_win32_no_activate(self, focusable=False)
+
+    def cancel(self) -> None:
+        self._anim.stop()
+        self._mode = ""
+        self._pixmap = None
+        self._on_finished = None
+        self.hide()
+
+    def _on_step(self, val) -> None:
+        self._progress = float(val)
+        self.update()
+
+    def _on_anim_finished(self) -> None:
+        cb = self._on_finished
+        self._mode = ""
+        self._pixmap = None
+        self._on_finished = None
+        self.hide()
+        if cb is not None:
+            cb()
+
+    def play_reveal(
+        self,
+        pixmap: QPixmap,
+        *,
+        pad: int,
+        orb_center_fn: Callable[[], tuple[int, int]],
+        orb_start: tuple[int, int],
+        orb_end: tuple[int, int],
+        duration_ms: int = 220,
+        on_finished: Callable[[], None] | None = None,
+    ) -> None:
+        self.cancel()
+        self._mode = "reveal"
+        self._pixmap = pixmap
+        self._pad = pad
+        self._orb_center_fn = orb_center_fn
+        self._on_finished = on_finished
+        self._progress = 0.0
+
+        lw = int(round(pixmap.deviceIndependentSize().width()))
+        lh = int(round(pixmap.deviceIndependentSize().height()))
+        min_x = min(orb_start[0], orb_end[0]) - lw - 40
+        max_x = max(orb_start[0], orb_end[0]) + 40 + lw
+        min_y = min(orb_start[1], orb_end[1]) - lh - 40
+        max_y = max(orb_start[1], orb_end[1]) + lh + 40
+        self.setGeometry(min_x, min_y, max(120, max_x - min_x), max(80, max_y - min_y))
+        self.show()
+
+        self._anim.setDuration(duration_ms)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+
+    def play_swirl_close(
+        self,
+        pixmap: QPixmap,
+        *,
+        pad: int,
+        start_top_left: QPoint,
+        orb_center_fn: Callable[[], tuple[int, int]],
+        orb_end: tuple[int, int],
+        duration_ms: int = 260,
+        on_finished: Callable[[], None] | None = None,
+    ) -> None:
+        self.cancel()
+        self._mode = "slide_close" if CLOSE_ANIMATION_STYLE == "slide" else "swirl"
+        self._pixmap = pixmap
+        self._pad = pad
+        self._start_top_left = start_top_left
+        self._orb_center_fn = orb_center_fn
+        self._on_finished = on_finished
+        self._progress = 0.0
+
+        lw = int(round(pixmap.deviceIndependentSize().width()))
+        lh = int(round(pixmap.deviceIndependentSize().height()))
+        stream_rect = QRect(start_top_left.x(), start_top_left.y(), lw, lh)
+        ocx, ocy = orb_center_fn()
+        max_r = int(math.hypot(lw, lh) + 80)
+        orb_r1 = QRect(ocx - max_r, ocy - max_r, max_r * 2, max_r * 2)
+        orb_r2 = QRect(orb_end[0] - max_r, orb_end[1] - max_r, max_r * 2, max_r * 2)
+        bounds = stream_rect.united(orb_r1).united(orb_r2)
+        self.setGeometry(bounds)
+        self.show()
+
+        self._anim.setDuration(duration_ms)
+        self._anim.setEasingCurve(QEasingCurve.Type.Linear if self._mode == "swirl" else QEasingCurve.Type.InCubic)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+
+    def render_frame(
+        self,
+        painter: QPainter,
+        *,
+        origin_x: int,
+        origin_y: int,
+        mode: str,
+        pixmap: QPixmap,
+        t: float,
+        orb_cx: int,
+        orb_cy: int,
+        start_top_left: QPoint,
+        pad: int = 14,
+    ) -> None:
+        """Render a deterministic transition frame into painter (used live and for visual checks)."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        dpr = pixmap.devicePixelRatio() or 1.0
+        lw = float(pixmap.width()) / dpr
+        lh = float(pixmap.height()) / dpr
+        vis_w = max(1.0, lw - 2.0 * pad)
+
+        if mode == "reveal":
+            loc_cx = float(orb_cx - origin_x)
+            loc_cy = float(orb_cy - origin_y)
+            vis_x = (loc_cx + 14.0 - vis_w) + ((vis_w + 20.0) * t)
+            vis_y = loc_cy - 20.0
+            painter.save()
+            painter.setClipRect(QRectF(loc_cx + 6.0, vis_y - pad - 10.0, vis_w + 120.0, lh + 20.0))
+            painter.setOpacity(max(0.0, min(1.0, 0.20 + 0.80 * t)))
+            painter.drawPixmap(QPointF(vis_x - pad, vis_y - pad), pixmap)
+            painter.restore()
+            return
+
+        if mode == "slide_close":
+            loc_cx = float(orb_cx - origin_x)
+            loc_cy = float(orb_cy - origin_y)
+            vis_x = (loc_cx + 34.0) - (vis_w + 20.0) * t
+            vis_y = loc_cy - 20.0
+            painter.save()
+            painter.setClipRect(QRectF(loc_cx + 6.0, vis_y - pad - 10.0, vis_w + 120.0, lh + 20.0))
+            painter.setOpacity(max(0.0, min(1.0, 1.0 - t * 0.9)))
+            painter.drawPixmap(QPointF(vis_x - pad, vis_y - pad), pixmap)
+            painter.restore()
+            return
+
+        # Black-hole swirl suck-in: continuous 48-slice ribbon curving along spiral tangent into orb center
+        slices = 48
+        sw_log = lw / float(slices)
+        sw_phys = float(pixmap.width()) / float(slices)
+        loc_cx = float(orb_cx - origin_x)
+        loc_cy = float(orb_cy - origin_y)
+        start_x = float(start_top_left.x() - origin_x)
+        start_y = float(start_top_left.y() - origin_y)
+
+        pts: list[tuple[float, float, float, float]] = []
+        for i in range(slices):
+            u = i / float(max(1, slices - 1))
+            p_i = max(0.0, min(1.0, (t * 1.42) - (u * 0.42)))
+            sp = p_i * p_i * (3.0 - 2.0 * p_i)
+            sx0 = start_x + (i + 0.5) * sw_log
+            sy0 = start_y + (lh * 0.5)
+            dx0 = sx0 - loc_cx
+            dy0 = sy0 - loc_cy
+            r0 = math.hypot(dx0, dy0)
+            theta0 = math.atan2(dy0, dx0)
+
+            r = r0 * max(0.0, (1.0 - sp) ** 1.45)
+            theta = theta0 + (sp ** 1.15) * (0.85 * math.pi)
+            pts.append((loc_cx + r * math.cos(theta), loc_cy + r * math.sin(theta), p_i, sp))
+
+        for i in range(slices):
+            cx_s, cy_s, p_i, sp = pts[i]
+            if p_i >= 0.992:
+                continue
+
+            i_prev = max(0, i - 1)
+            i_next = min(slices - 1, i + 1)
+            tdx = pts[i_next][0] - pts[i_prev][0]
+            tdy = pts[i_next][1] - pts[i_prev][1]
+            tangent_deg = math.degrees(math.atan2(tdy, tdx)) if (abs(tdx) + abs(tdy)) > 0.25 else (p_i * 150.0)
+
+            seg_next = min(slices - 1, i + 1) if i < slices - 1 else i - 1
+            seg_len = math.hypot(pts[seg_next][0] - cx_s, pts[seg_next][1] - cy_s)
+            dst_w = max(sw_log * 1.45, seg_len * 1.60)
+            sy_scale = max(0.04, (1.0 - sp) ** 0.72)
+            alpha = max(0.0, 1.0 - (p_i ** 2.6))
+
+            src_rect = QRectF(i * sw_phys, 0.0, sw_phys, float(pixmap.height()))
+            dst_rect = QRectF(-dst_w * 0.5, -lh * 0.5, dst_w, lh)
+
+            painter.save()
+            painter.setOpacity(alpha)
+            painter.translate(cx_s, cy_s)
+            painter.rotate(tangent_deg)
+            painter.scale(1.0, sy_scale)
+            painter.drawPixmap(dst_rect, pixmap, src_rect)
+            painter.restore()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        if self._pixmap is None or not self._mode:
+            return
+        painter = QPainter(self)
+        orb_cx, orb_cy = self._orb_center_fn()
+        self.render_frame(
+            painter,
+            origin_x=self.x(),
+            origin_y=self.y(),
+            mode=self._mode,
+            pixmap=self._pixmap,
+            t=self._progress,
+            orb_cx=orb_cx,
+            orb_cy=orb_cy,
+            start_top_left=self._start_top_left,
+            pad=self._pad,
+        )
+
+
 class _StreamWindow(QWidget):
     """Detached right-side monochrome transcript capsule with deterministic expand/retract sizing."""
 
@@ -1254,6 +1690,7 @@ class _StreamWindow(QWidget):
     copy_requested = Signal()
     copy_raw_requested = Signal(str)
     dismiss_requested = Signal()
+    drawer_toggled = Signal(bool)
 
     PAD = 14
     COMPACT_W = 310
@@ -1283,6 +1720,7 @@ class _StreamWindow(QWidget):
         self._updating_raw_scroll = False
         self._last_raw_text = ""
         self._avail_geo = QRect(0, 0, 1920, 1040)
+        self._all_screens: list[QRect] = [QRect(0, 0, 1920, 1040)]
         self._orb_center = (960, 44)
         self._hiding_after_fade = False
 
@@ -1507,22 +1945,69 @@ class _StreamWindow(QWidget):
         if self._state in ("confirm", "flash"):
             vis_x = orb_cx - vis_w // 2
             vis_y = orb_cy - (20 if self._state == "confirm" else vis_h // 2)
-        else:
-            vis_x = orb_cx + 34
-            vis_y = orb_cy - (self.COMPACT_H // 2)
+            geo = _nearest_screen_rect(orb_cx, orb_cy, self._all_screens) if self._all_screens else self._avail_geo
+            max_x = max(geo.x() + 10, geo.x() + geo.width() - vis_w - 10)
+            max_y = max(geo.y() + 10, geo.y() + geo.height() - vis_h - 10)
+            vis_x = max(geo.x() + 10, min(vis_x, max_x))
+            vis_y = max(geo.y() + 10, min(vis_y, max_y))
+            self.move(vis_x - self.PAD, vis_y - self.PAD)
+            return
 
-        geo = self._avail_geo
-        max_x = max(geo.x() + 10, geo.x() + geo.width() - vis_w - 10)
-        max_y = max(geo.y() + 10, geo.y() + geo.height() - vis_h - 10)
-        vis_x = max(geo.x() + 10, min(vis_x, max_x))
-        vis_y = max(geo.y() + 10, min(vis_y, max_y))
+        vis_x = orb_cx + 34
+        vis_y = orb_cy - (self.COMPACT_H // 2)
+        if not self._all_screens:
+            geo = self._avail_geo
+            max_x = max(geo.x() + 10, geo.x() + geo.width() - vis_w - 10)
+            max_y = max(geo.y() + 10, geo.y() + geo.height() - vis_h - 10)
+            vis_x = max(geo.x() + 10, min(vis_x, max_x))
+            vis_y = max(geo.y() + 10, min(vis_y, max_y))
         self.move(vis_x - self.PAD, vis_y - self.PAD)
 
-    def update_anchor(self, orb_cx: int, orb_cy: int, avail_geo: QRect | None = None) -> None:
+    def update_anchor(
+        self,
+        orb_cx: int,
+        orb_cy: int,
+        avail_geo: QRect | None = None,
+        all_screens: list[QRect] | None = None,
+    ) -> None:
         self._orb_center = (orb_cx, orb_cy)
         if avail_geo is not None:
             self._avail_geo = avail_geo
+        if all_screens is not None:
+            self._all_screens = list(all_screens)
+        elif avail_geo is not None:
+            self._all_screens = [avail_geo]
         self._position_beside_orb()
+
+    def show_immediate(self) -> None:
+        self._hiding_after_fade = False
+        self._fade_anim.stop()
+        self.setWindowOpacity(1.0)
+        self.show()
+
+    def collapse_silent(self) -> None:
+        """Reset expanded drawer state cleanly without playing a resize animation."""
+        self._size_anim.stop()
+        self._expanded = False
+        self._follow_raw_bottom = True
+        self._expanded_panel.setVisible(False)
+        self._compact_panel.setVisible(True)
+        self._set_exact_content_size(self.COMPACT_W, self.COMPACT_H)
+        self._position_beside_orb()
+
+    def prepare_compact_snapshot(self, orb_cx: int, orb_cy: int) -> QPixmap:
+        """Lay out compact live capsule off-screen cleanly and return a high-DPI snapshot."""
+        self._size_anim.stop()
+        self._expanded = False
+        self._confirm_panel.setVisible(False)
+        self._expanded_panel.setVisible(False)
+        self._compact_panel.setVisible(True)
+        self._set_exact_content_size(self.COMPACT_W, self.COMPACT_H)
+        self._orb_center = (orb_cx, orb_cy)
+        self._position_beside_orb()
+        if self.layout() is not None:
+            self.layout().activate()
+        return self.grab()
 
     def _fade_in(self) -> None:
         self._hiding_after_fade = False
@@ -1596,6 +2081,7 @@ class _StreamWindow(QWidget):
         self._expanded_panel.setVisible(True)
         self._snap_raw_to_bottom()
         QTimer.singleShot(0, self._snap_raw_to_bottom)
+        self.drawer_toggled.emit(True)
         self._size_anim.stop()
         self._anim_from = self.visible_content_size()
         self._anim_to = (self.EXPANDED_W, self.EXPANDED_H)
@@ -1611,6 +2097,7 @@ class _StreamWindow(QWidget):
         self._follow_raw_bottom = True
         self._expanded_panel.setVisible(False)
         self._compact_panel.setVisible(True)
+        self.drawer_toggled.emit(False)
         self._size_anim.stop()
         self._anim_from = self.visible_content_size()
         self._anim_to = (self.COMPACT_W, self.COMPACT_H)
@@ -1628,7 +2115,15 @@ class _StreamWindow(QWidget):
         else:
             self.copy_requested.emit()
 
-    def show_listening(self, orb_cx: int, orb_cy: int, avail_geo: QRect) -> None:
+    def show_listening(
+        self,
+        orb_cx: int,
+        orb_cy: int,
+        avail_geo: QRect,
+        *,
+        all_screens: list[QRect] | None = None,
+        show_window: bool = True,
+    ) -> None:
         self._flash_timer.stop()
         self._size_anim.stop()
         self._set_focusable(False)
@@ -1637,6 +2132,7 @@ class _StreamWindow(QWidget):
         self._follow_raw_bottom = True
         self._last_raw_text = ""
         self._avail_geo = avail_geo
+        self._all_screens = list(all_screens) if all_screens else [avail_geo]
         self._orb_center = (orb_cx, orb_cy)
 
         self._ticker.reset("Listening...")
@@ -1649,7 +2145,10 @@ class _StreamWindow(QWidget):
 
         self._set_exact_content_size(self.COMPACT_W, self.COMPACT_H)
         self._position_beside_orb()
-        self._fade_in()
+        if show_window:
+            self._fade_in()
+        else:
+            self.hide()
 
     def update_elapsed(self, elapsed_s: float) -> None:
         mins = int(elapsed_s) // 60
@@ -1803,6 +2302,7 @@ class FloatingOverlay(QObject):
 
     stop_requested = Signal()
     cancel_requested = Signal()
+    toggle_live_requested = Signal(bool)
     paste_original_requested = Signal()
     paste_current_requested = Signal()
     copy_requested = Signal()
@@ -1813,16 +2313,31 @@ class FloatingOverlay(QObject):
         super().__init__(parent)
         self._orb = _OrbWindow(icon_path=icon_path)
         self._stream = _StreamWindow()
+        self._transition = _StreamTransitionOverlay()
+
+        self._all_screens: list[QRect] = [QRect(0, 0, 1920, 1040)]
+        self._avail_geo = QRect(0, 0, 1920, 1040)
+        self._dead_center = (960, 44)
+        self._user_anchor = (960, 44)
+        self._user_dragged = False
+        self._live_visible = True
+
+        self._glide_from = (960, 44)
+        self._glide_to = (960, 44)
+        self._orb_glide_anim = QVariantAnimation(self)
+        self._orb_glide_anim.valueChanged.connect(self._on_orb_glide_step)
 
         self._orb.set_drag_bounds(
-            QRect(0, 0, 1920, 1040),
-            stream_size_provider=self._stream.visible_content_size,
+            self._all_screens,
+            stream_size_provider=self._active_stream_size,
         )
 
         self._orb.stop_requested.connect(self.stop_requested.emit)
         self._orb.cancel_requested.connect(self.cancel_requested.emit)
-        self._orb.orb_moved.connect(lambda cx, cy: self._stream.update_anchor(cx, cy))
+        self._orb.toggle_live_requested.connect(self._on_orb_toggle_live_clicked)
+        self._orb.orb_moved.connect(self._on_orb_dragged)
 
+        self._stream.drawer_toggled.connect(self._on_stream_drawer_toggled)
         self._stream.paste_original_requested.connect(self.paste_original_requested.emit)
         self._stream.paste_current_requested.connect(self.paste_current_requested.emit)
         self._stream.copy_requested.connect(self.copy_requested.emit)
@@ -1831,22 +2346,180 @@ class FloatingOverlay(QObject):
 
     def window_handles(self) -> set[int]:
         handles: set[int] = set()
-        for w in (self._orb, self._stream):
+        for w in (self._orb, self._stream, self._transition):
             try:
                 handles.add(int(w.winId()))
             except Exception:
                 pass
         return handles
 
-    def show_listening(self, monitor_rect: tuple[int, int, int, int] | None = None) -> None:
+    def _active_stream_size(self) -> tuple[int, int]:
+        if not self._live_visible:
+            return (0, 0)
+        if self._stream._expanded:
+            return (self._stream.EXPANDED_W, self._stream.EXPANDED_H)
+        return self._stream.visible_content_size()
+
+    def _compute_target_orb_center(self, *, live_visible: bool, expanded: bool) -> tuple[int, int]:
+        if not live_visible:
+            sw, sh = 0, 0
+        elif expanded:
+            sw, sh = self._stream.EXPANDED_W, self._stream.EXPANDED_H
+        else:
+            sw, sh = self._stream.COMPACT_W, self._stream.COMPACT_H
+
+        if self._user_dragged:
+            ax, ay = self._user_anchor
+        elif not live_visible:
+            ax, ay = self._dead_center
+        else:
+            offset_x = (14 + self._stream.COMPACT_W) // 2
+            ax, ay = (self._dead_center[0] - offset_x, self._dead_center[1])
+
+        return clamp_orb_to_screens(
+            ax,
+            ay,
+            self._all_screens,
+            stream_w=sw,
+            stream_h=sh,
+            compact_h=self._stream.COMPACT_H,
+        )
+
+    def _glide_orb_to(self, target_cx: int, target_cy: int, *, duration_ms: int = 220, easing: QEasingCurve.Type = QEasingCurve.Type.OutCubic) -> None:
+        cur_cx, cur_cy = self._orb.orb_global_center()
+        self._orb_glide_anim.stop()
+        if (cur_cx, cur_cy) == (target_cx, target_cy) or duration_ms <= 0:
+            self._orb.center_on(target_cx, target_cy)
+            self._stream.update_anchor(target_cx, target_cy)
+            return
+        self._glide_from = (cur_cx, cur_cy)
+        self._glide_to = (target_cx, target_cy)
+        self._orb_glide_anim.setDuration(duration_ms)
+        self._orb_glide_anim.setEasingCurve(easing)
+        self._orb_glide_anim.setStartValue(0.0)
+        self._orb_glide_anim.setEndValue(1.0)
+        self._orb_glide_anim.start()
+
+    def _on_orb_glide_step(self, val) -> None:
+        t = float(val)
+        cx = int(round(self._glide_from[0] + (self._glide_to[0] - self._glide_from[0]) * t))
+        cy = int(round(self._glide_from[1] + (self._glide_to[1] - self._glide_from[1]) * t))
+        self._orb.center_on(cx, cy)
+        self._stream.update_anchor(cx, cy)
+
+    def _on_orb_dragged(self, cx: int, cy: int) -> None:
+        self._orb_glide_anim.stop()
+        self._user_dragged = True
+        self._user_anchor = (cx, cy)
+        self._stream.update_anchor(cx, cy)
+
+    def _on_stream_drawer_toggled(self, expanded: bool) -> None:
+        if not self._live_visible:
+            return
+        tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=True, expanded=expanded)
+        self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=190, easing=QEasingCurve.Type.OutCubic)
+
+    def _on_orb_toggle_live_clicked(self) -> None:
+        self.set_live_visible(not self._live_visible, animate=True)
+
+    def set_live_visible(self, visible: bool, *, animate: bool = True) -> None:
+        want = bool(visible)
+        if want == self._live_visible:
+            return
+        self._live_visible = want
+        self._orb.set_live_visible(want)
+        self._transition.cancel()
+        self.toggle_live_requested.emit(want)
+
+        if want:
+            start_orb = self._orb.orb_global_center()
+            tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=True, expanded=False)
+            if not animate:
+                self._orb_glide_anim.stop()
+                self._orb.center_on(tgt_cx, tgt_cy)
+                self._stream.update_anchor(tgt_cx, tgt_cy)
+                self._stream.show_immediate()
+                self._orb.raise_()
+                return
+
+            pixmap = self._stream.prepare_compact_snapshot(tgt_cx, tgt_cy)
+            self._stream.hide()
+            self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=220, easing=QEasingCurve.Type.OutCubic)
+            self._transition.play_reveal(
+                pixmap,
+                pad=self._stream.PAD,
+                orb_center_fn=self._orb.orb_global_center,
+                orb_start=start_orb,
+                orb_end=(tgt_cx, tgt_cy),
+                duration_ms=220,
+                on_finished=lambda: (
+                    self._stream.show_immediate() if self._live_visible and self._stream._state == "listening" else None,
+                    self._orb.raise_() if self._orb.isVisible() else None,
+                ),
+            )
+            self._orb.raise_()
+        else:
+            tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=False, expanded=False)
+            if not animate or not self._stream.isVisible():
+                self._stream.collapse_silent()
+                self._stream.hide()
+                self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=200 if animate else 0, easing=QEasingCurve.Type.InOutCubic)
+                return
+
+            start_tl = self._stream.pos()
+            pixmap = self._stream.grab()
+            self._stream.collapse_silent()
+            self._stream.hide()
+            self._orb.trigger_swirl_spin_boost()
+            self._glide_orb_to(tgt_cx, tgt_cy, duration_ms=260, easing=QEasingCurve.Type.InOutCubic)
+            self._transition.play_swirl_close(
+                pixmap,
+                pad=self._stream.PAD,
+                start_top_left=start_tl,
+                orb_center_fn=self._orb.orb_global_center,
+                orb_end=(tgt_cx, tgt_cy),
+                duration_ms=260,
+            )
+            self._orb.raise_()
+
+    def show_listening(
+        self,
+        monitor_rect: tuple[int, int, int, int] | None = None,
+        *,
+        live_visible: bool = True,
+    ) -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
+
         avail_geo = resolve_monitor_available_geometry(monitor_rect)
-        orb_cx, orb_cy = compute_orb_center_for_rect(
+        all_screens = resolve_all_screen_available_geometries()
+        if avail_geo not in all_screens:
+            all_screens.append(avail_geo)
+
+        self._avail_geo = avail_geo
+        self._all_screens = all_screens
+        self._dead_center = compute_orb_center_for_rect(
             avail_geo.x(), avail_geo.y(), avail_geo.width(), avail_geo.height()
         )
-        self._orb.set_drag_bounds(avail_geo, stream_size_provider=self._stream.visible_content_size)
+        self._user_anchor = self._dead_center
+        self._user_dragged = False
+        self._live_visible = bool(live_visible)
+
+        orb_cx, orb_cy = self._compute_target_orb_center(
+            live_visible=self._live_visible, expanded=False
+        )
+        self._orb.set_live_visible(self._live_visible)
+        self._orb.set_drag_bounds(all_screens, stream_size_provider=self._active_stream_size)
         self._orb.center_on(orb_cx, orb_cy)
         self._orb.start_active()
-        self._stream.show_listening(orb_cx, orb_cy, avail_geo)
+        self._stream.show_listening(
+            orb_cx,
+            orb_cy,
+            avail_geo,
+            all_screens=all_screens,
+            show_window=self._live_visible,
+        )
+        self._orb.raise_()
 
     def update_live_audio(self, rms: float, elapsed_s: float) -> None:
         self._orb.set_rms(rms)
@@ -1859,8 +2532,17 @@ class FloatingOverlay(QObject):
         self._stream.update_live_transcript(full_raw, ticker_tail)
 
     def show_processing(self, label: str = "Cleaning...") -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
         self._orb.set_rms(0.0)
         self._orb.set_spectrum([0.0] * 32)
+        if not self._live_visible:
+            self._stream._state = "processing"
+            self._stream.hide()
+            return
+        tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=True, expanded=False)
+        self._orb.center_on(tgt_cx, tgt_cy)
+        self._stream.update_anchor(tgt_cx, tgt_cy, self._avail_geo, self._all_screens)
         self._stream.show_processing(label)
 
     def show_confirm_delivery(
@@ -1873,6 +2555,8 @@ class FloatingOverlay(QObject):
         can_paste_original: bool = True,
         can_paste_current: bool = True,
     ) -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
         self._orb.stop_active()
         self._stream.show_confirm_delivery(
             final_text=final_text,
@@ -1889,19 +2573,27 @@ class FloatingOverlay(QObject):
         duration_ms: int = 850,
         monitor_rect: tuple[int, int, int, int] | None = None,
     ) -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
         self._orb.stop_active()
         if not self._stream.isVisible() and monitor_rect is not None:
             avail_geo = resolve_monitor_available_geometry(monitor_rect)
+            all_screens = resolve_all_screen_available_geometries()
             orb_cx, orb_cy = compute_orb_center_for_rect(
                 avail_geo.x(), avail_geo.y(), avail_geo.width(), avail_geo.height()
             )
-            self._stream.update_anchor(orb_cx, orb_cy, avail_geo)
+            self._stream.update_anchor(orb_cx, orb_cy, avail_geo, all_screens)
         self._stream.show_status_flash(message, duration_ms=duration_ms)
 
     def hide(self) -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
         self._orb.stop_active()
         self._stream.hide()
 
     def close(self) -> None:
+        self._transition.cancel()
+        self._orb_glide_anim.stop()
         self._orb.close()
+        self._transition.close()
         self._stream.close()
