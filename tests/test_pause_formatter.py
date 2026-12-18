@@ -1,37 +1,14 @@
-"""Unit tests for pause marker formatting and chunk splitting."""
+"""Unit tests for silence hallucination filtering, streaming finalization, and Parakeet model repo resolution."""
+
+from pathlib import Path
+from unittest.mock import patch
 
 from ptater.transcriber import (
     _SILENCE_HALLUCINATIONS,
     WordSpan,
-    format_pause_annotated_text,
+    ensure_local_parakeet_model,
     is_silence_hallucination,
-    split_annotated_chunks,
 )
-
-
-def test_pause_markers_inserted_by_word_gap():
-    words = [
-        WordSpan("Hello", 0.0, 0.3),
-        WordSpan("world", 0.4, 0.8),
-        WordSpan("how", 1.8, 2.0),       # gap 1.0s -> [PAUSE]
-        WordSpan("are", 2.1, 2.3),
-        WordSpan("you", 4.5, 4.8),       # gap 2.2s -> [LONG_PAUSE]
-    ]
-    out = format_pause_annotated_text(words, pause_s=0.85, long_pause_s=1.8)
-    assert out == "Hello world [PAUSE] how are [LONG_PAUSE] you"
-
-
-def test_split_annotated_chunks_prefers_pause_boundaries():
-    words = []
-    for i in range(12):
-        words.append(f"w{i}")
-        if i in (3, 7):
-            words.append("[LONG_PAUSE]")
-    annotated = " ".join(words)
-    chunks = split_annotated_chunks(annotated, max_words=5)
-    assert len(chunks) >= 2
-    joined_words = " ".join(chunks).replace("[LONG_PAUSE]", "").split()
-    assert joined_words == [f"w{i}" for i in range(12)]
 
 
 
@@ -87,3 +64,63 @@ def test_streaming_session_low_rms_threshold_and_finalize_always_transcribes_sof
     assert raw == "soft hello"
     assert len(words) == 2
     assert abs(dur - 0.5) < 1e-6
+
+
+def test_streaming_session_long_recording_uses_incremental_tail_and_custom_parakeet_repo(tmp_path: Path):
+    import numpy as np
+    from ptater.transcriber import SAMPLE_RATE, StreamingSession
+
+    class _LongStubRecorder:
+        def __init__(self, samples: int) -> None:
+            self._audio = np.zeros(samples, dtype=np.float32)
+
+        def stop(self):
+            return self._audio
+
+    class _LongStubEngine:
+        def __init__(self) -> None:
+            self.full_calls = 0
+            self.seg_calls = 0
+
+        def transcribe_full_audio(self, full_audio):
+            del full_audio
+            self.full_calls += 1
+            return [WordSpan("full", 0.0, 1.0)]
+
+        def transcribe_segment(self, audio_slice, *, time_offset_s=0.0, initial_prompt=None, fast_partial=False):
+            del audio_slice, initial_prompt, fast_partial
+            self.seg_calls += 1
+            return [WordSpan("tail", time_offset_s + 0.1, time_offset_s + 0.4)]
+
+    # > 65s recording with committed words uses incremental tail instead of full re-transcription
+    rec = _LongStubRecorder(int(SAMPLE_RATE * 70.0))
+    eng = _LongStubEngine()
+    sess = StreamingSession(recorder=rec, engine=eng)
+    sess._committed_words = [WordSpan("already", 0.0, 0.5), WordSpan("done", 60.0, 60.4)]
+    sess._active_start_sample = int(SAMPLE_RATE * 62.0)
+
+    raw, words, dur = sess.finalize()
+    assert dur == 70.0
+    assert eng.full_calls == 0
+    assert eng.seg_calls == 1
+    assert raw == "already done tail"
+    assert [w.text for w in words] == ["already", "done", "tail"]
+
+    # Custom HF repo ID containing "/" is honored instead of hardcoded v2 repo
+    seen_repos: list[str] = []
+
+    def fake_dl(repo_id: str, dest: Path) -> None:
+        seen_repos.append(repo_id)
+        dest.mkdir(parents=True, exist_ok=True)
+        for fname in ("encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "nemo128.onnx", "vocab.txt", "config.json"):
+            (dest / fname).write_bytes(b"X" * 128)
+
+    with patch("ptater.transcriber.time.sleep", lambda _s: None):
+        out_dir = ensure_local_parakeet_model(
+            "org/custom-parakeet-onnx",
+            download_fn=fake_dl,
+            models_root=tmp_path,
+            min_encoder_bytes=64,
+        )
+    assert seen_repos == ["org/custom-parakeet-onnx"]
+    assert out_dir.is_dir()

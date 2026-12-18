@@ -18,7 +18,12 @@ import numpy as np
 
 from ptater.audio import AudioRecorder, SAMPLE_RATE
 from ptater.config import get_app_data_dir
-from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime
+from ptater.cuda_env import (
+    configure_cuda_dlls,
+    ensure_cuda_runtime,
+    has_cuda_device,
+    has_cuda_files_on_disk,
+)
 
 _LOG = logging.getLogger("ptater")
 _REQUIRED_MODEL_FILES = ("model.bin", "config.json", "tokenizer.json", "preprocessor_config.json")
@@ -55,31 +60,6 @@ class WordSpan:
     attach_prev: bool = False
 
 
-def format_pause_annotated_text(
-    words: list[WordSpan],
-    pause_s: float = 0.85,
-    long_pause_s: float = 1.8,
-) -> str:
-    """Join words while inserting [PAUSE] and [LONG_PAUSE] markers from word timestamps."""
-    parts: list[str] = []
-    prev_end: float | None = None
-
-    for w in words:
-        token = w.text.strip()
-        if not token:
-            continue
-        if prev_end is not None:
-            gap = w.start_s - prev_end
-            if gap >= long_pause_s:
-                parts.append("[LONG_PAUSE]")
-            elif gap >= pause_s:
-                parts.append("[PAUSE]")
-        parts.append(token)
-        prev_end = max(prev_end or 0.0, w.end_s)
-
-    return " ".join(parts)
-
-
 def words_to_plain_text(words: list[WordSpan]) -> str:
     parts: list[str] = []
     for w in words:
@@ -91,58 +71,6 @@ def words_to_plain_text(words: list[WordSpan]) -> str:
         else:
             parts.append(tok)
     return " ".join(parts)
-
-
-def split_annotated_chunks(annotated_text: str, max_words: int = 420) -> list[str]:
-    """Split pause-annotated text into chunks at pause boundaries without truncating."""
-    tokens = annotated_text.split()
-    if not tokens:
-        return []
-
-    def word_count(tok_list: list[str]) -> int:
-        return sum(1 for t in tok_list if t not in ("[PAUSE]", "[LONG_PAUSE]"))
-
-    chunks: list[str] = []
-    current: list[str] = []
-    last_long_break_idx: int | None = None
-    last_pause_break_idx: int | None = None
-
-    for tok in tokens:
-        current.append(tok)
-        if tok == "[LONG_PAUSE]":
-            last_long_break_idx = len(current)
-        elif tok == "[PAUSE]":
-            last_pause_break_idx = len(current)
-
-        if word_count(current) >= max_words:
-            split_idx = last_long_break_idx or last_pause_break_idx
-            if split_idx is not None and split_idx < len(current):
-                chunk_toks = current[:split_idx]
-                remainder = current[split_idx:]
-            else:
-                chunk_toks = current
-                remainder = []
-
-            cleaned_chunk = " ".join(
-                t for i, t in enumerate(chunk_toks)
-                if not (i == len(chunk_toks) - 1 and t in ("[PAUSE]", "[LONG_PAUSE]"))
-            ).strip()
-            if cleaned_chunk:
-                chunks.append(cleaned_chunk)
-            current = remainder
-            last_long_break_idx = None
-            last_pause_break_idx = None
-            for i, rem_tok in enumerate(current):
-                if rem_tok == "[LONG_PAUSE]":
-                    last_long_break_idx = i + 1
-                elif rem_tok == "[PAUSE]":
-                    last_pause_break_idx = i + 1
-
-    if current:
-        tail = " ".join(current).strip()
-        if tail:
-            chunks.append(tail)
-    return chunks
 
 
 def get_models_dir() -> Path:
@@ -243,6 +171,75 @@ def _materialize_any_symlinks(target_dir: Path) -> None:
                 _copy_file_plain(resolved, item)
 
 
+def _ensure_local_model_dir(
+    *,
+    label: str,
+    model_name: str,
+    target_dir: Path,
+    repo_id: str,
+    allow_patterns: list[str],
+    required_files: tuple[str, ...],
+    validate_fn: Callable[[Path], bool],
+    on_status: Callable[[str], None] | None,
+    max_attempts: int,
+    retry_delays: tuple[float, ...],
+    download_fn: Callable[[str, Path], None] | None,
+    pre_cache_fn: Callable[[str, Path], bool] | None = None,
+) -> Path:
+    direct_path = Path(model_name)
+    if direct_path.is_dir() and validate_fn(direct_path):
+        return direct_path
+
+    if validate_fn(target_dir):
+        return target_dir
+
+    if download_fn is None and pre_cache_fn is not None and pre_cache_fn(repo_id, target_dir):
+        _LOG.info("Materialized cached %s model into %s", label, target_dir)
+        return target_dir
+
+    def _default_download(r_id: str, dest: Path) -> None:
+        import huggingface_hub
+
+        huggingface_hub.snapshot_download(
+            r_id,
+            local_dir=str(dest),
+            allow_patterns=allow_patterns,
+        )
+
+    downloader = download_fn or _default_download
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        if on_status:
+            if attempt == 1:
+                on_status(f"Downloading {label} (one-time)...")
+            else:
+                on_status(f"Retrying {label} download ({attempt}/{max_attempts})...")
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            downloader(repo_id, target_dir)
+            _materialize_any_symlinks(target_dir)
+            if validate_fn(target_dir):
+                return target_dir
+            raise RuntimeError(f"Downloaded {label} model failed integrity check: {target_dir}")
+        except Exception as exc:
+            last_exc = exc
+            _LOG.warning("%s model download attempt %d/%d failed: %s", label, attempt, max_attempts, exc)
+            for fname in required_files:
+                fpath = target_dir / fname
+                try:
+                    if fpath.is_symlink() or (fpath.is_file() and fpath.stat().st_size == 0):
+                        fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if attempt < max_attempts:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
+                if delay > 0.0:
+                    time.sleep(delay)
+
+    raise RuntimeError(f"Failed to prepare {label} model {model_name!r}: {last_exc}")
+
+
 def ensure_local_whisper_model(
     model_name: str,
     *,
@@ -254,60 +251,25 @@ def ensure_local_whisper_model(
     min_model_bytes: int = 1_000_000,
 ) -> Path:
     """Ensure a self-contained non-symlinked Whisper model directory is ready on disk."""
-    direct_path = Path(model_name)
-    if direct_path.is_dir() and _is_valid_local_model_dir(direct_path, min_model_bytes=min_model_bytes):
-        return direct_path
-
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name.strip()) or "large-v3-turbo"
     target_dir = (models_root or get_models_dir()) / safe_name
-    if _is_valid_local_model_dir(target_dir, min_model_bytes=min_model_bytes):
-        return target_dir
-
     repo_id = _resolve_repo_id(model_name)
-    if download_fn is None and _try_materialize_from_hf_cache(
-        repo_id, target_dir, min_model_bytes=min_model_bytes
-    ):
-        _LOG.info("Materialized cached Whisper model into %s", target_dir)
-        return target_dir
-
-    def _default_download(r_id: str, dest: Path) -> None:
-        import huggingface_hub
-
-        huggingface_hub.snapshot_download(
-            r_id,
-            local_dir=str(dest),
-            allow_patterns=_ALLOW_MODEL_PATTERNS,
-        )
-
-    downloader = download_fn or _default_download
-    last_exc: Exception | None = None
-
-    for attempt in range(1, max(1, max_attempts) + 1):
-        if on_status:
-            if attempt == 1:
-                on_status(f"Downloading Whisper {model_name} (one-time)...")
-            else:
-                on_status(f"Retrying Whisper {model_name} download ({attempt}/{max_attempts})...")
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            downloader(repo_id, target_dir)
-            _materialize_any_symlinks(target_dir)
-            if _is_valid_local_model_dir(target_dir, min_model_bytes=min_model_bytes):
-                return target_dir
-            raise RuntimeError(f"Downloaded model directory failed integrity check: {target_dir}")
-        except Exception as exc:
-            last_exc = exc
-            _LOG.warning("Whisper model download attempt %d/%d failed: %s", attempt, max_attempts, exc)
-            for fname in _REQUIRED_MODEL_FILES:
-                fpath = target_dir / fname
-                if fpath.is_symlink() or (fpath.is_file() and fpath.stat().st_size == 0):
-                    fpath.unlink(missing_ok=True)
-            if attempt < max_attempts:
-                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
-                if delay > 0.0:
-                    time.sleep(delay)
-
-    raise RuntimeError(f"Failed to prepare Whisper model {model_name!r}: {last_exc}")
+    return _ensure_local_model_dir(
+        label=f"Whisper {model_name}",
+        model_name=model_name,
+        target_dir=target_dir,
+        repo_id=repo_id,
+        allow_patterns=_ALLOW_MODEL_PATTERNS,
+        required_files=_REQUIRED_MODEL_FILES,
+        validate_fn=lambda d: _is_valid_local_model_dir(d, min_model_bytes=min_model_bytes),
+        on_status=on_status,
+        max_attempts=max_attempts,
+        retry_delays=retry_delays,
+        download_fn=download_fn,
+        pre_cache_fn=lambda r_id, dest: _try_materialize_from_hf_cache(
+            r_id, dest, min_model_bytes=min_model_bytes
+        ),
+    )
 
 
 def _parakeet_required_files(quantization: str | None) -> tuple[tuple[str, ...], str, list[str]]:
@@ -352,12 +314,6 @@ def ensure_local_parakeet_model(
     min_encoder_bytes: int = 50_000_000,
 ) -> Path:
     """Ensure a self-contained non-symlinked Parakeet TDT ONNX model directory is ready."""
-    direct_path = Path(model_name)
-    if direct_path.is_dir() and _is_valid_parakeet_model_dir(
-        direct_path, quantization=quantization, min_encoder_bytes=min_encoder_bytes
-    ):
-        return direct_path
-
     folder_name = "parakeet-tdt-0.6b-v2"
     if model_name == "nemo-parakeet-tdt-0.6b-v3":
         folder_name = "parakeet-tdt-0.6b-v3"
@@ -367,52 +323,28 @@ def ensure_local_parakeet_model(
         folder_name = f"{folder_name}-fp16"
 
     target_dir = (models_root or get_models_dir()) / folder_name
-    if _is_valid_parakeet_model_dir(target_dir, quantization=quantization, min_encoder_bytes=min_encoder_bytes):
-        return target_dir
-
-    repo_id = (
-        "istupakov/parakeet-tdt-0.6b-v3-onnx"
-        if model_name == "nemo-parakeet-tdt-0.6b-v3"
-        else "istupakov/parakeet-tdt-0.6b-v2-onnx"
+    if "/" in model_name:
+        repo_id = model_name.strip()
+    elif model_name == "nemo-parakeet-tdt-0.6b-v3":
+        repo_id = "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    else:
+        repo_id = "istupakov/parakeet-tdt-0.6b-v2-onnx"
+    required_files, _, allow_patterns = _parakeet_required_files(quantization)
+    return _ensure_local_model_dir(
+        label="Parakeet",
+        model_name=model_name,
+        target_dir=target_dir,
+        repo_id=repo_id,
+        allow_patterns=allow_patterns,
+        required_files=required_files,
+        validate_fn=lambda d: _is_valid_parakeet_model_dir(
+            d, quantization=quantization, min_encoder_bytes=min_encoder_bytes
+        ),
+        on_status=on_status,
+        max_attempts=max_attempts,
+        retry_delays=retry_delays,
+        download_fn=download_fn,
     )
-    _, _, allow_patterns = _parakeet_required_files(quantization)
-
-    def _default_download(r_id: str, dest: Path) -> None:
-        import huggingface_hub
-
-        huggingface_hub.snapshot_download(
-            r_id,
-            local_dir=str(dest),
-            allow_patterns=allow_patterns,
-        )
-
-    downloader = download_fn or _default_download
-    last_exc: Exception | None = None
-
-    for attempt in range(1, max(1, max_attempts) + 1):
-        if on_status:
-            if attempt == 1:
-                on_status("Downloading Parakeet TDT model (one-time)...")
-            else:
-                on_status(f"Retrying Parakeet download ({attempt}/{max_attempts})...")
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-            downloader(repo_id, target_dir)
-            _materialize_any_symlinks(target_dir)
-            if _is_valid_parakeet_model_dir(
-                target_dir, quantization=quantization, min_encoder_bytes=min_encoder_bytes
-            ):
-                return target_dir
-            raise RuntimeError(f"Downloaded Parakeet model failed integrity check: {target_dir}")
-        except Exception as exc:
-            last_exc = exc
-            _LOG.warning("Parakeet model download attempt %d/%d failed: %s", attempt, max_attempts, exc)
-            if attempt < max_attempts:
-                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
-                if delay > 0.0:
-                    time.sleep(delay)
-
-    raise RuntimeError(f"Failed to prepare Parakeet model {model_name!r}: {last_exc}")
 
 
 def merge_parakeet_tokens(
@@ -538,6 +470,7 @@ class ParakeetEngine:
         self._model = None
         self._device = "cpu"
         self._lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self._gen_lock = threading.Lock()
         self._load_gen = 0
         self.last_used_ts = 0.0
@@ -551,23 +484,26 @@ class ParakeetEngine:
         return self._device
 
     def ensure_model_files_on_disk(self, on_status: Callable[[str], None] | None = None) -> Path:
-        """Verify or download Parakeet ONNX files on disk without loading into VRAM."""
+        """Verify or download Parakeet ONNX files on disk without loading into VRAM or DLLs eagerly."""
         configure_cuda_dlls()
         import onnxruntime as ort
 
-        cuda_ready = (
-            "CUDAExecutionProvider" in ort.get_available_providers()
-            and ensure_cuda_runtime(include_cudnn=True, on_status=on_status)
-        )
+        cuda_ready = False
+        if has_cuda_device() and "CUDAExecutionProvider" in ort.get_available_providers():
+            if has_cuda_files_on_disk(include_cudnn=True):
+                cuda_ready = True
+            else:
+                cuda_ready = ensure_cuda_runtime(include_cudnn=True, on_status=on_status)
         quant = "fp16" if cuda_ready else "int8"
         return ensure_local_parakeet_model(self.model_name, quantization=quant, on_status=on_status)
 
     def load(self, on_status: Callable[[str], None] | None = None) -> None:
         with self._gen_lock:
             gen = self._load_gen
-        with self._lock:
-            if self._model is not None:
-                return
+        with self._load_lock:
+            with self._lock:
+                if self._model is not None:
+                    return
             with self._gen_lock:
                 if gen != self._load_gen:
                     return
@@ -598,13 +534,16 @@ class ParakeetEngine:
                         providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
                     )
                     if _session_uses_cuda(base):
-                        with self._gen_lock:
+                        with self._lock, self._gen_lock:
                             if gen != self._load_gen:
+                                del base
+                                gc.collect()
                                 return
-                        self._model = base.with_timestamps()
-                        self._device = "cuda"
-                        self.last_used_ts = time.monotonic()
+                            self._model = base.with_timestamps()
+                            self._device = "cuda"
+                            self.last_used_ts = time.monotonic()
                         return
+                    del base
                     _LOG.warning("CUDAExecutionProvider did not bind for Parakeet FP16; falling back to CPU INT8.")
                 except Exception as exc:
                     _LOG.warning("CUDA Parakeet load error; falling back to CPU INT8: %s", exc)
@@ -620,12 +559,14 @@ class ParakeetEngine:
                 quantization="int8",
                 providers=["CPUExecutionProvider"],
             )
-            with self._gen_lock:
+            with self._lock, self._gen_lock:
                 if gen != self._load_gen:
+                    del base
+                    gc.collect()
                     return
-            self._model = base.with_timestamps()
-            self._device = "cpu"
-            self.last_used_ts = time.monotonic()
+                self._model = base.with_timestamps()
+                self._device = "cpu"
+                self.last_used_ts = time.monotonic()
 
     def unload(self) -> None:
         with self._gen_lock:
@@ -718,6 +659,7 @@ class WhisperEngine:
         self._model = None
         self._device = "cuda"
         self._lock = threading.Lock()
+        self._load_lock = threading.Lock()
         self._gen_lock = threading.Lock()
         self._load_gen = 0
         self.last_used_ts = 0.0
@@ -734,12 +676,24 @@ class WhisperEngine:
         """Verify or download Whisper files on disk without loading into VRAM."""
         return ensure_local_whisper_model(self.model_name, on_status=on_status)
 
+    def _commit_loaded(self, loaded: object, device: str, gen: int) -> bool:
+        with self._lock, self._gen_lock:
+            if gen != self._load_gen:
+                del loaded
+                gc.collect()
+                return False
+            self._model = loaded
+            self._device = device
+            self.last_used_ts = time.monotonic()
+            return True
+
     def load(self, on_status: Callable[[str], None] | None = None) -> None:
         with self._gen_lock:
             gen = self._load_gen
-        with self._lock:
-            if self._model is not None:
-                return
+        with self._load_lock:
+            with self._lock:
+                if self._model is not None:
+                    return
             with self._gen_lock:
                 if gen != self._load_gen:
                     return
@@ -759,12 +713,7 @@ class WhisperEngine:
                         compute_type="float16",
                         local_files_only=True,
                     )
-                    with self._gen_lock:
-                        if gen != self._load_gen:
-                            return
-                    self._model = loaded
-                    self._device = "cuda"
-                    self.last_used_ts = time.monotonic()
+                    self._commit_loaded(loaded, "cuda", gen)
                     return
                 except Exception as exc:
                     _LOG.warning("CUDA Whisper load error: %s", exc)
@@ -778,12 +727,7 @@ class WhisperEngine:
                                 compute_type="float16",
                                 local_files_only=True,
                             )
-                            with self._gen_lock:
-                                if gen != self._load_gen:
-                                    return
-                            self._model = loaded
-                            self._device = "cuda"
-                            self.last_used_ts = time.monotonic()
+                            self._commit_loaded(loaded, "cuda", gen)
                             return
                         except Exception as retry_exc:
                             _LOG.warning("CUDA Whisper retry with cuDNN failed: %s", retry_exc)
@@ -795,12 +739,7 @@ class WhisperEngine:
                 compute_type="int8",
                 local_files_only=True,
             )
-            with self._gen_lock:
-                if gen != self._load_gen:
-                    return
-            self._model = loaded
-            self._device = "cpu"
-            self.last_used_ts = time.monotonic()
+            self._commit_loaded(loaded, "cpu", gen)
 
     def unload(self) -> None:
         with self._gen_lock:
@@ -810,13 +749,6 @@ class WhisperEngine:
                 return
             self._model = None
         gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
 
     def transcribe_segment(
         self,
@@ -955,13 +887,11 @@ class StreamingSession:
         recorder: AudioRecorder,
         engine: ParakeetEngine | WhisperEngine,
         on_partial: Callable[[str, str], None] | None = None,
-        on_committed_words: Callable[[list[WordSpan]], None] | None = None,
         live_preview_enabled: bool = True,
     ) -> None:
         self._recorder = recorder
         self._engine = engine
         self._on_partial = on_partial
-        self._on_committed_words = on_committed_words
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -992,20 +922,22 @@ class StreamingSession:
 
     def start(self) -> None:
         self._stop_event.clear()
-        self._committed_words.clear()
-        self._active_start_sample = 0
-        self._speech_detected_in_active = False
-        self._active_has_words = False
         now = time.monotonic()
-        self._last_speech_ts = now
-        self._last_partial_ts = now
+        with self._live_lock:
+            self._committed_words.clear()
+            self._active_start_sample = 0
+            self._speech_detected_in_active = False
+            self._active_has_words = False
+            self._last_speech_ts = now
+            self._last_partial_ts = now
         self._thread = threading.Thread(target=self._loop, name="PTaterStreamWorker", daemon=True)
         self._thread.start()
 
     def _recent_prompt(self) -> str | None:
-        if not self._committed_words:
-            return None
-        tail = [w.text for w in self._committed_words[-32:]]
+        with self._live_lock:
+            if not self._committed_words:
+                return None
+            tail = [w.text for w in self._committed_words[-32:]]
         return " ".join(tail)
 
     @staticmethod
@@ -1016,9 +948,12 @@ class StreamingSession:
         return "... " + " ".join(toks[-max_words:])
 
     def _emit_preview(self, partial_words: list[WordSpan]) -> None:
-        if self._on_partial is None or not self.is_live_preview_enabled():
+        if self._on_partial is None:
             return
-        all_words = self._committed_words + partial_words
+        with self._live_lock:
+            if not self._live_preview_enabled:
+                return
+            all_words = list(self._committed_words) + list(partial_words)
         full_raw = words_to_plain_text(all_words)
         ticker = self._tail_ticker(full_raw)
         try:
@@ -1027,109 +962,123 @@ class StreamingSession:
             pass
 
     def _commit_slice(self, end_sample: int, *, overlap_tail: bool = False) -> None:
-        audio_slice, actual_end = self._recorder.get_audio_slice(self._active_start_sample, end_sample)
-        offset_s = self._active_start_sample / float(SAMPLE_RATE)
-        before_len = len(self._committed_words)
+        with self._live_lock:
+            start_sample = self._active_start_sample
+        audio_slice, actual_end = self._recorder.get_audio_slice(start_sample, end_sample)
+        offset_s = start_sample / float(SAMPLE_RATE)
+        prompt = self._recent_prompt()
+        words: list[WordSpan] = []
         if audio_slice.size >= int(SAMPLE_RATE * 0.15):
             words = self._engine.transcribe_segment(
                 audio_slice,
                 time_offset_s=offset_s,
-                initial_prompt=self._recent_prompt(),
+                initial_prompt=prompt,
                 fast_partial=False,
             )
-            if self._committed_words and words and offset_s < self._committed_words[-1].end_s:
-                self._committed_words = stitch_overlapping_words(self._committed_words, words, offset_s)
+        with self._live_lock:
+            if words:
+                if self._committed_words and offset_s < self._committed_words[-1].end_s:
+                    self._committed_words = stitch_overlapping_words(self._committed_words, words, offset_s)
+                else:
+                    self._committed_words.extend(words)
+            if overlap_tail and actual_end > int(SAMPLE_RATE * self.CHUNK_OVERLAP_S):
+                self._active_start_sample = max(
+                    self._active_start_sample, actual_end - int(SAMPLE_RATE * self.CHUNK_OVERLAP_S)
+                )
+                self._speech_detected_in_active = True
+                self._last_speech_ts = time.monotonic()
             else:
-                self._committed_words.extend(words)
-        if overlap_tail and actual_end > int(SAMPLE_RATE * self.CHUNK_OVERLAP_S):
-            self._active_start_sample = max(
-                self._active_start_sample, actual_end - int(SAMPLE_RATE * self.CHUNK_OVERLAP_S)
-            )
-            self._speech_detected_in_active = True
-            self._last_speech_ts = time.monotonic()
-        else:
-            self._active_start_sample = actual_end
-            self._speech_detected_in_active = False
-        self._active_has_words = False
+                self._active_start_sample = actual_end
+                self._speech_detected_in_active = False
+            self._active_has_words = False
         self._emit_preview([])
-        if len(self._committed_words) > before_len and self._on_committed_words is not None:
-            newly_added = self._committed_words[before_len:]
-            try:
-                self._on_committed_words(newly_added)
-            except Exception:
-                pass
 
     def _loop(self) -> None:
+        last_partial_infer_s = 0.0
         while not self._stop_event.is_set():
-            time.sleep(0.08)
+            self._stop_event.wait(0.08)
             if self._stop_event.is_set():
                 break
 
             now = time.monotonic()
             rms = self._recorder.get_recent_rms(int(SAMPLE_RATE * 0.16))
-            if rms >= self.SILENCE_RMS_THRESHOLD:
-                self._speech_detected_in_active = True
-                self._last_speech_ts = now
+            with self._live_lock:
+                if rms >= self.SILENCE_RMS_THRESHOLD:
+                    self._speech_detected_in_active = True
+                    self._last_speech_ts = now
 
-            if not getattr(self._engine, "is_loaded", True):
-                # Keep sample 0 intact while cold ASR load warms in background so zero speech is dropped.
-                self._last_partial_ts = 0.0
-                continue
+                if not getattr(self._engine, "is_loaded", True):
+                    # Keep sample 0 intact while cold ASR load warms in background so zero speech is dropped.
+                    self._last_partial_ts = 0.0
+                    continue
 
-            total = self._recorder.total_samples
-            active_samples = total - self._active_start_sample
-            active_s = active_samples / float(SAMPLE_RATE)
-            silence_s = now - self._last_speech_ts
-            live_on = self.is_live_preview_enabled()
+                total = self._recorder.total_samples
+                active_start = self._active_start_sample
+                active_samples = total - active_start
+                active_s = active_samples / float(SAMPLE_RATE)
+                silence_s = now - self._last_speech_ts
+                live_on = self._live_preview_enabled
+                speech_active = self._speech_detected_in_active
+                has_committed = bool(self._committed_words)
+                last_partial_ts = self._last_partial_ts
 
             if not live_on:
                 if hasattr(self._engine, "transcribe_full_audio"):
                     continue
-                if self._speech_detected_in_active and active_s >= self.MAX_ACTIVE_CHUNK_S:
+                if speech_active and active_s >= self.MAX_ACTIVE_CHUNK_S:
                     if self._stop_event.is_set():
                         break
                     self._commit_slice(total, overlap_tail=True)
                 continue
 
-            if not self._speech_detected_in_active:
+            if not speech_active:
                 # Trim leading dead silence only once live transcription is actively catching up.
                 keep_samples = int(SAMPLE_RATE * 0.4)
-                if active_samples > keep_samples and self._committed_words:
-                    self._active_start_sample = total - keep_samples
+                if active_samples > keep_samples and has_committed:
+                    with self._live_lock:
+                        self._active_start_sample = max(self._active_start_sample, total - keep_samples)
                 continue
 
             if active_s >= self.MAX_ACTIVE_CHUNK_S:
                 if self._stop_event.is_set():
                     break
                 self._commit_slice(total, overlap_tail=True)
-                self._last_partial_ts = time.monotonic()
+                with self._live_lock:
+                    self._last_partial_ts = time.monotonic()
                 continue
 
             if silence_s >= self.SEAL_AFTER_SILENCE_S and active_s >= 0.45:
                 if self._stop_event.is_set():
                     break
                 self._commit_slice(total, overlap_tail=False)
-                self._last_partial_ts = time.monotonic()
+                with self._live_lock:
+                    self._last_partial_ts = time.monotonic()
                 continue
 
-            if (now - self._last_partial_ts) >= self.PARTIAL_INTERVAL_S and active_s >= 0.45:
+            effective_interval = max(self.PARTIAL_INTERVAL_S, last_partial_infer_s * 2.0)
+            if (now - last_partial_ts) >= effective_interval and active_s >= 0.45:
                 if self._stop_event.is_set():
                     break
-                self._last_partial_ts = now
-                audio_slice, _ = self._recorder.get_audio_slice(self._active_start_sample, total)
-                offset_s = self._active_start_sample / float(SAMPLE_RATE)
+                with self._live_lock:
+                    self._last_partial_ts = now
+                    slice_start = self._active_start_sample
+                audio_slice, _ = self._recorder.get_audio_slice(slice_start, total)
+                offset_s = slice_start / float(SAMPLE_RATE)
+                t_inf = time.monotonic()
                 partial_words = self._engine.transcribe_segment(
                     audio_slice,
                     time_offset_s=offset_s,
                     initial_prompt=self._recent_prompt(),
                     fast_partial=True,
                 )
-                if partial_words:
-                    self._active_has_words = True
-                elif not self._active_has_words and active_s > 3.5 and self._committed_words:
-                    self._active_start_sample = max(
-                        self._active_start_sample, total - int(SAMPLE_RATE * 1.2)
-                    )
+                last_partial_infer_s = time.monotonic() - t_inf
+                with self._live_lock:
+                    if partial_words:
+                        self._active_has_words = True
+                    elif not self._active_has_words and active_s > 3.5 and self._committed_words:
+                        self._active_start_sample = max(
+                            self._active_start_sample, total - int(SAMPLE_RATE * 1.2)
+                        )
                 self._emit_preview(partial_words)
 
     def finalize(self) -> tuple[str, list[WordSpan], float]:
@@ -1145,30 +1094,39 @@ class StreamingSession:
         if duration_s >= 0.12 and not getattr(self._engine, "is_loaded", True):
             self._engine.load()
 
-        if hasattr(self._engine, "transcribe_full_audio") and duration_s >= 0.12:
-            final_words = self._engine.transcribe_full_audio(full_audio)
-            raw_text = words_to_plain_text(final_words)
-            return raw_text, final_words, duration_s
+        with self._live_lock:
+            active_start = self._active_start_sample
+            committed_snapshot = list(self._committed_words)
 
-        if total_samples > self._active_start_sample:
-            tail = full_audio[self._active_start_sample:total_samples]
+        if hasattr(self._engine, "transcribe_full_audio") and duration_s >= 0.12:
+            if (
+                duration_s <= 65.0
+                or not committed_snapshot
+                or (total_samples - active_start) > int(SAMPLE_RATE * 65.0)
+            ):
+                final_words = self._engine.transcribe_full_audio(full_audio)
+                raw_text = words_to_plain_text(final_words)
+                return raw_text, final_words, duration_s
+
+        if total_samples > active_start:
+            tail = full_audio[active_start:total_samples]
             if tail.size >= int(SAMPLE_RATE * 0.12):
-                offset_s = self._active_start_sample / float(SAMPLE_RATE)
+                offset_s = active_start / float(SAMPLE_RATE)
                 tail_words = self._engine.transcribe_segment(
                     tail,
                     time_offset_s=offset_s,
-                    initial_prompt=self._recent_prompt(),
+                    initial_prompt=" ".join(w.text for w in committed_snapshot[-32:]) if committed_snapshot else None,
                     fast_partial=False,
                 )
-                if self._committed_words and offset_s < self._committed_words[-1].end_s:
-                    self._committed_words = stitch_overlapping_words(
-                        self._committed_words, tail_words, offset_s
+                if committed_snapshot and offset_s < committed_snapshot[-1].end_s:
+                    committed_snapshot = stitch_overlapping_words(
+                        committed_snapshot, tail_words, offset_s
                     )
                 else:
-                    self._committed_words.extend(tail_words)
+                    committed_snapshot.extend(tail_words)
 
-        raw_text = words_to_plain_text(self._committed_words)
-        return raw_text, list(self._committed_words), duration_s
+        raw_text = words_to_plain_text(committed_snapshot)
+        return raw_text, committed_snapshot, duration_s
 
     def cancel(self) -> None:
         """Stop recording and worker thread immediately without loading or running ASR."""
