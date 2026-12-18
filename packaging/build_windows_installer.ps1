@@ -93,8 +93,8 @@ try {
     }
 
     $pipeOut = Invoke-FrozenExe -ExePath $MainExe -ArgString "--test-pipeline"
-    if ($pipeOut -notmatch "Loaded large-v3-turbo on cuda") {
-        throw "Frozen --test-pipeline did not run large-v3-turbo on cuda."
+    if ($pipeOut -notmatch "Loaded nemo-parakeet-tdt-0\.6b-v2 on cpu|Loaded large-v3-turbo on cuda") {
+        throw "Frozen --test-pipeline did not load the default speech engine cleanly."
     }
     if ($pipeOut -notmatch "Pipeline test finished cleanly\.") {
         throw "Frozen --test-pipeline did not finish cleanly."
