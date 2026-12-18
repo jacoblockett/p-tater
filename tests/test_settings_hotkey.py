@@ -52,7 +52,6 @@ def test_hotkey_capture_input_single_key_and_ordered_chord_rules():
 
 def test_settings_hides_double_tap_window_outside_double_tap_mode_while_preserving_value(tmp_path):
     app = QApplication.instance() or QApplication([])
-    del app
 
     cfg = AppConfig(hotkey_mode="double_tap", hotkey_key="rctrl", double_tap_ms=420)
     dlg = SettingsDialog(cfg, tmp_path)

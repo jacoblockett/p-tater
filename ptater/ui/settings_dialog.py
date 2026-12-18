@@ -566,6 +566,7 @@ class _SectionCard(QFrame):
     def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsCard")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._row_count = 0
         self._entries: dict[QWidget, tuple[QWidget, QWidget | None, QLabel, QLabel | None]] = {}
 
@@ -575,6 +576,7 @@ class _SectionCard(QFrame):
 
         head = QLabel(title.upper(), self)
         head.setFont(_clean_font(8.0, QFont.Weight.Bold))
+        head.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         head.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none; padding-bottom: 8px;")
         outer.addWidget(head)
 
@@ -628,6 +630,7 @@ class _SectionCard(QFrame):
         row.setVisible(visible)
         if line is not None:
             line.setVisible(visible)
+        self.updateGeometry()
 
     def set_row_text(self, control: QWidget, title: str, hint: str | None = None) -> None:
         entry = self._entries.get(control)
