@@ -627,6 +627,7 @@ class _SectionCard(QFrame):
         if entry is None:
             return
         row, line, _lbl, _sub = entry
+        control.setVisible(visible)
         row.setVisible(visible)
         if line is not None:
             line.setVisible(visible)
