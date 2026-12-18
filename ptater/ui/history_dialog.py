@@ -22,20 +22,18 @@ from PySide6.QtWidgets import (
 
 from ptater.storage import HistoryStore, TranscriptEntry
 from ptater.targeting import write_clipboard_text
-from ptater.ui.overlay import (
-    BG_ELEVATED,
+from ptater.ui.theme import (
     BG_HOVER,
     BG_SURFACE,
-    BORDER_MAIN,
+    CARD_BG as _CARD_BG,
+    CARD_BORDER as _CARD_BORDER,
+    SCROLLBAR_QSS,
     TEXT_MUTED,
     TEXT_PRIMARY,
-    _clean_font,
     _HairlineDivider,
     _VectorPillButton,
+    _clean_font,
 )
-
-_CARD_BG = "#111111"
-_CARD_BORDER = "#222222"
 
 
 class HistoryDialog(QDialog):
@@ -103,21 +101,7 @@ class HistoryDialog(QDialog):
                 background: transparent;
                 width: 10px;
             }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: 6px;
-                margin: 4px 0px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: rgba(213, 213, 213, 45);
-                border-radius: 3px;
-                min-height: 24px;
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background: transparent;
-                height: 0px;
-            }}
+            {SCROLLBAR_QSS}
             """
         )
 
@@ -213,7 +197,7 @@ class HistoryDialog(QDialog):
         rwl = QVBoxLayout(raw_card)
         rwl.setContentsMargins(14, 10, 14, 12)
         rwl.setSpacing(6)
-        raw_head = QLabel("RAW WHISPER TRANSCRIPT", raw_card)
+        raw_head = QLabel("RAW SPEECH TRANSCRIPT", raw_card)
         raw_head.setFont(_clean_font(8.0, QFont.Weight.Bold))
         raw_head.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
         rwl.addWidget(raw_head)
@@ -292,8 +276,21 @@ class HistoryDialog(QDialog):
             f"Time: {entry.created_at}  |  Duration: {entry.duration_s:.1f}s  |  Mode: {entry.mode}  |  Target: {entry.target_label}"
         )
         if entry.guardrail_notes:
-            self._guardrail_label.setText(f"Guardrail Active: {entry.guardrail_notes}")
-            self._guardrail_label.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600; background: transparent; border: none;")
+            parts = [p.strip() for p in entry.guardrail_notes.split(";") if p.strip()]
+            interventions = [
+                p
+                for p in parts
+                if p in ("s1_guardrail_fallback", "s1_error_fallback", "s1_spacy_fallback")
+                or p.startswith("patch_rejected:")
+            ]
+            if interventions:
+                self._guardrail_label.setText(f"Guardrail Fallback: {'; '.join(parts)}")
+                self._guardrail_label.setStyleSheet(
+                    f"color: {TEXT_PRIMARY}; font-weight: 600; background: transparent; border: none;"
+                )
+            else:
+                self._guardrail_label.setText(f"Pipeline: {'; '.join(parts)}")
+                self._guardrail_label.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
         else:
             self._guardrail_label.setText("Guardrail: Clean pass (no rewrite detected)")
             self._guardrail_label.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
