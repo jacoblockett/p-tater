@@ -60,7 +60,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 PYTHON_BIN=""
-for cand in python3.12 python3.11 python3; do
+for cand in python3.12 python3.11 python3.10 python3; do
     if command -v "$cand" >/dev/null 2>&1; then
         if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>/dev/null; then
             PYTHON_BIN="$(command -v "$cand")"
@@ -108,18 +108,26 @@ fi
 
 echo "Installing P-Tater into $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
-rm -rf "$INSTALL_DIR/ptater" "$INSTALL_DIR/assets"
-cp -R "$REPO_ROOT/ptater" "$INSTALL_DIR/ptater"
-cp -R "$REPO_ROOT/assets" "$INSTALL_DIR/assets"
-cp "$REPO_ROOT/pyproject.toml" "$INSTALL_DIR/pyproject.toml"
-cp "$REPO_ROOT/README.md" "$INSTALL_DIR/README.md"
+REAL_INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+REAL_REPO_ROOT="$(cd "$REPO_ROOT" && pwd -P)"
+
+if [[ "$REAL_INSTALL_DIR" != "$REAL_REPO_ROOT" ]]; then
+    rm -rf "$INSTALL_DIR/ptater" "$INSTALL_DIR/assets"
+    cp -R "$REPO_ROOT/ptater" "$INSTALL_DIR/ptater"
+    cp -R "$REPO_ROOT/assets" "$INSTALL_DIR/assets"
+    cp "$REPO_ROOT/pyproject.toml" "$INSTALL_DIR/pyproject.toml"
+    cp "$REPO_ROOT/README.md" "$INSTALL_DIR/README.md"
+fi
 cp "$REPO_ROOT/scripts/uninstall_linux.sh" "$INSTALL_DIR/uninstall.sh"
 chmod +x "$INSTALL_DIR/uninstall.sh"
 
 VENV_DIR="$INSTALL_DIR/.venv"
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     echo "Creating virtual environment in $VENV_DIR..."
-    "$PYTHON_BIN" -m venv "$VENV_DIR"
+    if ! "$PYTHON_BIN" -m venv "$VENV_DIR"; then
+        echo "Error: failed to create virtual environment. Ensure python3-venv is installed (for example: sudo apt install python3-venv)." >&2
+        exit 1
+    fi
 fi
 
 VENV_PY="$VENV_DIR/bin/python"
@@ -136,7 +144,7 @@ fi
 
 (
     cd "$INSTALL_DIR"
-    "$VENV_PY" -m pip install .
+    "$VENV_PY" -m pip install -e .
 )
 
 echo "Installing spaCy English language model..."
@@ -154,6 +162,11 @@ LAUNCHER_PATH="$BIN_DIR/p-tater"
 cat > "$LAUNCHER_PATH" <<EOF
 #!/usr/bin/env bash
 export PYTHONNOUSERSITE=1
+for _cuda_dir in "$VENV_DIR"/lib/python*/site-packages/nvidia/*/lib "$VENV_DIR"/lib/python*/site-packages/torch/lib; do
+    if [[ -d "\$_cuda_dir" ]]; then
+        export LD_LIBRARY_PATH="\$_cuda_dir\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+    fi
+done
 cd "$INSTALL_DIR"
 exec "$VENV_PY" -m ptater "\$@"
 EOF
@@ -164,12 +177,18 @@ APPS_DIR="$XDG_DATA_DIR/applications"
 mkdir -p "$ICON_DEST_DIR" "$APPS_DIR"
 cp "$INSTALL_DIR/assets/potato.png" "$ICON_DEST_DIR/p-tater.png"
 
+if [[ "$LAUNCHER_PATH" == *" "* ]]; then
+    DESKTOP_EXEC="\"$LAUNCHER_PATH\""
+else
+    DESKTOP_EXEC="$LAUNCHER_PATH"
+fi
+
 cat > "$APPS_DIR/p-tater.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=P-Tater
 Comment=Local system tray voice dictation
-Exec=$LAUNCHER_PATH
+Exec=$DESKTOP_EXEC
 Icon=p-tater
 Terminal=false
 Categories=AudioVideo;Utility;
@@ -184,8 +203,12 @@ if [[ "$SETUP_UDEV" -eq 1 ]]; then
     echo "Configuring global hotkey permissions (sudo required)..."
     sudo usermod -aG input "$USER"
     echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/80-uinput.rules >/dev/null
+    sudo modprobe uinput || true
     sudo udevadm control --reload-rules
     sudo udevadm trigger /dev/uinput || true
+    if [[ "$SESSION_TYPE" == "wayland" ]] && command -v ydotool >/dev/null 2>&1; then
+        systemctl --user enable --now ydotool >/dev/null 2>&1 || true
+    fi
     echo "Permissions configured. Log out and back in for group membership to take effect."
 else
     if ! id -nG "$USER" | tr ' ' '\n' | grep -qx "input"; then
@@ -195,6 +218,18 @@ else
         echo "  echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"' | sudo tee /etc/udev/rules.d/80-uinput.rules"
         echo "Then log out and back in."
     fi
+fi
+
+if [[ "$SESSION_TYPE" == "wayland" ]] && command -v ydotool >/dev/null 2>&1; then
+    if ! pgrep -x ydotoold >/dev/null 2>&1; then
+        echo ""
+        echo "Note: Wayland auto-paste uses ydotoold. Start it with: systemctl --user enable --now ydotool (or run ydotoold &)"
+    fi
+fi
+
+if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+    echo ""
+    echo "Warning: $BIN_DIR is not in your PATH. Add export PATH=\"$BIN_DIR:\$PATH\" to your shell profile."
 fi
 
 echo ""

@@ -86,26 +86,31 @@ Stop-PTaterProcesses
 
 New-Item -ItemType Directory -Path $ResolvedInstallDir -Force | Out-Null
 
+$ResolvedRepoRoot = [System.IO.Path]::GetFullPath($RepoRoot).TrimEnd('\')
+$SameDir = $ResolvedInstallDir.TrimEnd('\').Equals($ResolvedRepoRoot, [System.StringComparison]::OrdinalIgnoreCase)
+
 # Copy application source, assets, launcher sources, metadata, and uninstaller
-foreach ($dirName in @("ptater", "assets", "launcher")) {
-    $srcDir = Join-Path $RepoRoot $dirName
-    $dstDir = Join-Path $ResolvedInstallDir $dirName
-    if (Test-Path -LiteralPath $dstDir) {
-        Remove-Item -LiteralPath $dstDir -Recurse -Force
+if (-not $SameDir) {
+    foreach ($dirName in @("ptater", "assets", "launcher")) {
+        $srcDir = Join-Path $RepoRoot $dirName
+        $dstDir = Join-Path $ResolvedInstallDir $dirName
+        if (Test-Path -LiteralPath $dstDir) {
+            Remove-Item -LiteralPath $dstDir -Recurse -Force
+        }
+        Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
     }
-    Copy-Item -LiteralPath $srcDir -Destination $dstDir -Recurse -Force
-}
 
-foreach ($fileName in @("pyproject.toml", "README.md")) {
-    $srcFile = Join-Path $RepoRoot $fileName
-    if (Test-Path -LiteralPath $srcFile) {
-        Copy-Item -LiteralPath $srcFile -Destination (Join-Path $ResolvedInstallDir $fileName) -Force
+    foreach ($fileName in @("pyproject.toml", "README.md")) {
+        $srcFile = Join-Path $RepoRoot $fileName
+        if (Test-Path -LiteralPath $srcFile) {
+            Copy-Item -LiteralPath $srcFile -Destination (Join-Path $ResolvedInstallDir $fileName) -Force
+        }
     }
-}
 
-Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\uninstall_windows.ps1") -Destination (Join-Path $ResolvedInstallDir "uninstall.ps1") -Force
-if (Test-Path -LiteralPath (Join-Path $RepoRoot "uninstall.bat")) {
-    Copy-Item -LiteralPath (Join-Path $RepoRoot "uninstall.bat") -Destination (Join-Path $ResolvedInstallDir "uninstall.bat") -Force
+    Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\uninstall_windows.ps1") -Destination (Join-Path $ResolvedInstallDir "uninstall.ps1") -Force
+    if (Test-Path -LiteralPath (Join-Path $RepoRoot "uninstall.bat")) {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "uninstall.bat") -Destination (Join-Path $ResolvedInstallDir "uninstall.bat") -Force
+    }
 }
 
 # Copy or build native .exe launchers
@@ -117,11 +122,13 @@ if (-not ((Test-Path -LiteralPath $guiExeSrc) -and (Test-Path -LiteralPath $conE
         & (Join-Path $RepoRoot "scripts\build_launcher.ps1")
     }
 }
-if (Test-Path -LiteralPath $guiExeSrc) {
-    Copy-Item -LiteralPath $guiExeSrc -Destination (Join-Path $ResolvedInstallDir "P-Tater.exe") -Force
-}
-if (Test-Path -LiteralPath $conExeSrc) {
-    Copy-Item -LiteralPath $conExeSrc -Destination (Join-Path $ResolvedInstallDir "P-TaterConsole.exe") -Force
+if (-not $SameDir) {
+    if (Test-Path -LiteralPath $guiExeSrc) {
+        Copy-Item -LiteralPath $guiExeSrc -Destination (Join-Path $ResolvedInstallDir "P-Tater.exe") -Force
+    }
+    if (Test-Path -LiteralPath $conExeSrc) {
+        Copy-Item -LiteralPath $conExeSrc -Destination (Join-Path $ResolvedInstallDir "P-TaterConsole.exe") -Force
+    }
 }
 
 # Configure Python environment
@@ -166,7 +173,7 @@ else {
 
     Push-Location $ResolvedInstallDir
     try {
-        & $resolvedPython -m pip install .
+        & $resolvedPython -m pip install -e .
         if ($LASTEXITCODE -ne 0) { throw "P-Tater package installation failed." }
     }
     finally {
