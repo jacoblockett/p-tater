@@ -74,7 +74,12 @@ def apply_caret_spacing(text: str, char_before_caret: str, nlp=None) -> str:
     cleaned = text.strip()
     if not cleaned:
         return ""
-    if not char_before_caret or char_before_caret.isspace():
+    if (
+        not char_before_caret
+        or char_before_caret in "\u200b\u200c\u200d\ufeff"
+        or ord(char_before_caret[0]) < 32
+        or char_before_caret.isspace()
+    ):
         return cleaned
     if char_before_caret in ".,?!;:)]}\"'—…-":
         return " " + cleaned
