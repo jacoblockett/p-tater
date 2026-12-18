@@ -764,13 +764,13 @@ class _OrbWindow(QWidget):
         self._tip_anim = QVariantAnimation(self)
         self._tip_anim.valueChanged.connect(self._on_tip_anim_step)
 
-        self._cancel_btn = _VectorCircleButton("cancel", "Cancel Recording", self, size=24)
+        self._cancel_btn = _VectorCircleButton("cancel", "Cancel", self, size=24)
         self._cancel_btn.clicked.connect(self.cancel_requested.emit)
-        self._cancel_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Cancel Recording", 29.0, h))
+        self._cancel_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Cancel", 29.0, h))
 
-        self._stop_btn = _VectorCircleButton("stop", "Stop Recording", self, size=24)
+        self._stop_btn = _VectorCircleButton("stop", "Stop", self, size=24)
         self._stop_btn.clicked.connect(self.stop_requested.emit)
-        self._stop_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Stop Recording", 59.0, h))
+        self._stop_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Stop", 59.0, h))
 
         self._wire_timer = QTimer(self)
         self._wire_timer.setInterval(16)

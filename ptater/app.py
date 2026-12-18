@@ -525,9 +525,12 @@ class PTaterApp(QObject):
             self._settings_dialog.activateWindow()
             return
         dlg = SettingsDialog(self._config, self._project_root, icon_path=self._app_icon_path)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         dlg.config_saved.connect(self._on_config_saved)
         self._settings_dialog = dlg
-        dlg.exec()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _on_config_saved(self, new_cfg: AppConfig) -> None:
         self._config = new_cfg
