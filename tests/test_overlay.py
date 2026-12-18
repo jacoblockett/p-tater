@@ -425,3 +425,107 @@ def test_live_toggle_reveal_swirl_and_cancel_cleanup():
         assert not ov._orb.isVisible()
     finally:
         ov.close()
+
+
+def test_orb_silent_tick_skips_redundant_repaints_while_advancing_phase(monkeypatch):
+    _qt_app()
+    icon_path = Path(__file__).resolve().parent.parent / "assets" / "potato.png"
+    ov = FloatingOverlay(icon_path=icon_path)
+    try:
+        orb = ov._orb
+        orb.start_active()
+        orb._wire_timer.stop()
+
+        updates = 0
+        orig_update = type(orb).update
+
+        def counted_update():
+            nonlocal updates
+            updates += 1
+            orig_update(orb)
+
+        monkeypatch.setattr(orb, "update", counted_update)
+
+        spin0 = orb._spin_angle
+        orb._tick_wire()
+        assert updates == 1
+        assert orb._was_idle_flat is True
+        assert orb._spin_angle != spin0
+
+        spin1 = orb._spin_angle
+        orb._tick_wire()
+        assert updates == 1  # No redundant repaint while flat silent
+        assert orb._spin_angle != spin1
+
+        orb.set_rms(0.08)
+        orb._tick_wire()
+        assert updates == 2
+        assert orb._was_idle_flat is False
+    finally:
+        ov.close()
+
+
+def test_stream_incremental_drawer_append_and_ticker_bounds():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        stream = ov._stream
+        stream.update_live_transcript("Hello world", "Hello world")
+        assert stream._raw_drawer.toPlainText() == "Hello world"
+
+        # Highlight "world" before incremental append arrives
+        cur = stream._raw_drawer.textCursor()
+        cur.setPosition(6)
+        cur.setPosition(11, cur.MoveMode.KeepAnchor)
+        stream._raw_drawer.setTextCursor(cur)
+
+        long_suffix = " " + " ".join(f"word{i}" for i in range(60))
+        full = "Hello world" + long_suffix
+        stream.update_live_transcript(full, full)
+        app.processEvents()
+
+        assert stream._raw_drawer.toPlainText() == full
+        assert stream._raw_drawer.textCursor().selectedText() == "world"
+        assert len(stream._ticker._text) <= 230
+        assert stream._ticker._text.startswith("...")
+    finally:
+        ov.close()
+
+
+def test_resolve_monitor_available_geometry_non_win32_uses_logical_geometry(monkeypatch):
+    from types import SimpleNamespace
+    from PySide6.QtCore import QRect
+
+    _qt_app()
+    monkeypatch.setattr("ptater.ui.overlay.os.name", "posix")
+    s1 = SimpleNamespace(
+        geometry=lambda: QRect(0, 0, 1920, 1080),
+        availableGeometry=lambda: QRect(0, 32, 1920, 1048),
+        devicePixelRatio=lambda: 2.0,
+    )
+    s2 = SimpleNamespace(
+        geometry=lambda: QRect(1920, 0, 1920, 1080),
+        availableGeometry=lambda: QRect(1920, 32, 1920, 1048),
+        devicePixelRatio=lambda: 2.0,
+    )
+    monkeypatch.setattr("ptater.ui.overlay.QGuiApplication.screens", staticmethod(lambda: [s1, s2]))
+    assert resolve_monitor_available_geometry((1925, 40, 3840, 1080)) == QRect(1920, 32, 1920, 1048)
+
+
+def test_stream_set_focusable_preserves_visibility():
+    app = _qt_app()
+    ov = FloatingOverlay(icon_path=None)
+    try:
+        ov.show_listening(live_visible=True)
+        app.processEvents()
+        stream = ov._stream
+        assert stream.isVisible()
+        stream._set_focusable(True)
+        app.processEvents()
+        assert stream.isVisible()
+        stream._set_focusable(False)
+        app.processEvents()
+        assert stream.isVisible()
+    finally:
+        ov.close()

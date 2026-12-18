@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import ctypes
 import math
 import os
 from pathlib import Path
 from typing import Callable
-
-if os.name == "nt":
-    from ctypes import wintypes
-
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -20,7 +15,6 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QRect,
     QRectF,
-    QSize,
     Qt,
     QTimer,
     QVariantAnimation,
@@ -52,31 +46,26 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# Unified neutral monochrome palette shared across the entire overlay
-BG_SURFACE = "#0A0A0A"
-BG_ELEVATED = "#141414"
-BG_HOVER = "#1E1E1E"
-BG_PRESSED = "#282828"
-BORDER_MAIN = "#262626"
-BORDER_HOVER = "#3D3D3D"
-DIVIDER_COLOR = "#1F1F1F"
-TEXT_PRIMARY = "#D5D5D5"
-TEXT_MUTED = "#7A7A7A"
-
-
-def _clean_font(pt: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-    """Return a clean UI sans-serif font configured with grayscale antialiasing."""
-    if os.name == "nt":
-        font = QFont("Segoe UI")
-    else:
-        font = QFont("Inter")
-        font.setStyleHint(QFont.StyleHint.SansSerif)
-    font.setPointSizeF(pt)
-    font.setWeight(weight)
-    font.setStyleStrategy(
-        QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias
-    )
-    return font
+from ptater import win32_api
+from ptater.ui.theme import (  # noqa: F401
+    BG_ELEVATED,
+    BG_HOVER,
+    BG_PRESSED,
+    BG_SURFACE,
+    BORDER_HOVER,
+    BORDER_MAIN,
+    DIVIDER_COLOR,
+    SCROLLBAR_QSS,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    _HairlineDivider,
+    _InsetWell,
+    _VectorCircleButton,
+    _VectorPillButton,
+    _VectorTargetButton,
+    _clean_font,
+    paint_drop_shadow,
+)
 
 
 def compute_wire_gain(
@@ -316,46 +305,7 @@ def _apply_win32_no_activate(widget: QWidget, focusable: bool) -> None:
     if os.name != "nt":
         return
     try:
-        hwnd = int(widget.winId())
-        GWL_EXSTYLE = -20
-        WS_EX_NOACTIVATE = 0x08000000
-        WS_EX_TOOLWINDOW = 0x00000080
-        SWP_NOMOVE = 0x0002
-        SWP_NOSIZE = 0x0001
-        SWP_NOZORDER = 0x0004
-        SWP_NOACTIVATE = 0x0010
-        SWP_FRAMECHANGED = 0x0020
-        user32 = ctypes.windll.user32
-        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND,
-            wintypes.HWND,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            wintypes.UINT,
-        ]
-        user32.SetWindowPos.restype = wintypes.BOOL
-        style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-        if focusable:
-            new_style = (style & ~WS_EX_NOACTIVATE) | WS_EX_TOOLWINDOW
-        else:
-            new_style = style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        if new_style != style:
-            user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style)
-            user32.SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
+        win32_api.apply_no_activate(int(widget.winId()), focusable)
     except Exception:
         pass
 
@@ -369,7 +319,7 @@ def compute_orb_center_for_rect(avail_x: int, avail_y: int, avail_w: int, avail_
 def resolve_monitor_available_geometry(
     monitor_phys_rect: tuple[int, int, int, int] | None,
 ) -> QRect:
-    """Match Win32 physical monitor rect accurately to Qt logical availableGeometry."""
+    """Match platform monitor rect accurately to Qt logical availableGeometry."""
     screens = QGuiApplication.screens()
     if monitor_phys_rect is not None and screens:
         m_left, m_top, m_right, m_bottom = monitor_phys_rect
@@ -380,7 +330,7 @@ def resolve_monitor_available_geometry(
         cx = (m_left + m_right) / 2.0
         cy = (m_top + m_bottom) / 2.0
         for scr in screens:
-            dpr = scr.devicePixelRatio() or 1.0
+            dpr = (scr.devicePixelRatio() or 1.0) if os.name == "nt" else 1.0
             g = scr.geometry()
             if (
                 g.x() <= cx <= g.x() + g.width() * dpr
@@ -389,463 +339,6 @@ def resolve_monitor_available_geometry(
                 return scr.availableGeometry()
     primary = QGuiApplication.primaryScreen()
     return primary.availableGeometry() if primary is not None else QRect(0, 0, 1920, 1040)
-
-
-class _VectorCircleButton(QWidget):
-    """Pure QPainter circular button emitting clean hover signals for embedded UI tooltips."""
-
-    clicked = Signal()
-    hover_changed = Signal(bool)
-
-    def __init__(self, kind: str, tooltip: str, parent: QWidget, size: int = 24) -> None:
-        super().__init__(parent)
-        self._kind = kind
-        self.tooltip_text = tooltip
-        self._live_visible = True
-        self._opacity = 1.0 if kind == "collapse" else 0.0
-        self._hovered = False
-        self._pressed = False
-        self.setFixedSize(size, size)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-    def set_active_state(self, visible: bool) -> None:
-        self._live_visible = bool(visible)
-        self.tooltip_text = "Hide Live Text" if self._live_visible else "Show Live Text"
-        self.update()
-
-    def set_progress(self, progress: float) -> None:
-        self._opacity = max(0.0, min(1.0, float(progress)))
-        self.setVisible(self._opacity > 0.03)
-        self.update()
-
-    def enterEvent(self, event) -> None:
-        super().enterEvent(event)
-        self._hovered = True
-        self.hover_changed.emit(True)
-        self.update()
-
-    def leaveEvent(self, event) -> None:
-        super().leaveEvent(event)
-        self._hovered = False
-        self._pressed = False
-        self.hover_changed.emit(False)
-        self.update()
-
-    def hideEvent(self, event) -> None:
-        if self._hovered or self._pressed:
-            self._hovered = False
-            self._pressed = False
-            self.hover_changed.emit(False)
-        super().hideEvent(event)
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-            self.hover_changed.emit(False)
-            self.update()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        was_pressed = self._pressed
-        self._pressed = False
-        self.update()
-        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def _paint_shape(self, p: QPainter, w: float, h: float) -> None:
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        cx = w / 2.0
-        cy = h / 2.0
-        circle = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-
-        if self._kind == "stop":
-            fill = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(fill)
-            p.drawEllipse(circle)
-            p.setBrush(QColor(BG_SURFACE))
-            sq = 7.6
-            p.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 1.6, 1.6)
-        elif self._kind == "cancel":
-            if self._pressed:
-                fill = QColor("#4A1B20")
-                ring = QColor("#FF8C96")
-                fg = QColor("#FFA4AC")
-            elif self._hovered:
-                fill = QColor("#3A161A")
-                ring = QColor("#D9535F")
-                fg = QColor("#FF8A93")
-            else:
-                fill = QColor(BG_SURFACE)
-                ring = QColor(BORDER_MAIN)
-                fg = QColor(TEXT_PRIMARY)
-            p.setPen(QPen(ring, 1.0))
-            p.setBrush(fill)
-            p.drawEllipse(circle)
-            pen = QPen(fg, 1.65)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(pen)
-            d = 3.5
-            p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
-            p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
-        elif self._kind == "live_toggle":
-            if self._pressed:
-                fill = QColor(BG_PRESSED)
-                ring = QColor(BORDER_HOVER)
-            elif self._hovered:
-                fill = QColor(BG_HOVER)
-                ring = QColor(BORDER_HOVER)
-            else:
-                fill = QColor(BG_SURFACE)
-                ring = QColor(BORDER_MAIN)
-            p.setPen(QPen(ring, 1.0))
-            p.setBrush(fill)
-            p.drawEllipse(circle)
-
-            fg = QColor(TEXT_PRIMARY) if (self._live_visible or self._hovered) else QColor(TEXT_MUTED)
-            bar_pen = QPen(fg, 1.5)
-            bar_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            p.setPen(bar_pen)
-            p.drawLine(QPointF(cx - 4.4, cy - 3.0), QPointF(cx + 4.4, cy - 3.0))
-            p.drawLine(QPointF(cx - 4.4, cy), QPointF(cx + 4.4, cy))
-            p.drawLine(QPointF(cx - 4.4, cy + 3.0), QPointF(cx + 1.6, cy + 3.0))
-
-            if not self._live_visible:
-                halo_pen = QPen(fill, 3.0)
-                halo_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                p.setPen(halo_pen)
-                p.drawLine(QPointF(cx - 4.8, cy + 4.8), QPointF(cx + 4.8, cy - 4.8))
-
-                slash_pen = QPen(QColor(TEXT_PRIMARY), 1.5)
-                slash_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                p.setPen(slash_pen)
-                p.drawLine(QPointF(cx - 4.8, cy + 4.8), QPointF(cx + 4.8, cy - 4.8))
-        else:
-            if self._pressed:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(BG_PRESSED))
-                p.drawEllipse(circle)
-            elif self._hovered:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(BG_HOVER))
-                p.drawEllipse(circle)
-            fg = QColor(TEXT_PRIMARY) if (self._hovered or self._pressed) else QColor(TEXT_MUTED)
-            pen = QPen(fg, 1.65)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            p.setPen(pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            path = QPainterPath()
-            path.moveTo(cx - 4.0, cy + 1.8)
-            path.lineTo(cx, cy - 2.2)
-            path.lineTo(cx + 4.0, cy + 1.8)
-            p.drawPath(path)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        if self._opacity <= 0.01:
-            return
-        w = float(self.width())
-        h = float(self.height())
-        if self._opacity >= 0.99:
-            painter = QPainter(self)
-            self._paint_shape(painter, w, h)
-            return
-
-        dpr = self.devicePixelRatioF() or 1.0
-        buf = QImage(
-            max(1, int(round(w * dpr))),
-            max(1, int(round(h * dpr))),
-            QImage.Format.Format_ARGB32_Premultiplied,
-        )
-        buf.setDevicePixelRatio(dpr)
-        buf.fill(Qt.GlobalColor.transparent)
-        bp = QPainter(buf)
-        self._paint_shape(bp, w, h)
-        bp.end()
-
-        painter = QPainter(self)
-        painter.setOpacity(self._opacity)
-        painter.drawImage(0, 0, buf)
-
-
-class _VectorPillButton(QWidget):
-    """Crisp custom-painted monochrome pill button with grayscale-antialiased text."""
-
-    clicked = Signal()
-
-    def __init__(
-        self,
-        text: str,
-        *,
-        primary: bool = False,
-        height: int = 24,
-        font_pt: float = 9.0,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._text = text
-        self._primary = primary
-        self._height = height
-        self._font = _clean_font(font_pt, QFont.Weight.DemiBold)
-        self._hovered = False
-        self._pressed = False
-        self._base_text = text
-
-        self._flash_timer = QTimer(self)
-        self._flash_timer.setSingleShot(True)
-        self._flash_timer.timeout.connect(self._restore_label)
-
-        self.setFixedHeight(height)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._update_width()
-
-    def setText(self, text: str) -> None:
-        self._flash_timer.stop()
-        self._base_text = text
-        self._text = text
-        self._update_width()
-        self.update()
-
-    def flash_label(self, temp_text: str, duration_ms: int = 1100) -> None:
-        self._flash_timer.stop()
-        self._text = temp_text
-        self._update_width()
-        self.update()
-        self._flash_timer.start(duration_ms)
-
-    def _restore_label(self) -> None:
-        self._text = self._base_text
-        self._update_width()
-        self.update()
-
-    def _update_width(self) -> None:
-        fm = QFontMetrics(self._font)
-        pad_x = 24 if self._primary else 20
-        self.setFixedWidth(max(52, fm.horizontalAdvance(self._text) + pad_x))
-
-    def sizeHint(self) -> QSize:
-        fm = QFontMetrics(self._font)
-        pad_x = 24 if self._primary else 20
-        return QSize(max(52, fm.horizontalAdvance(self._text) + pad_x), self._height)
-
-    def enterEvent(self, event) -> None:
-        super().enterEvent(event)
-        self._hovered = True
-        self.update()
-
-    def leaveEvent(self, event) -> None:
-        super().leaveEvent(event)
-        self._hovered = False
-        self._pressed = False
-        self.update()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-            self.update()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        was_pressed = self._pressed
-        self._pressed = False
-        self.update()
-        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-
-        rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
-        radius = rect.height() / 2.0
-
-        if self._primary:
-            bg = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
-            fg = QColor(BG_SURFACE)
-            painter.setPen(Qt.PenStyle.NoPen)
-        else:
-            if self._pressed:
-                bg = QColor(BG_PRESSED)
-                border = QColor(BORDER_HOVER)
-            elif self._hovered:
-                bg = QColor(BG_HOVER)
-                border = QColor(BORDER_HOVER)
-            else:
-                bg = QColor(BG_ELEVATED)
-                border = QColor(BORDER_MAIN)
-            fg = QColor(TEXT_PRIMARY)
-            painter.setPen(QPen(border, 1.0))
-
-        painter.setBrush(bg)
-        painter.drawRoundedRect(rect, radius, radius)
-
-        painter.setFont(self._font)
-        painter.setPen(fg)
-        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
-
-
-class _VectorTargetButton(QWidget):
-    """Full-width monochrome target selector card wrapping window/input names cleanly without truncation."""
-
-    clicked = Signal()
-
-    def __init__(
-        self,
-        badge: str,
-        label: str = "",
-        *,
-        primary: bool = False,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self._badge = badge.upper()
-        self.target_label = label
-        self._primary = primary
-        self._hovered = False
-        self._pressed = False
-        self._badge_font = _clean_font(7.5, QFont.Weight.Bold)
-        self._label_font = _clean_font(9.0, QFont.Weight.DemiBold)
-        self.setFixedHeight(54)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-    def set_target(self, badge: str, label: str) -> None:
-        self._badge = badge.upper()
-        self.target_label = label
-        self.update()
-
-    def setText(self, text: str) -> None:
-        self.target_label = text
-        self.update()
-
-    def enterEvent(self, event) -> None:
-        super().enterEvent(event)
-        self._hovered = True
-        self.update()
-
-    def leaveEvent(self, event) -> None:
-        super().leaveEvent(event)
-        self._hovered = False
-        self._pressed = False
-        self.update()
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._pressed = True
-            self.update()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        was_pressed = self._pressed
-        self._pressed = False
-        self.update()
-        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-
-        rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
-        radius = 10.0
-
-        if self._primary:
-            bg = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
-            badge_fg = QColor("#4A4A4A")
-            label_fg = QColor(BG_SURFACE)
-            painter.setPen(Qt.PenStyle.NoPen)
-        else:
-            if self._pressed:
-                bg = QColor(BG_PRESSED)
-                border = QColor(BORDER_HOVER)
-            elif self._hovered:
-                bg = QColor(BG_HOVER)
-                border = QColor(BORDER_HOVER)
-            else:
-                bg = QColor(BG_ELEVATED)
-                border = QColor(BORDER_MAIN)
-            badge_fg = QColor(TEXT_MUTED)
-            label_fg = QColor(TEXT_PRIMARY)
-            painter.setPen(QPen(border, 1.0))
-
-        painter.setBrush(bg)
-        painter.drawRoundedRect(rect, radius, radius)
-
-        inner = rect.adjusted(12.0, 5.0, -12.0, -5.0)
-        badge_rect = QRectF(inner.left(), inner.top(), inner.width(), 12.0)
-        label_rect = QRectF(inner.left(), inner.top() + 13.0, inner.width(), max(14.0, inner.height() - 13.0))
-
-        painter.setFont(self._badge_font)
-        painter.setPen(badge_fg)
-        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._badge)
-
-        display_label = self.target_label
-        if len(display_label) > 120:
-            display_label = display_label[:117].rstrip() + "..."
-        painter.setFont(self._label_font)
-        painter.setPen(label_fg)
-        painter.drawText(
-            label_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
-            display_label,
-        )
-
-
-class _HairlineDivider(QWidget):
-    """Crisp 1px horizontal divider separating content from the footer row."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setFixedHeight(1)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        painter = QPainter(self)
-        painter.fillRect(0, 0, self.width(), 1, QColor(DIVIDER_COLOR))
-
-
-class _InsetWell(QWidget):
-    """Solid dark neutral container hosting borderless text without QSS border artifacts."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-
-    def paintEvent(self, event: QPaintEvent) -> None:
-        del event
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(BG_ELEVATED))
-        painter.drawRoundedRect(rect, 10.0, 10.0)
 
 
 def _lerp_color(a: QColor, b: QColor, t: float) -> QColor:
@@ -889,6 +382,7 @@ class _OrbWindow(QWidget):
         self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
 
         self._svg_renderer: QSvgRenderer | None = None
+        self._svg_pixmap_cache: dict[float, QPixmap] = {}
         self._pixmap: QPixmap | None = None
         if icon_path is not None:
             svg_candidate = icon_path.with_suffix(".svg")
@@ -902,7 +396,6 @@ class _OrbWindow(QWidget):
         self._normalizer = _WireLevelNormalizer()
         self._spec_norm = _SpectrumNormalizer(32)
         self._has_live_spectrum = False
-        self._rms_gain = 0.0
         self._target_bands = [0.0] * 32
         self._smooth_bands = [0.0] * 32
         self._target_energy = 0.0
@@ -910,6 +403,7 @@ class _OrbWindow(QWidget):
         self._phase = 0.0
         self._spin_angle = 0.0
         self._spin_boost = 0.0
+        self._was_idle_flat = False
 
         self._hovered = False
         self._sat_progress = 0.0
@@ -995,11 +489,11 @@ class _OrbWindow(QWidget):
         self._normalizer.reset()
         self._spec_norm.reset()
         self._has_live_spectrum = False
-        self._rms_gain = 0.0
         self._target_bands = [0.0] * 32
         self._smooth_bands = [0.0] * 32
         self._target_energy = 0.0
         self._energy = 0.0
+        self._was_idle_flat = False
         self._spin_angle = 0.0
         self._spin_boost = 0.0
         self._hovered = False
@@ -1034,7 +528,6 @@ class _OrbWindow(QWidget):
 
     def set_rms(self, rms: float) -> None:
         gain = self._normalizer.update(rms)
-        self._rms_gain = gain
         if not self._has_live_spectrum:
             self._target_energy = gain
             if gain <= 0.0:
@@ -1044,6 +537,24 @@ class _OrbWindow(QWidget):
                     gain * (0.55 + 0.45 * math.sin(i * 0.45 + self._phase))
                     for i in range(32)
                 ]
+
+    def _get_svg_pixmap(self, dpr: float) -> QPixmap | None:
+        if self._svg_renderer is None:
+            return None
+        key = round(max(1.0, float(dpr)), 2)
+        cached = self._svg_pixmap_cache.get(key)
+        if cached is not None:
+            return cached
+        side = max(38, int(round(38.0 * key)))
+        pix = QPixmap(side, side)
+        pix.fill(Qt.GlobalColor.transparent)
+        pix.setDevicePixelRatio(key)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._svg_renderer.render(p, QRectF(0.0, 0.0, 38.0, 38.0))
+        p.end()
+        self._svg_pixmap_cache[key] = pix
+        return pix
 
     def _tick_wire(self) -> None:
         for i in range(32):
@@ -1067,6 +578,21 @@ class _OrbWindow(QWidget):
         self._spin_angle = (
             self._spin_angle + 0.0025 + self._energy * 0.0045 + self._spin_boost * 0.055
         ) % math.tau
+
+        all_zero = (
+            self._energy == 0.0
+            and self._spin_boost == 0.0
+            and self._target_energy == 0.0
+            and max(self._smooth_bands) == 0.0
+            and self._tip_progress <= 0.01
+            and not self._tip_target
+        )
+        if all_zero:
+            if self._was_idle_flat:
+                return
+            self._was_idle_flat = True
+        else:
+            self._was_idle_flat = False
         self.update()
 
     def _on_tip_anim_step(self, value) -> None:
@@ -1248,14 +774,12 @@ class _OrbWindow(QWidget):
         cy = float(self.ORB_CY)
         r = self.ORB_RADIUS
 
-        for k in range(7, 0, -1):
-            frac = k / 7.0
-            sr = r + 7.5 * frac
-            dy = 2.5 * frac
-            alpha = int(15.0 * ((1.0 - frac * 0.85) ** 2))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, alpha))
-            painter.drawEllipse(QRectF(cx - sr, cy - sr + dy, sr * 2.0, sr * 2.0))
+        paint_drop_shadow(
+            painter,
+            QRectF(cx - r, cy - r, r * 2.0, r * 2.0),
+            r,
+            is_circle=True,
+        )
 
         # Build continuous closed voice-frequency wire path folded symmetrically and spinning smoothly
         pts = 64
@@ -1299,10 +823,11 @@ class _OrbWindow(QWidget):
         painter.setBrush(QColor(BG_SURFACE))
         painter.drawPath(wire_path)
 
-        if self._svg_renderer is not None:
+        svg_pix = self._get_svg_pixmap(self.devicePixelRatioF() or 1.0)
+        if svg_pix is not None:
             painter.save()
             painter.setClipPath(wire_path)
-            self._svg_renderer.render(painter, QRectF(cx - 19.0, cy - 19.0, 38.0, 38.0))
+            painter.drawPixmap(QRectF(cx - 19.0, cy - 19.0, 38.0, 38.0), svg_pix, QRectF(svg_pix.rect()))
             painter.restore()
         elif self._pixmap is not None:
             ir = self.ICON_RADIUS
@@ -1332,6 +857,9 @@ class _ScrollingTickerWidget(QWidget):
         self._text = "Listening..."
         self._is_placeholder = True
         self._font = _clean_font(10.0, QFont.Weight.Medium)
+        self._fm = QFontMetrics(self._font)
+        self._text_w = self._fm.horizontalAdvance(self._text)
+        self._fade_buf: QImage | None = None
         self._target_scroll = 0.0
         self._current_scroll = 0.0
         self.setMinimumHeight(24)
@@ -1347,10 +875,9 @@ class _ScrollingTickerWidget(QWidget):
             return
         self._text = cleaned
         self._is_placeholder = placeholder
-        fm = QFontMetrics(self._font)
-        text_w = fm.horizontalAdvance(self._text)
+        self._text_w = self._fm.horizontalAdvance(self._text)
         avail = max(10, self.width() - 8)
-        self._target_scroll = max(0.0, float(text_w - avail))
+        self._target_scroll = max(0.0, float(self._text_w - avail))
         if (self._target_scroll - self._current_scroll) > 36.0 or self._target_scroll == 0.0:
             self._current_scroll = self._target_scroll
         elif not self._glide_timer.isActive():
@@ -1360,6 +887,7 @@ class _ScrollingTickerWidget(QWidget):
     def reset(self, placeholder: str = "Listening...") -> None:
         self._text = placeholder
         self._is_placeholder = True
+        self._text_w = self._fm.horizontalAdvance(self._text)
         self._target_scroll = 0.0
         self._current_scroll = 0.0
         self._glide_timer.stop()
@@ -1367,10 +895,8 @@ class _ScrollingTickerWidget(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        fm = QFontMetrics(self._font)
-        text_w = fm.horizontalAdvance(self._text)
         avail = max(10, self.width() - 8)
-        self._target_scroll = max(0.0, float(text_w - avail))
+        self._target_scroll = max(0.0, float(self._text_w - avail))
         self._current_scroll = self._target_scroll
 
     def mouseReleaseEvent(self, event) -> None:
@@ -1395,8 +921,8 @@ class _ScrollingTickerWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setFont(self._font)
 
-        fm = QFontMetrics(self._font)
-        text_w = fm.horizontalAdvance(self._text)
+        fm = self._fm
+        text_w = self._text_w
         avail = max(10, self.width() - 6)
         text_color = QColor(TEXT_MUTED) if self._is_placeholder else QColor(TEXT_PRIMARY)
 
@@ -1416,14 +942,18 @@ class _ScrollingTickerWidget(QWidget):
             grad.setColorAt(1.0, QColor(255, 255, 255, 255))
 
             dpr = self.devicePixelRatioF() or 1.0
-            buf = QImage(
-                max(1, int(round(self.width() * dpr))),
-                max(1, int(round(self.height() * dpr))),
-                QImage.Format.Format_ARGB32_Premultiplied,
-            )
-            buf.setDevicePixelRatio(dpr)
-            buf.fill(Qt.GlobalColor.transparent)
-            bp = QPainter(buf)
+            bw = max(1, int(round(self.width() * dpr)))
+            bh = max(1, int(round(self.height() * dpr)))
+            if (
+                self._fade_buf is None
+                or self._fade_buf.width() != bw
+                or self._fade_buf.height() != bh
+                or abs(self._fade_buf.devicePixelRatio() - dpr) > 0.01
+            ):
+                self._fade_buf = QImage(bw, bh, QImage.Format.Format_ARGB32_Premultiplied)
+                self._fade_buf.setDevicePixelRatio(dpr)
+            self._fade_buf.fill(Qt.GlobalColor.transparent)
+            bp = QPainter(self._fade_buf)
             bp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
             bp.setFont(self._font)
             bp.setPen(text_color)
@@ -1431,13 +961,10 @@ class _ScrollingTickerWidget(QWidget):
             bp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
             bp.fillRect(0, 0, self.width(), self.height(), grad)
             bp.end()
-            painter.drawImage(0, 0, buf)
+            painter.drawImage(0, 0, self._fade_buf)
         else:
             painter.setPen(text_color)
             painter.drawText(draw_x, baseline_y, self._text)
-
-
-CLOSE_ANIMATION_STYLE = "swirl"
 
 
 class _StreamTransitionOverlay(QWidget):
@@ -1512,10 +1039,10 @@ class _StreamTransitionOverlay(QWidget):
 
         lw = int(round(pixmap.deviceIndependentSize().width()))
         lh = int(round(pixmap.deviceIndependentSize().height()))
-        min_x = min(orb_start[0], orb_end[0]) - lw - 40
-        max_x = max(orb_start[0], orb_end[0]) + 40 + lw
-        min_y = min(orb_start[1], orb_end[1]) - lh - 40
-        max_y = max(orb_start[1], orb_end[1]) + lh + 40
+        min_x = min(orb_start[0], orb_end[0]) - pad - 16
+        max_x = max(orb_start[0], orb_end[0]) + lw + 40
+        min_y = min(orb_start[1], orb_end[1]) - lh // 2 - pad - 16
+        max_y = max(orb_start[1], orb_end[1]) + lh // 2 + pad + 16
         self.setGeometry(min_x, min_y, max(120, max_x - min_x), max(80, max_y - min_y))
         self.show()
 
@@ -1537,7 +1064,7 @@ class _StreamTransitionOverlay(QWidget):
         on_finished: Callable[[], None] | None = None,
     ) -> None:
         self.cancel()
-        self._mode = "slide_close" if CLOSE_ANIMATION_STYLE == "slide" else "swirl"
+        self._mode = "swirl"
         self._pixmap = pixmap
         self._pad = pad
         self._start_top_left = start_top_left
@@ -1549,15 +1076,24 @@ class _StreamTransitionOverlay(QWidget):
         lh = int(round(pixmap.deviceIndependentSize().height()))
         stream_rect = QRect(start_top_left.x(), start_top_left.y(), lw, lh)
         ocx, ocy = orb_center_fn()
-        max_r = int(math.hypot(lw, lh) + 80)
-        orb_r1 = QRect(ocx - max_r, ocy - max_r, max_r * 2, max_r * 2)
-        orb_r2 = QRect(orb_end[0] - max_r, orb_end[1] - max_r, max_r * 2, max_r * 2)
+        max_dist = int(
+            math.ceil(
+                max(
+                    math.hypot(stream_rect.left() - ocx, stream_rect.top() - ocy),
+                    math.hypot(stream_rect.right() - ocx, stream_rect.top() - ocy),
+                    math.hypot(stream_rect.left() - ocx, stream_rect.bottom() - ocy),
+                    math.hypot(stream_rect.right() - ocx, stream_rect.bottom() - ocy),
+                )
+            )
+        ) + 24
+        orb_r1 = QRect(ocx - max_dist, ocy - max_dist, max_dist * 2, max_dist * 2)
+        orb_r2 = QRect(orb_end[0] - lw // 2 - 24, orb_end[1] - lh // 2 - 24, lw + 48, lh + 48)
         bounds = stream_rect.united(orb_r1).united(orb_r2)
         self.setGeometry(bounds)
         self.show()
 
         self._anim.setDuration(duration_ms)
-        self._anim.setEasingCurve(QEasingCurve.Type.Linear if self._mode == "swirl" else QEasingCurve.Type.InCubic)
+        self._anim.setEasingCurve(QEasingCurve.Type.Linear)
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
         self._anim.start()
@@ -1593,18 +1129,6 @@ class _StreamTransitionOverlay(QWidget):
             painter.save()
             painter.setClipRect(QRectF(loc_cx + 6.0, vis_y - pad - 10.0, vis_w + 120.0, lh + 20.0))
             painter.setOpacity(max(0.0, min(1.0, 0.20 + 0.80 * t)))
-            painter.drawPixmap(QPointF(vis_x - pad, vis_y - pad), pixmap)
-            painter.restore()
-            return
-
-        if mode == "slide_close":
-            loc_cx = float(orb_cx - origin_x)
-            loc_cy = float(orb_cy - origin_y)
-            vis_x = (loc_cx + 34.0) - (vis_w + 20.0) * t
-            vis_y = loc_cy - 20.0
-            painter.save()
-            painter.setClipRect(QRectF(loc_cx + 6.0, vis_y - pad - 10.0, vis_w + 120.0, lh + 20.0))
-            painter.setOpacity(max(0.0, min(1.0, 1.0 - t * 0.9)))
             painter.drawPixmap(QPointF(vis_x - pad, vis_y - pad), pixmap)
             painter.restore()
             return
@@ -1719,6 +1243,7 @@ class _StreamWindow(QWidget):
         self._follow_raw_bottom = True
         self._updating_raw_scroll = False
         self._last_raw_text = ""
+        self._last_elapsed_label = ""
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._all_screens: list[QRect] = [QRect(0, 0, 1920, 1040)]
         self._orb_center = (960, 44)
@@ -1755,21 +1280,7 @@ class _StreamWindow(QWidget):
                 selection-background-color: {TEXT_PRIMARY};
                 selection-color: {BG_SURFACE};
             }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: 6px;
-                margin: 2px 0px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: rgba(213, 213, 213, 48);
-                border-radius: 3px;
-                min-height: 20px;
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-                background: transparent;
-                height: 0px;
-            }}
+            {SCROLLBAR_QSS}
             """
         )
 
@@ -1921,14 +1432,27 @@ class _StreamWindow(QWidget):
         super().showEvent(event)
         _apply_win32_no_activate(self, focusable=self._focusable)
 
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def set_processing_hidden(self) -> None:
+        self._state = "processing"
+        self.hide()
+
     def _set_focusable(self, focusable: bool) -> None:
         if self._focusable == focusable:
             _apply_win32_no_activate(self, focusable=focusable)
             return
+        was_visible = self.isVisible()
         self._focusable = focusable
         self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, not focusable)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not focusable)
-        if self.isVisible():
+        if was_visible:
             self.show()
         _apply_win32_no_activate(self, focusable=focusable)
 
@@ -2137,7 +1661,8 @@ class _StreamWindow(QWidget):
 
         self._ticker.reset("Listening...")
         self._raw_drawer.clear()
-        self._drawer_title.setText("Raw · 00:00")
+        self._last_elapsed_label = "Raw · 00:00"
+        self._drawer_title.setText(self._last_elapsed_label)
         self._copy_raw_btn.setText("Copy")
         self._confirm_panel.setVisible(False)
         self._expanded_panel.setVisible(False)
@@ -2153,12 +1678,26 @@ class _StreamWindow(QWidget):
     def update_elapsed(self, elapsed_s: float) -> None:
         mins = int(elapsed_s) // 60
         secs = int(elapsed_s) % 60
-        self._drawer_title.setText(f"Raw · {mins:02d}:{secs:02d}")
+        label = f"Raw · {mins:02d}:{secs:02d}"
+        if label != self._last_elapsed_label:
+            self._last_elapsed_label = label
+            self._drawer_title.setText(label)
+
+    @staticmethod
+    def _bound_ticker_text(full_raw: str, ticker_tail: str, max_chars: int = 220) -> str:
+        text = full_raw or ticker_tail
+        if len(text) <= max_chars:
+            return text
+        tail = text[-max_chars:]
+        sp = tail.find(" ")
+        if 0 < sp < len(tail) - 1:
+            return "..." + tail[sp + 1 :]
+        return tail
 
     def update_live_transcript(self, full_raw: str, ticker_tail: str) -> None:
         if self._state != "listening":
             return
-        text = full_raw or ticker_tail
+        text = self._bound_ticker_text(full_raw, ticker_tail)
         if text:
             self._ticker.set_text(text, placeholder=False)
         if full_raw == self._last_raw_text:
@@ -2174,8 +1713,16 @@ class _StreamWindow(QWidget):
 
         self._updating_raw_scroll = True
         try:
+            prev_text = self._last_raw_text
             self._last_raw_text = full_raw
-            self._raw_drawer.setPlainText(full_raw)
+            if prev_text and full_raw.startswith(prev_text):
+                delta = full_raw[len(prev_text) :]
+                if delta:
+                    append_cur = QTextCursor(self._raw_drawer.document())
+                    append_cur.movePosition(QTextCursor.MoveOperation.End)
+                    append_cur.insertText(delta)
+            else:
+                self._raw_drawer.setPlainText(full_raw)
 
             if has_sel:
                 new_len = len(full_raw)
@@ -2277,16 +1824,7 @@ class _StreamWindow(QWidget):
             return
         radius = min(20.0, rect.height() / 2.0)
 
-        steps = 7
-        for k in range(steps, 0, -1):
-            frac = k / float(steps)
-            expand = 7.5 * frac
-            dy = 2.5 * frac
-            alpha = int(15.0 * ((1.0 - frac * 0.85) ** 2))
-            srect = rect.adjusted(-expand, -expand + dy, expand, expand + dy)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, alpha))
-            painter.drawRoundedRect(srect, radius + expand * 0.5, radius + expand * 0.5)
+        paint_drop_shadow(painter, rect, radius, is_circle=False)
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(BG_SURFACE))
@@ -2356,7 +1894,7 @@ class FloatingOverlay(QObject):
     def _active_stream_size(self) -> tuple[int, int]:
         if not self._live_visible:
             return (0, 0)
-        if self._stream._expanded:
+        if self._stream.is_expanded:
             return (self._stream.EXPANDED_W, self._stream.EXPANDED_H)
         return self._stream.visible_content_size()
 
@@ -2453,7 +1991,7 @@ class FloatingOverlay(QObject):
                 orb_end=(tgt_cx, tgt_cy),
                 duration_ms=220,
                 on_finished=lambda: (
-                    self._stream.show_immediate() if self._live_visible and self._stream._state == "listening" else None,
+                    self._stream.show_immediate() if self._live_visible and self._stream.state == "listening" else None,
                     self._orb.raise_() if self._orb.isVisible() else None,
                 ),
             )
@@ -2537,8 +2075,7 @@ class FloatingOverlay(QObject):
         self._orb.set_rms(0.0)
         self._orb.set_spectrum([0.0] * 32)
         if not self._live_visible:
-            self._stream._state = "processing"
-            self._stream.hide()
+            self._stream.set_processing_hidden()
             return
         tgt_cx, tgt_cy = self._compute_target_orb_center(live_visible=True, expanded=False)
         self._orb.center_on(tgt_cx, tgt_cy)
