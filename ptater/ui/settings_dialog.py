@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ptater import __version__
 from ptater.audio import list_input_devices
 from ptater.config import AppConfig, normalize_asr_engine
 from ptater.hotkey import (
@@ -844,7 +845,7 @@ class SettingsDialog(QDialog):
         }
         self._mode_keys[self._current_mode] = config.hotkey_key or self._mode_keys[self._current_mode]
         self._populating = False
-        self.setWindowTitle("P-Tater Settings")
+        self.setWindowTitle(f"P-Tater Settings v{__version__}")
         if icon_path and icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(580, 740)

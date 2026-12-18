@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+from ptater import __version__
 from ptater.audio import AudioRecorder
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import (
@@ -246,6 +247,11 @@ class PTaterApp(QObject):
         quit_action = QAction("Quit P-Tater", self)
         quit_action.triggered.connect(self.shutdown)
         self._tray_menu.addAction(quit_action)
+
+        self._tray_menu.addSeparator()
+        self._version_action = QAction(f"v{__version__}", self)
+        self._version_action.setEnabled(False)
+        self._tray_menu.addAction(self._version_action)
 
         self._tray.setContextMenu(self._tray_menu)
         self._tray.activated.connect(self._on_tray_activated)
