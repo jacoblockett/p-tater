@@ -72,3 +72,33 @@ def test_chord_detector_fires_once_per_press():
     assert not det.process_event(space, True)
     assert not det.process_event(space, False)
     assert det.process_event(space, True)
+
+
+
+def test_build_detector_modes_and_vk_helpers():
+    from ptater.hotkey import (
+        build_detector,
+        format_hotkey_display,
+        normalize_hotkey_mode,
+        vk_to_key_name,
+    )
+
+    assert normalize_hotkey_mode("SINGLE_KEY") == "single_key"
+    assert normalize_hotkey_mode("chord") == "chord"
+    assert normalize_hotkey_mode("unknown") == "double_tap"
+
+    assert vk_to_key_name(resolve_vk("rctrl")) == "rctrl"
+    assert vk_to_key_name(resolve_vk("f9")) == "f9"
+    assert vk_to_key_name(resolve_vk("space")) == "space"
+    assert format_hotkey_display("double_tap", "rctrl") == "Double-tap RCtrl"
+    assert format_hotkey_display("single_key", "f9") == "F9"
+    assert format_hotkey_display("chord", "lctrl+lalt+space") == "LCtrl + LAlt + Space"
+
+    single_det = build_detector("single_key", "f9")
+    assert single_det.process_event(resolve_vk("f9"), True)
+    assert not single_det.process_event(resolve_vk("f9"), False)
+
+    chord_det = build_detector("chord", "rshift+lctrl+f9")
+    assert not chord_det.process_event(resolve_vk("rshift"), True)
+    assert not chord_det.process_event(resolve_vk("lctrl"), True)
+    assert chord_det.process_event(resolve_vk("f9"), True)
