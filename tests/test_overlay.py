@@ -127,13 +127,18 @@ def test_clamp_orb_center_keeps_orb_and_stream_locked_inside_monitor():
 
 
 def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
+    from pathlib import Path
     from PySide6.QtCore import QRect
+    from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import QApplication
     from ptater.ui.overlay import FloatingOverlay, _OrbWindow, _StreamWindow
 
     app = QApplication.instance() or QApplication([])
-    ov = FloatingOverlay(icon_path=None)
+    icon_png = Path(__file__).resolve().parent.parent / "assets" / "potato.png"
+    ov = FloatingOverlay(icon_path=icon_png)
     try:
+        assert isinstance(ov._orb._svg_renderer, QSvgRenderer)
+        assert ov._orb._svg_renderer.isValid()
         assert 2 * int(_OrbWindow.ORB_RADIUS) == _StreamWindow.COMPACT_H == 40
         assert not hasattr(ov._stream, "_expand_btn")
         assert ov._orb._stop_btn.toolTip() == ""
@@ -160,21 +165,30 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         app.processEvents()
         assert ov._orb._tip_target is False
 
+        # 1) Populate 50 lines while compact, then expand -> snaps to bottom and follows new lines
         ov._stream.show_listening(960, 44, QRect(0, 0, 1920, 1040))
         app.processEvents()
-        ov._stream.expand_drawer()
-        ov._stream._size_anim.stop()
-        ov._stream._set_exact_content_size(_StreamWindow.EXPANDED_W, _StreamWindow.EXPANDED_H)
-        app.processEvents()
-
         lines_50 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(50))
         ov.update_live_transcript(lines_50, "sample text")
         app.processEvents()
+
+        ov._stream.expand_drawer()
+        ov._stream._size_anim.stop()
+        ov._stream._on_size_anim_finished()
+        app.processEvents()
         sb = ov._stream._raw_drawer.verticalScrollBar()
         assert sb.maximum() > 0
+        assert sb.value() == sb.maximum()
 
+        lines_55 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(55))
+        ov.update_live_transcript(lines_55, "sample text")
+        app.processEvents()
+        assert sb.value() == sb.maximum()
+
+        # 2) Intentionally scroll up to 0 -> locks follow off and preserves scroll on new lines
         sb.setValue(0)
         app.processEvents()
+        assert ov._stream._follow_raw_bottom is False
         assert sb.value() == 0
 
         lines_60 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(60))
@@ -182,8 +196,21 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         app.processEvents()
         assert sb.value() == 0
 
-        sb.setValue(sb.maximum())
+        # 3) Close and reopen -> resets follow to True and snaps back to live bottom
+        ov._stream.retract_drawer()
+        ov._stream._size_anim.stop()
+        ov._stream._on_size_anim_finished()
         app.processEvents()
+        assert ov._stream._follow_raw_bottom is True
+
+        ov._stream.expand_drawer()
+        ov._stream._size_anim.stop()
+        ov._stream._on_size_anim_finished()
+        app.processEvents()
+        assert ov._stream._follow_raw_bottom is True
+        assert sb.value() == sb.maximum()
+
+        # 4) Further appended lines keep following at bottom
         lines_65 = "\n".join(f"Line {i:02d} spoken sample text" for i in range(65))
         ov.update_live_transcript(lines_65, "sample text")
         app.processEvents()
@@ -192,10 +219,11 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         ov.close()
 
 
-def test_spectrum_normalizer_and_voice_fft_bands():
+def test_spectrum_normalizer_sensitivity_and_orb_spin():
     import numpy as np
+    from PySide6.QtWidgets import QApplication
     from ptater.audio import SAMPLE_RATE, extract_voice_bands
-    from ptater.ui.overlay import _SpectrumNormalizer
+    from ptater.ui.overlay import _OrbWindow, _SpectrumNormalizer
 
     silent = np.zeros(512, dtype=np.float32)
     silent_bands = extract_voice_bands(silent, SAMPLE_RATE, 32)
@@ -212,13 +240,28 @@ def test_spectrum_normalizer_and_voice_fft_bands():
 
     norm = _SpectrumNormalizer(32)
     for _ in range(10):
-        b_idle, e_idle = norm.update([0.0002] * 32)
+        b_idle, e_idle = norm.update([0.0001] * 32)
     assert e_idle == 0.0
     assert all(v == 0.0 for v in b_idle)
 
+    b_soft, e_soft = norm.update([0.0025] * 32)
+    assert e_soft > 0.35
+    assert max(b_soft) > 0.35
+
     b_voice, e_voice = norm.update(vocal_bands)
-    assert e_voice > 0.25
-    assert max(b_voice) > 0.25
+    assert e_voice > 0.35
+    assert max(b_voice) > 0.35
+
+    app = QApplication.instance() or QApplication([])
+    del app
+    orb = _OrbWindow(icon_path=None)
+    try:
+        spin0 = orb._spin_angle
+        orb._tick_wire()
+        orb._tick_wire()
+        assert orb._spin_angle > spin0
+    finally:
+        orb.close()
 
 
 def test_overlay_uses_strictly_neutral_monochrome_palette():
