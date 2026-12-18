@@ -143,14 +143,19 @@ class _SpectrumNormalizer:
                 fl = self._floors[i]
                 if v < fl:
                     self._floors[i] = (fl * 0.75) + (v * 0.25)
-                elif v < (fl * 1.35 + 0.0003):
-                    self._floors[i] = (fl * 0.988) + (v * 0.012)
+                elif v < (fl * 1.65 + 0.0005):
+                    self._floors[i] = (fl * 0.96) + (v * 0.04)
 
         excess = [
-            max(0.0, vals[i] - (self._floors[i] * 1.28 + 0.00018))
+            max(0.0, vals[i] - (self._floors[i] * 1.55 + 0.00035))
             for i in range(self._num_bands)
         ]
         cur_max = max(excess) if excess else 0.0
+        active_bands = sum(1 for e in excess if e > 0.00025)
+        if active_bands < 3 and cur_max < 0.0035:
+            self._peak = max(0.0035, self._peak * 0.993)
+            return ([0.0] * self._num_bands, 0.0)
+
         if cur_max > self._peak:
             self._peak = (self._peak * 0.80) + (cur_max * 0.20)
         else:
@@ -537,6 +542,122 @@ class _VectorPillButton(QWidget):
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text)
 
 
+class _VectorTargetButton(QWidget):
+    """Full-width monochrome target selector card wrapping window/input names cleanly without truncation."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        badge: str,
+        label: str = "",
+        *,
+        primary: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._badge = badge.upper()
+        self.target_label = label
+        self._primary = primary
+        self._hovered = False
+        self._pressed = False
+        self._badge_font = _clean_font(7.5, QFont.Weight.Bold)
+        self._label_font = _clean_font(9.0, QFont.Weight.DemiBold)
+        self.setFixedHeight(54)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def set_target(self, badge: str, label: str) -> None:
+        self._badge = badge.upper()
+        self.target_label = label
+        self.update()
+
+    def setText(self, text: str) -> None:
+        self.target_label = text
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._hovered = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        was_pressed = self._pressed
+        self._pressed = False
+        self.update()
+        if was_pressed and event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
+        radius = 10.0
+
+        if self._primary:
+            bg = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
+            badge_fg = QColor("#4A4A4A")
+            label_fg = QColor(BG_SURFACE)
+            painter.setPen(Qt.PenStyle.NoPen)
+        else:
+            if self._pressed:
+                bg = QColor(BG_PRESSED)
+                border = QColor(BORDER_HOVER)
+            elif self._hovered:
+                bg = QColor(BG_HOVER)
+                border = QColor(BORDER_HOVER)
+            else:
+                bg = QColor(BG_ELEVATED)
+                border = QColor(BORDER_MAIN)
+            badge_fg = QColor(TEXT_MUTED)
+            label_fg = QColor(TEXT_PRIMARY)
+            painter.setPen(QPen(border, 1.0))
+
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        inner = rect.adjusted(12.0, 5.0, -12.0, -5.0)
+        badge_rect = QRectF(inner.left(), inner.top(), inner.width(), 12.0)
+        label_rect = QRectF(inner.left(), inner.top() + 13.0, inner.width(), max(14.0, inner.height() - 13.0))
+
+        painter.setFont(self._badge_font)
+        painter.setPen(badge_fg)
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._badge)
+
+        display_label = self.target_label
+        if len(display_label) > 120:
+            display_label = display_label[:117].rstrip() + "..."
+        painter.setFont(self._label_font)
+        painter.setPen(label_fg)
+        painter.drawText(
+            label_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
+            display_label,
+        )
+
+
 class _HairlineDivider(QWidget):
     """Crisp 1px horizontal divider separating content from the footer row."""
 
@@ -751,8 +872,8 @@ class _OrbWindow(QWidget):
         self._energy += (self._target_energy - self._energy) * e_rate
         if self._energy < 0.003 and self._target_energy <= 0.001:
             self._energy = 0.0
-        self._phase += 0.16 + self._energy * 0.22
-        self._spin_angle = (self._spin_angle + 0.014 + self._energy * 0.018) % math.tau
+        self._phase += 0.10 + self._energy * 0.14
+        self._spin_angle = (self._spin_angle + 0.0025 + self._energy * 0.0045) % math.tau
         self.update()
 
     def _on_tip_anim_step(self, value) -> None:
@@ -1129,8 +1250,8 @@ class _StreamWindow(QWidget):
     COMPACT_H = 40
     EXPANDED_W = 370
     EXPANDED_H = 224
-    CONFIRM_W = 430
-    CONFIRM_H = 236
+    CONFIRM_W = 460
+    CONFIRM_H = 318
     FLASH_W = 240
     FLASH_H = 38
 
@@ -1290,39 +1411,45 @@ class _StreamWindow(QWidget):
         self._confirm_preview = QPlainTextEdit(confirm_well)
         self._confirm_preview.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self._confirm_preview.setReadOnly(True)
+        self._confirm_preview.setMinimumHeight(76)
         self._confirm_preview.setFont(_clean_font(9.5))
         well_layout.addWidget(self._confirm_preview, 1)
         conf_layout.addWidget(confirm_well, 1)
+
+        targets_col = QVBoxLayout()
+        targets_col.setContentsMargins(0, 2, 0, 2)
+        targets_col.setSpacing(6)
+        conf_layout.addLayout(targets_col)
+
+        self._paste_orig_btn = _VectorTargetButton(
+            "ORIGINAL INPUT", "", primary=True, parent=self._confirm_panel
+        )
+        self._paste_orig_btn.clicked.connect(self.paste_original_requested.emit)
+        targets_col.addWidget(self._paste_orig_btn)
+
+        self._paste_curr_btn = _VectorTargetButton(
+            "CURRENT FOCUS", "", primary=False, parent=self._confirm_panel
+        )
+        self._paste_curr_btn.clicked.connect(self.paste_current_requested.emit)
+        targets_col.addWidget(self._paste_curr_btn)
 
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 2, 0, 0)
         btn_row.setSpacing(6)
         conf_layout.addLayout(btn_row)
 
-        self._paste_orig_btn = _VectorPillButton(
-            "Paste original", primary=True, height=28, font_pt=9.0, parent=self._confirm_panel
-        )
-        self._paste_orig_btn.clicked.connect(self.paste_original_requested.emit)
-        btn_row.addWidget(self._paste_orig_btn)
-
-        self._paste_curr_btn = _VectorPillButton(
-            "Paste here", primary=False, height=28, font_pt=9.0, parent=self._confirm_panel
-        )
-        self._paste_curr_btn.clicked.connect(self.paste_current_requested.emit)
-        btn_row.addWidget(self._paste_curr_btn)
-
         self._copy_btn = _VectorPillButton(
             "Copy", primary=False, height=28, font_pt=9.0, parent=self._confirm_panel
         )
         self._copy_btn.clicked.connect(self.copy_requested.emit)
         btn_row.addWidget(self._copy_btn)
+        btn_row.addStretch(1)
 
         self._dismiss_btn = _VectorPillButton(
             "Dismiss", primary=False, height=28, font_pt=9.0, parent=self._confirm_panel
         )
         self._dismiss_btn.clicked.connect(self.dismiss_requested.emit)
         btn_row.addWidget(self._dismiss_btn)
-        btn_row.addStretch(1)
 
         self._confirm_panel.setVisible(False)
         root.addWidget(self._confirm_panel)
@@ -1588,22 +1715,23 @@ class _StreamWindow(QWidget):
         self._confirm_panel.setVisible(True)
 
         if can_paste_original and original_alive and can_paste_current:
-            self._confirm_title.setText("Choose paste target")
-            self._confirm_sub.setText(f'Started in "{original_label}"')
+            self._confirm_title.setText("Choose where to paste")
+            self._confirm_sub.setVisible(False)
+            self._paste_orig_btn.set_target("ORIGINAL INPUT", original_label)
             self._paste_orig_btn.setVisible(True)
-            short_curr = current_label if len(current_label) <= 20 else current_label[:17].rstrip() + "..."
-            self._paste_curr_btn.setText(f"Paste ({short_curr})")
+            self._paste_curr_btn.set_target("CURRENT FOCUS", current_label)
             self._paste_curr_btn.setVisible(True)
         elif can_paste_current and not can_paste_original:
-            self._confirm_title.setText("Original closed")
+            self._confirm_title.setText("Original input closed")
             self._confirm_sub.setText(f'"{original_label}" is no longer open.')
+            self._confirm_sub.setVisible(True)
             self._paste_orig_btn.setVisible(False)
-            short_curr = current_label if len(current_label) <= 20 else current_label[:17].rstrip() + "..."
-            self._paste_curr_btn.setText(f"Paste ({short_curr})")
+            self._paste_curr_btn.set_target("PASTE INTO CURRENT FOCUS", current_label)
             self._paste_curr_btn.setVisible(True)
         else:
             self._confirm_title.setText("Ready to copy")
             self._confirm_sub.setText("No editable text input focused. Copy or highlight text to press Ctrl+C.")
+            self._confirm_sub.setVisible(True)
             self._paste_orig_btn.setVisible(False)
             self._paste_curr_btn.setVisible(False)
 
