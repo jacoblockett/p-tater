@@ -586,6 +586,8 @@ class GlobalHotkeyListener:
                                     self._on_trigger()
                                 except Exception:
                                     pass
+                    except BlockingIOError:
+                        continue
                     except OSError:
                         if dev in devices:
                             devices.remove(dev)

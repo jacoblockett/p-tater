@@ -1,7 +1,8 @@
-"""Register bundled CUDA DLL directories on Windows before importing CTranslate2."""
+"""Register bundled CUDA shared libraries on Windows and Linux before importing CTranslate2."""
 
 from __future__ import annotations
 
+import ctypes
 import os
 import site
 import sys
@@ -20,6 +21,9 @@ def _candidate_site_packages() -> list[Path]:
         if user_site:
             candidates.append(Path(user_site))
     candidates.append(Path(sys.prefix) / "Lib" / "site-packages")
+    candidates.append(
+        Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    )
 
     seen: set[Path] = set()
     unique: list[Path] = []
@@ -31,10 +35,53 @@ def _candidate_site_packages() -> list[Path]:
     return unique
 
 
+def _configure_linux_cuda_libs() -> list[Path]:
+    loaded: list[Path] = []
+    seen: set[Path] = set()
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0x100)
+    patterns = (
+        "libcudart.so*",
+        "libcublasLt.so*",
+        "libcublas.so*",
+        "libcudnn*.so*",
+    )
+
+    lib_dirs: list[Path] = []
+    for sp in _candidate_site_packages():
+        nvidia_dir = sp / "nvidia"
+        if nvidia_dir.is_dir():
+            for lib_dir in sorted(nvidia_dir.glob("*/lib")):
+                if lib_dir.is_dir():
+                    lib_dirs.append(lib_dir)
+        torch_lib = sp / "torch" / "lib"
+        if torch_lib.is_dir():
+            lib_dirs.append(torch_lib)
+
+    for lib_dir in lib_dirs:
+        for pattern in patterns:
+            for so_path in sorted(lib_dir.glob(pattern)):
+                resolved = so_path.resolve()
+                if not so_path.is_file() or resolved in seen:
+                    continue
+                try:
+                    _DLL_HANDLES.append(ctypes.CDLL(str(so_path), mode=rtld_global))
+                    seen.add(resolved)
+                    loaded.append(so_path)
+                except OSError:
+                    continue
+    return loaded
+
+
 def configure_cuda_dlls() -> list[Path]:
-    """Register torch/lib and nvidia/*/bin DLL directories for Windows CUDA."""
+    """Register torch/lib and nvidia/* shared library directories for CUDA."""
     global _CONFIGURED
-    if _CONFIGURED or os.name != "nt":
+    if _CONFIGURED:
+        return []
+    if sys.platform.startswith("linux"):
+        loaded = _configure_linux_cuda_libs()
+        _CONFIGURED = True
+        return loaded
+    if os.name != "nt":
         return []
 
     added: list[Path] = []

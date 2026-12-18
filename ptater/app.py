@@ -55,7 +55,15 @@ def _project_root() -> Path:
 
 
 def _assets_dir() -> Path:
-    return _project_root() / "assets"
+    candidates = (
+        _project_root() / "assets",
+        Path(__file__).resolve().parent / "assets",
+        Path.cwd() / "assets",
+    )
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
 
 
 def _make_tray_icon(base_png: Path, badge_color: str | None = None) -> QIcon:
@@ -251,6 +259,8 @@ class PTaterApp(QObject):
                     self._denoiser.load()
                 if need_whisper:
                     self._whisper.load()
+            except Exception:
+                _LOG.exception("Model preload failed")
             finally:
                 self._sig_models_ready.emit()
 
