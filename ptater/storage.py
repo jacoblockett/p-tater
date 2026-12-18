@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
 
 from ptater.config import get_app_data_dir
 
@@ -32,12 +33,14 @@ class HistoryStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS transcripts (
@@ -67,7 +70,7 @@ class HistoryStore:
         created_at: str | None = None,
     ) -> int:
         ts = created_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO transcripts (
@@ -89,7 +92,7 @@ class HistoryStore:
             return int(cur.lastrowid)
 
     def list_recent(self, limit: int = 100) -> list[TranscriptEntry]:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT id, created_at, duration_s, target_app, target_label,
@@ -103,9 +106,9 @@ class HistoryStore:
         return [TranscriptEntry(**dict(row)) for row in rows]
 
     def delete_entry(self, entry_id: int) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM transcripts WHERE id = ?", (int(entry_id),))
 
     def clear_all(self) -> None:
-        with self._connect() as conn:
+        with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM transcripts")

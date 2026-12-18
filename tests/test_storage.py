@@ -52,3 +52,41 @@ def test_history_store_crud(tmp_path):
 
     store.delete_entry(row_id)
     assert store.list_recent() == []
+
+
+def test_storage_closes_connections_uses_wal_and_config_atomic_validation(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "wal_history.db"
+    store = HistoryStore(db_path)
+    store.add_entry(
+        duration_s=2.0,
+        target_app="Notepad",
+        target_label="notes.txt",
+        mode="cleaned",
+        raw_text="hello",
+        cleaned_text="Hello.",
+    )
+    assert len(store.list_recent()) == 1
+    store.clear_all()
+    assert store.list_recent() == []
+
+    # Verify WAL mode was applied and DB is not locked by unclosed handles
+    with sqlite3.connect(str(db_path)) as check_conn:
+        mode = check_conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert str(mode).lower() == "wal"
+
+    # Config atomic write leaves zero temp files and clamps corrupt/extreme numeric values
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(double_tap_ms=410), cfg_path)
+    assert [p.name for p in tmp_path.glob(".tmp_config_*")] == []
+
+    cfg_path.write_text(
+        '{"double_tap_ms": "bogus", "pause_threshold_s": 2.5, "long_pause_threshold_s": 1.0, "idle_unload_minutes": true}',
+        encoding="utf-8",
+    )
+    clamped = load_config(cfg_path)
+    assert clamped.double_tap_ms == 380
+    assert clamped.pause_threshold_s == 2.5
+    assert clamped.long_pause_threshold_s >= 2.6
+    assert clamped.idle_unload_minutes == 5
