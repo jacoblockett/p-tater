@@ -1,4 +1,4 @@
-"""Detached vibrating-wire circular potato orb and right-side expandable text stream."""
+"""Detached live-waveform circular potato orb and right-side expandable text stream."""
 
 from __future__ import annotations
 
@@ -36,16 +36,27 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QShortcut,
+    QTextCursor,
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPlainTextEdit,
     QSizePolicy,
-    QToolTip,
     QVBoxLayout,
     QWidget,
 )
+
+# Unified neutral monochrome palette shared across the entire overlay
+BG_SURFACE = "#0A0A0A"
+BG_ELEVATED = "#141414"
+BG_HOVER = "#1E1E1E"
+BG_PRESSED = "#282828"
+BORDER_MAIN = "#262626"
+BORDER_HOVER = "#3D3D3D"
+DIVIDER_COLOR = "#1F1F1F"
+TEXT_PRIMARY = "#D5D5D5"
+TEXT_MUTED = "#7A7A7A"
 
 
 def _clean_font(pt: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -64,7 +75,7 @@ def compute_wire_gain(
     noise_floor: float = 0.0,
     speech_span: float = 0.025,
 ) -> float:
-    """Map raw RMS above an adaptive noise floor into a calm normalized [0.0, 1.0] gain."""
+    """Map raw RMS above an adaptive noise floor into a normalized [0.0, 1.0] excitation gain."""
     val = max(0.0, float(rms))
     gate = max(0.0, float(noise_floor)) * 1.35 + 0.0012
     excess = val - gate
@@ -76,7 +87,7 @@ def compute_wire_gain(
 
 
 class _WireLevelNormalizer:
-    """Adapts wire animation gain to each microphone's ambient floor and speaking volume."""
+    """Adapts RMS gain to each microphone's ambient floor and speaking volume."""
 
     def __init__(self) -> None:
         self.reset()
@@ -105,6 +116,54 @@ class _WireLevelNormalizer:
         return compute_wire_gain(val, self._noise_floor, self._speech_span)
 
 
+class _SpectrumNormalizer:
+    """Normalizes 32 voice-frequency FFT bands against an adaptive per-band room noise floor."""
+
+    def __init__(self, num_bands: int = 32) -> None:
+        self._num_bands = num_bands
+        self.reset()
+
+    def reset(self) -> None:
+        self._floors: list[float] | None = None
+        self._peak = 0.014
+
+    def update(self, bands: list[float]) -> tuple[list[float], float]:
+        if not bands:
+            return ([0.0] * self._num_bands, 0.0)
+
+        vals = [max(0.0, float(b)) for b in bands[: self._num_bands]]
+        if len(vals) < self._num_bands:
+            vals.extend([0.0] * (self._num_bands - len(vals)))
+
+        if self._floors is None:
+            self._floors = [min(v, 0.015) for v in vals]
+        else:
+            for i, v in enumerate(vals):
+                fl = self._floors[i]
+                if v < fl:
+                    self._floors[i] = (fl * 0.75) + (v * 0.25)
+                elif v < (fl * 1.45 + 0.0005):
+                    self._floors[i] = (fl * 0.988) + (v * 0.012)
+
+        excess = [
+            max(0.0, vals[i] - (self._floors[i] * 1.45 + 0.00035))
+            for i in range(self._num_bands)
+        ]
+        cur_max = max(excess) if excess else 0.0
+        if cur_max > self._peak:
+            self._peak = (self._peak * 0.82) + (cur_max * 0.18)
+        else:
+            self._peak = max(0.008, self._peak * 0.993)
+
+        denom = max(0.008, self._peak * 1.15)
+        norm_bands = [
+            min(1.0, (e / denom) ** 0.72) if e > 0.0 else 0.0
+            for e in excess
+        ]
+        energy = min(1.0, max(norm_bands) if norm_bands else 0.0)
+        return (norm_bands, energy)
+
+
 def clamp_orb_center(
     orb_cx: int,
     orb_cy: int,
@@ -115,7 +174,7 @@ def clamp_orb_center(
 ) -> tuple[int, int]:
     """Clamp (orb_cx, orb_cy) so orb and right-side stream stay locked cleanly inside avail_geo."""
     min_cx = avail_geo.x() + 64
-    max_cx = max(min_cx, avail_geo.x() + avail_geo.width() - 10 - 42 - max(0, int(stream_w)))
+    max_cx = max(min_cx, avail_geo.x() + avail_geo.width() - 10 - 34 - max(0, int(stream_w)))
     min_cy = avail_geo.y() + 44
     max_cy = max(
         min_cy,
@@ -206,33 +265,22 @@ def resolve_monitor_available_geometry(
 
 
 class _VectorCircleButton(QWidget):
-    """Pure QPainter circular button eliminating QSS border-overlap artifacts at fractional DPI."""
+    """Pure QPainter circular button emitting clean hover signals for embedded UI tooltips."""
 
     clicked = Signal()
+    hover_changed = Signal(bool)
 
-    def __init__(self, kind: str, tooltip: str, parent: QWidget, size: int = 26) -> None:
+    def __init__(self, kind: str, tooltip: str, parent: QWidget, size: int = 24) -> None:
         super().__init__(parent)
         self._kind = kind
+        self.tooltip_text = tooltip
         self._opacity = 1.0 if kind == "collapse" else 0.0
         self._hovered = False
         self._pressed = False
         self.setFixedSize(size, size)
-        self.setToolTip(tooltip)
-        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self._tooltip_timer = QTimer(self)
-        self._tooltip_timer.setSingleShot(True)
-        self._tooltip_timer.setInterval(220)
-        self._tooltip_timer.timeout.connect(self._show_tooltip)
-
-    def _show_tooltip(self) -> None:
-        tip = self.toolTip()
-        if tip and self.isVisible():
-            QToolTip.setFont(_clean_font(9.0))
-            QToolTip.showText(self.mapToGlobal(QPoint(self.width() // 2, self.height() + 4)), tip, self)
 
     def set_progress(self, progress: float) -> None:
         self._opacity = max(0.0, min(1.0, float(progress)))
@@ -242,28 +290,27 @@ class _VectorCircleButton(QWidget):
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
         self._hovered = True
-        if self.toolTip():
-            self._tooltip_timer.start()
+        self.hover_changed.emit(True)
         self.update()
 
     def leaveEvent(self, event) -> None:
         super().leaveEvent(event)
         self._hovered = False
         self._pressed = False
-        self._tooltip_timer.stop()
-        QToolTip.hideText()
+        self.hover_changed.emit(False)
         self.update()
 
     def hideEvent(self, event) -> None:
-        self._tooltip_timer.stop()
-        QToolTip.hideText()
+        if self._hovered or self._pressed:
+            self._hovered = False
+            self._pressed = False
+            self.hover_changed.emit(False)
         super().hideEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
-            self._tooltip_timer.stop()
-            QToolTip.hideText()
+            self.hover_changed.emit(False)
             self.update()
             event.accept()
             return
@@ -286,13 +333,13 @@ class _VectorCircleButton(QWidget):
         circle = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
 
         if self._kind == "stop":
-            fill = QColor("#D0D0D0") if self._pressed else (QColor("#F2F2F2") if self._hovered else QColor("#E4E4E4"))
+            fill = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fill)
             p.drawEllipse(circle)
-            p.setBrush(QColor("#0A0A0A"))
-            sq = 8.4
-            p.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 1.8, 1.8)
+            p.setBrush(QColor(BG_SURFACE))
+            sq = 7.6
+            p.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 1.6, 1.6)
         elif self._kind == "cancel":
             if self._pressed:
                 fill = QColor("#4A1B20")
@@ -300,40 +347,40 @@ class _VectorCircleButton(QWidget):
                 fg = QColor("#FFA4AC")
             elif self._hovered:
                 fill = QColor("#3A161A")
-                ring = QColor("#FF7680")
+                ring = QColor("#D9535F")
                 fg = QColor("#FF8A93")
             else:
-                fill = QColor("#0A0A0A")
-                ring = QColor("#31343D")
-                fg = QColor("#D5D5D5")
-            p.setPen(QPen(ring, 1.1))
+                fill = QColor(BG_SURFACE)
+                ring = QColor(BORDER_MAIN)
+                fg = QColor(TEXT_PRIMARY)
+            p.setPen(QPen(ring, 1.0))
             p.setBrush(fill)
             p.drawEllipse(circle)
-            pen = QPen(fg, 1.75)
+            pen = QPen(fg, 1.65)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(pen)
-            d = 3.8
+            d = 3.5
             p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
             p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
         else:
             if self._pressed:
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#333640"))
+                p.setBrush(QColor(BG_PRESSED))
                 p.drawEllipse(circle)
             elif self._hovered:
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor("#252730"))
+                p.setBrush(QColor(BG_HOVER))
                 p.drawEllipse(circle)
-            fg = QColor("#D5D5D5") if (self._hovered or self._pressed) else QColor("#B4B7C2")
+            fg = QColor(TEXT_PRIMARY) if (self._hovered or self._pressed) else QColor(TEXT_MUTED)
             pen = QPen(fg, 1.65)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             p.setPen(pen)
             p.setBrush(Qt.BrushStyle.NoBrush)
             path = QPainterPath()
-            path.moveTo(cx - 4.2, cy + 2.0)
-            path.lineTo(cx, cy - 2.3)
-            path.lineTo(cx + 4.2, cy + 2.0)
+            path.moveTo(cx - 4.0, cy + 1.8)
+            path.lineTo(cx, cy - 2.2)
+            path.lineTo(cx + 4.0, cy + 1.8)
             p.drawPath(path)
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -365,7 +412,7 @@ class _VectorCircleButton(QWidget):
 
 
 class _VectorPillButton(QWidget):
-    """Crisp custom-painted pill button with solid surfaces and grayscale-antialiased text."""
+    """Crisp custom-painted monochrome pill button with grayscale-antialiased text."""
 
     clicked = Signal()
 
@@ -465,20 +512,20 @@ class _VectorPillButton(QWidget):
         radius = rect.height() / 2.0
 
         if self._primary:
-            bg = QColor("#C2C2C2") if self._pressed else (QColor("#E5E5E5") if self._hovered else QColor("#D5D5D5"))
-            fg = QColor("#0A0A0A")
+            bg = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
+            fg = QColor(BG_SURFACE)
             painter.setPen(Qt.PenStyle.NoPen)
         else:
             if self._pressed:
-                bg = QColor("#2A2D36")
-                border = QColor("#4A4E5C")
+                bg = QColor(BG_PRESSED)
+                border = QColor(BORDER_HOVER)
             elif self._hovered:
-                bg = QColor("#22242C")
-                border = QColor("#434754")
+                bg = QColor(BG_HOVER)
+                border = QColor(BORDER_HOVER)
             else:
-                bg = QColor("#17181D")
-                border = QColor("#323540")
-            fg = QColor("#D5D5D5")
+                bg = QColor(BG_ELEVATED)
+                border = QColor(BORDER_MAIN)
+            fg = QColor(TEXT_PRIMARY)
             painter.setPen(QPen(border, 1.0))
 
         painter.setBrush(bg)
@@ -490,7 +537,7 @@ class _VectorPillButton(QWidget):
 
 
 class _HairlineDivider(QWidget):
-    """Crisp 1px horizontal divider separating content from a clean footer row."""
+    """Crisp 1px horizontal divider separating content from the footer row."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -500,11 +547,11 @@ class _HairlineDivider(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
         painter = QPainter(self)
-        painter.fillRect(0, 0, self.width(), 1, QColor("#24262E"))
+        painter.fillRect(0, 0, self.width(), 1, QColor(DIVIDER_COLOR))
 
 
 class _InsetWell(QWidget):
-    """Solid dark rounded container hosting borderless text without QSS border artifacts."""
+    """Solid dark neutral container hosting borderless text without QSS border artifacts."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -516,23 +563,33 @@ class _InsetWell(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#141416"))
+        painter.setBrush(QColor(BG_ELEVATED))
         painter.drawRoundedRect(rect, 10.0, 10.0)
 
 
+def _lerp_color(a: QColor, b: QColor, t: float) -> QColor:
+    f = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(round(a.red() + (b.red() - a.red()) * f)),
+        int(round(a.green() + (b.green() - a.green()) * f)),
+        int(round(a.blue() + (b.blue() - a.blue()) * f)),
+        int(round(a.alpha() + (b.alpha() - a.alpha()) * f)),
+    )
+
+
 class _OrbWindow(QWidget):
-    """Standalone click-draggable circular potato orb with a calm voice-reactive wire ring."""
+    """40px circular potato orb whose own border warbles with live voice FFT bands."""
 
     stop_requested = Signal()
     cancel_requested = Signal()
     orb_moved = Signal(int, int)
 
-    CANVAS_W = 148
-    CANVAS_H = 108
-    ORB_CX = 96
-    ORB_CY = 54
-    ORB_RADIUS = 26.0
-    WIRE_BASE_RADIUS = 30.5
+    CANVAS_W = 248
+    CANVAS_H = 88
+    ORB_CX = 204
+    ORB_CY = 44
+    ORB_RADIUS = 20.0
+    ICON_RADIUS = 16.0
 
     compute_wire_gain = staticmethod(compute_wire_gain)
 
@@ -546,10 +603,6 @@ class _OrbWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
-        self.setStyleSheet(
-            "QToolTip { background-color: #0A0A0A; color: #D5D5D5; border: 1px solid #2E313B; border-radius: 6px; padding: 4px 8px; }"
-        )
         self.setMouseTracking(True)
         self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
 
@@ -558,20 +611,36 @@ class _OrbWindow(QWidget):
             self._pixmap = QPixmap(str(icon_path))
 
         self._normalizer = _WireLevelNormalizer()
-        self._target_gain = 0.0
-        self._amp = 0.0
+        self._spec_norm = _SpectrumNormalizer(32)
+        self._has_live_spectrum = False
+        self._rms_gain = 0.0
+        self._target_bands = [0.0] * 32
+        self._smooth_bands = [0.0] * 32
+        self._target_energy = 0.0
+        self._energy = 0.0
         self._phase = 0.0
+
         self._hovered = False
         self._sat_progress = 0.0
         self._drag_offset: QPoint | None = None
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._stream_size_provider: Callable[[], tuple[int, int]] | None = None
 
-        self._cancel_btn = _VectorCircleButton("cancel", "Cancel Recording", self, size=26)
-        self._cancel_btn.clicked.connect(self.cancel_requested.emit)
+        self._tip_text = ""
+        self._tip_cy = 59.0
+        self._tip_progress = 0.0
+        self._tip_target = False
+        self._tip_font = _clean_font(9.0, QFont.Weight.Medium)
+        self._tip_anim = QVariantAnimation(self)
+        self._tip_anim.valueChanged.connect(self._on_tip_anim_step)
 
-        self._stop_btn = _VectorCircleButton("stop", "Stop Recording", self, size=26)
+        self._cancel_btn = _VectorCircleButton("cancel", "Cancel Recording", self, size=24)
+        self._cancel_btn.clicked.connect(self.cancel_requested.emit)
+        self._cancel_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Cancel Recording", 29.0, h))
+
+        self._stop_btn = _VectorCircleButton("stop", "Stop Recording", self, size=24)
         self._stop_btn.clicked.connect(self.stop_requested.emit)
+        self._stop_btn.hover_changed.connect(lambda h: self._on_satellite_hover("Stop Recording", 59.0, h))
 
         self._wire_timer = QTimer(self)
         self._wire_timer.setInterval(16)
@@ -609,10 +678,19 @@ class _OrbWindow(QWidget):
 
     def start_active(self) -> None:
         self._normalizer.reset()
-        self._target_gain = 0.0
-        self._amp = 0.0
+        self._spec_norm.reset()
+        self._has_live_spectrum = False
+        self._rms_gain = 0.0
+        self._target_bands = [0.0] * 32
+        self._smooth_bands = [0.0] * 32
+        self._target_energy = 0.0
+        self._energy = 0.0
         self._hovered = False
         self._sat_progress = 0.0
+        self._tip_text = ""
+        self._tip_progress = 0.0
+        self._tip_target = False
+        self._tip_anim.stop()
         self._position_satellites(0.0)
         self._wire_timer.start()
         self.show()
@@ -621,28 +699,83 @@ class _OrbWindow(QWidget):
         self._wire_timer.stop()
         self._retract_timer.stop()
         self._sat_anim.stop()
+        self._tip_anim.stop()
         self._hovered = False
         self._sat_progress = 0.0
+        self._tip_text = ""
+        self._tip_progress = 0.0
+        self._tip_target = False
         self._position_satellites(0.0)
         self.hide()
 
+    def set_spectrum(self, bands: list[float]) -> None:
+        self._has_live_spectrum = True
+        norm_bands, energy = self._spec_norm.update(bands)
+        self._target_bands = norm_bands
+        self._target_energy = energy
+
     def set_rms(self, rms: float) -> None:
-        self._target_gain = self._normalizer.update(rms)
+        gain = self._normalizer.update(rms)
+        self._rms_gain = gain
+        if not self._has_live_spectrum:
+            self._target_energy = gain
+            if gain <= 0.0:
+                self._target_bands = [0.0] * 32
+            else:
+                self._target_bands = [
+                    gain * (0.55 + 0.45 * math.sin(i * 0.45 + self._phase))
+                    for i in range(32)
+                ]
 
     def _tick_wire(self) -> None:
-        rate = 0.32 if self._target_gain > self._amp else 0.14
-        self._amp += (self._target_gain - self._amp) * rate
-        if self._amp < 0.002 and self._target_gain == 0.0:
-            self._amp = 0.0
-        self._phase += 0.075 + self._amp * 0.11
+        for i in range(32):
+            tgt = self._target_bands[i]
+            cur = self._smooth_bands[i]
+            rate = 0.48 if tgt > cur else 0.22
+            nxt = cur + (tgt - cur) * rate
+            if nxt < 0.004 and tgt <= 0.001:
+                nxt = 0.0
+            self._smooth_bands[i] = nxt
+
+        e_rate = 0.42 if self._target_energy > self._energy else 0.20
+        self._energy += (self._target_energy - self._energy) * e_rate
+        if self._energy < 0.003 and self._target_energy <= 0.001:
+            self._energy = 0.0
+        self._phase += 0.16 + self._energy * 0.22
         self.update()
+
+    def _on_tip_anim_step(self, value) -> None:
+        self._tip_progress = float(value)
+        if self._tip_progress <= 0.01 and not self._tip_target:
+            self._tip_text = ""
+        self.update()
+
+    def _on_satellite_hover(self, label: str, cy: float, hovered: bool) -> None:
+        if hovered:
+            self._tip_text = label
+            self._tip_cy = cy
+            self._tip_target = True
+            self._tip_anim.stop()
+            self._tip_anim.setDuration(130)
+            self._tip_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._tip_anim.setStartValue(self._tip_progress)
+            self._tip_anim.setEndValue(1.0)
+            self._tip_anim.start()
+        elif self._tip_text == label:
+            self._tip_target = False
+            self._tip_anim.stop()
+            self._tip_anim.setDuration(90)
+            self._tip_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+            self._tip_anim.setStartValue(self._tip_progress)
+            self._tip_anim.setEndValue(0.0)
+            self._tip_anim.start()
 
     def _position_satellites(self, p: float) -> None:
         self._sat_progress = p
-        c_cx = self.ORB_CX + (46.0 - self.ORB_CX) * p
-        c_cy = self.ORB_CY + (35.0 - self.ORB_CY) * p
-        s_cx = self.ORB_CX + (46.0 - self.ORB_CX) * p
-        s_cy = self.ORB_CY + (73.0 - self.ORB_CY) * p
+        c_cx = self.ORB_CX + (164.0 - self.ORB_CX) * p
+        c_cy = self.ORB_CY + (29.0 - self.ORB_CY) * p
+        s_cx = self.ORB_CX + (164.0 - self.ORB_CX) * p
+        s_cy = self.ORB_CY + (59.0 - self.ORB_CY) * p
         half_c = self._cancel_btn.width() / 2.0
         half_s = self._stop_btn.width() / 2.0
         self._cancel_btn.move(int(round(c_cx - half_c)), int(round(c_cy - half_c)))
@@ -666,13 +799,13 @@ class _OrbWindow(QWidget):
     def _is_in_orb(self, pos: QPoint) -> bool:
         dx = pos.x() - self.ORB_CX
         dy = pos.y() - self.ORB_CY
-        return (dx * dx + dy * dy) <= (36 * 36)
+        return (dx * dx + dy * dy) <= (28 * 28)
 
     def _is_in_hover_zone(self, pos: QPoint) -> bool:
         if self._is_in_orb(pos):
             return True
         if self._hovered or self._sat_progress > 0.05:
-            return 22 <= pos.x() <= 134 and 14 <= pos.y() <= 96
+            return 146 <= pos.x() <= 236 and 10 <= pos.y() <= 78
         return False
 
     def enterEvent(self, event) -> None:
@@ -724,6 +857,54 @@ class _OrbWindow(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def _paint_embedded_tooltip(self, painter: QPainter) -> None:
+        p = self._tip_progress
+        if p <= 0.02 or not self._tip_text:
+            return
+
+        fm = QFontMetrics(self._tip_font)
+        tip_w = float(fm.horizontalAdvance(self._tip_text) + 18)
+        tip_h = 24.0
+        right_x = 152.0 - 6.0 * p
+        left_x = max(2.0, right_x - tip_w)
+        top_y = self._tip_cy - tip_h / 2.0
+        rect = QRectF(left_x + 0.5, top_y + 0.5, tip_w - 1.0, tip_h - 1.0)
+        radius = (tip_h - 1.0) / 2.0
+
+        def draw_pill(target: QPainter, target_rect: QRectF) -> None:
+            target.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            target.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            target.setPen(Qt.PenStyle.NoPen)
+            target.setBrush(QColor(BG_SURFACE))
+            target.drawRoundedRect(target_rect, radius, radius)
+
+            target.setBrush(Qt.BrushStyle.NoBrush)
+            target.setPen(QPen(QColor(BORDER_MAIN), 1.0))
+            target.drawRoundedRect(target_rect, radius, radius)
+
+            target.setFont(self._tip_font)
+            target.setPen(QColor(TEXT_PRIMARY))
+            target.drawText(target_rect, Qt.AlignmentFlag.AlignCenter, self._tip_text)
+
+        if p >= 0.99:
+            draw_pill(painter, rect)
+            return
+
+        dpr = self.devicePixelRatioF() or 1.0
+        iw = max(1, int(round((tip_w + 2.0) * dpr)))
+        ih = max(1, int(round((tip_h + 2.0) * dpr)))
+        buf = QImage(iw, ih, QImage.Format.Format_ARGB32_Premultiplied)
+        buf.setDevicePixelRatio(dpr)
+        buf.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(buf)
+        draw_pill(bp, QRectF(1.0, 1.0, tip_w - 1.0, tip_h - 1.0))
+        bp.end()
+
+        painter.save()
+        painter.setOpacity(p)
+        painter.drawImage(QPointF(left_x - 0.5, top_y - 0.5), buf)
+        painter.restore()
+
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
         painter = QPainter(self)
@@ -736,59 +917,66 @@ class _OrbWindow(QWidget):
 
         for k in range(7, 0, -1):
             frac = k / 7.0
-            sr = r + 8.5 * frac
-            dy = 2.8 * frac
-            alpha = int(18.0 * ((1.0 - frac * 0.85) ** 2))
+            sr = r + 7.5 * frac
+            dy = 2.5 * frac
+            alpha = int(15.0 * ((1.0 - frac * 0.85) ** 2))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(0, 0, 0, alpha))
             painter.drawEllipse(QRectF(cx - sr, cy - sr + dy, sr * 2.0, sr * 2.0))
 
-        # Gentle calm idle swirl modulated smoothly upward with microphone amplitude
-        pts = 96
-        wire_path = QPainterPath()
-        p1 = self._phase
-        p2 = self._phase * 1.35
-
-        for idx in range(pts + 1):
-            theta = (idx / float(pts)) * math.tau
-            idle_wave = 0.55 * math.sin(2.0 * theta + p1)
-            active_wave = self._amp * (
-                2.2 * math.sin(2.0 * theta + p1)
-                + 1.5 * math.sin(3.0 * theta - p2)
-            )
-            rad = self.WIRE_BASE_RADIUS + idle_wave + active_wave
-            px = cx + rad * math.cos(theta)
-            py = cy + rad * math.sin(theta)
-            if idx == 0:
-                wire_path.moveTo(px, py)
+        # Build continuous closed voice-frequency wire path as the icon's own border
+        pts = 64
+        ring_pts: list[QPointF] = []
+        for k in range(pts):
+            theta = (k / float(pts)) * math.tau
+            bi = k if k < 32 else (63 - k)
+            env = self._smooth_bands[bi]
+            if env <= 0.0:
+                disp = 0.0
             else:
-                wire_path.lineTo(px, py)
+                wave = (
+                    math.sin(self._phase * 2.4 + k * 0.85) * 0.65
+                    + math.cos(self._phase * 3.7 - k * 1.45) * 0.35
+                )
+                disp = max(-2.2, min(8.0, env * (3.2 + 4.8 * wave)))
+            rad = r + disp
+            ring_pts.append(QPointF(cx + rad * math.cos(theta), cy + rad * math.sin(theta)))
+
+        wire_path = QPainterPath()
+        start_mid = QPointF(
+            0.5 * (ring_pts[-1].x() + ring_pts[0].x()),
+            0.5 * (ring_pts[-1].y() + ring_pts[0].y()),
+        )
+        wire_path.moveTo(start_mid)
+        for i in range(pts):
+            nxt = ring_pts[(i + 1) % pts]
+            mid = QPointF(
+                0.5 * (ring_pts[i].x() + nxt.x()),
+                0.5 * (ring_pts[i].y() + nxt.y()),
+            )
+            wire_path.quadTo(ring_pts[i], mid)
         wire_path.closeSubpath()
 
-        halo_alpha = int(85 + 75 * self._amp)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(0, 0, 0, halo_alpha), 3.0))
-        painter.drawPath(wire_path)
-
-        wire_alpha = int(165 + 88 * self._amp)
-        painter.setPen(QPen(QColor(255, 255, 255, wire_alpha), 1.5))
-        painter.drawPath(wire_path)
-
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#0A0A0A"))
-        painter.drawEllipse(QRectF(cx - r, cy - r, r * 2.0, r * 2.0))
+        painter.setBrush(QColor(BG_SURFACE))
+        painter.drawPath(wire_path)
 
         if self._pixmap is not None:
+            ir = self.ICON_RADIUS
             clip = QPainterPath()
-            clip.addEllipse(QRectF(cx - r, cy - r, r * 2.0, r * 2.0))
+            clip.addEllipse(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0))
             painter.save()
             painter.setClipPath(clip)
-            painter.drawPixmap(QRectF(cx - r, cy - r, r * 2.0, r * 2.0).toRect(), self._pixmap)
+            painter.drawPixmap(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0).toRect(), self._pixmap)
             painter.restore()
 
+        border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), self._energy)
+        border_w = 1.0 + 0.55 * self._energy
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 44), 1.0))
-        painter.drawEllipse(QRectF(cx - r + 0.5, cy - r + 0.5, r * 2.0 - 1.0, r * 2.0 - 1.0))
+        painter.setPen(QPen(border_col, border_w))
+        painter.drawPath(wire_path)
+
+        self._paint_embedded_tooltip(painter)
 
 
 class _ScrollingTickerWidget(QWidget):
@@ -867,7 +1055,7 @@ class _ScrollingTickerWidget(QWidget):
         fm = QFontMetrics(self._font)
         text_w = fm.horizontalAdvance(self._text)
         avail = max(10, self.width() - 6)
-        text_color = QColor("#8E919B") if self._is_placeholder else QColor("#D5D5D5")
+        text_color = QColor(TEXT_MUTED) if self._is_placeholder else QColor(TEXT_PRIMARY)
 
         if text_w <= avail:
             draw_x = 2
@@ -907,7 +1095,7 @@ class _ScrollingTickerWidget(QWidget):
 
 
 class _StreamWindow(QWidget):
-    """Detached right-side frosted transcript capsule with deterministic expand/retract sizing."""
+    """Detached right-side monochrome transcript capsule with deterministic expand/retract sizing."""
 
     paste_original_requested = Signal()
     paste_current_requested = Signal()
@@ -936,10 +1124,10 @@ class _StreamWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
 
         self._state = "hidden"
         self._expanded = False
+        self._last_raw_text = ""
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._orb_center = (960, 44)
         self._hiding_after_fade = False
@@ -966,37 +1154,30 @@ class _StreamWindow(QWidget):
 
     def _build_ui(self) -> None:
         self.setStyleSheet(
-            """
-            QToolTip {
-                background-color: #0A0A0A;
-                color: #D5D5D5;
-                border: 1px solid #2E313B;
-                border-radius: 6px;
-                padding: 4px 8px;
-            }
-            QPlainTextEdit {
+            f"""
+            QPlainTextEdit {{
                 background: transparent;
-                color: #D5D5D5;
+                color: {TEXT_PRIMARY};
                 border: none;
                 padding: 0px;
-                selection-background-color: #D5D5D5;
-                selection-color: #0A0A0A;
-            }
-            QScrollBar:vertical {
+                selection-background-color: {TEXT_PRIMARY};
+                selection-color: {BG_SURFACE};
+            }}
+            QScrollBar:vertical {{
                 background: transparent;
                 width: 6px;
                 margin: 2px 0px;
-            }
-            QScrollBar::handle:vertical {
-                background: rgba(255, 255, 255, 56);
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba(213, 213, 213, 48);
                 border-radius: 3px;
                 min-height: 20px;
-            }
+            }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
                 background: transparent;
                 height: 0px;
-            }
+            }}
             """
         )
 
@@ -1014,7 +1195,6 @@ class _StreamWindow(QWidget):
 
         self._ticker = _ScrollingTickerWidget(self._compact_panel)
         self._ticker.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._ticker.setToolTip("Click to expand full raw transcript")
         self._ticker.clicked.connect(self.expand_drawer)
         compact_row.addWidget(self._ticker, 1)
 
@@ -1041,7 +1221,7 @@ class _StreamWindow(QWidget):
 
         self._drawer_title = QLabel("Raw · 00:00", self._expanded_panel)
         self._drawer_title.setFont(_clean_font(9.0, QFont.Weight.DemiBold))
-        self._drawer_title.setStyleSheet("color: #8E919B; background: transparent; border: none;")
+        self._drawer_title.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
         exp_foot.addWidget(self._drawer_title)
         exp_foot.addStretch(1)
 
@@ -1069,13 +1249,13 @@ class _StreamWindow(QWidget):
 
         self._confirm_title = QLabel("Choose paste target", self._confirm_panel)
         self._confirm_title.setFont(_clean_font(10.0, QFont.Weight.Bold))
-        self._confirm_title.setStyleSheet("color: #D5D5D5; background: transparent; border: none;")
+        self._confirm_title.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
         conf_layout.addWidget(self._confirm_title)
 
         self._confirm_sub = QLabel("", self._confirm_panel)
         self._confirm_sub.setWordWrap(True)
         self._confirm_sub.setFont(_clean_font(9.0))
-        self._confirm_sub.setStyleSheet("color: #9A9DA8; background: transparent; border: none;")
+        self._confirm_sub.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
         conf_layout.addWidget(self._confirm_sub)
 
         confirm_well = _InsetWell(self._confirm_panel)
@@ -1167,7 +1347,7 @@ class _StreamWindow(QWidget):
             vis_x = orb_cx - vis_w // 2
             vis_y = orb_cy - (20 if self._state == "confirm" else vis_h // 2)
         else:
-            vis_x = orb_cx + 42
+            vis_x = orb_cx + 34
             vis_y = orb_cy - (self.COMPACT_H // 2)
 
         geo = self._avail_geo
@@ -1269,6 +1449,7 @@ class _StreamWindow(QWidget):
         self._set_focusable(False)
         self._state = "listening"
         self._expanded = False
+        self._last_raw_text = ""
         self._avail_geo = avail_geo
         self._orb_center = (orb_cx, orb_cy)
 
@@ -1295,9 +1476,33 @@ class _StreamWindow(QWidget):
         text = full_raw or ticker_tail
         if text:
             self._ticker.set_text(text, placeholder=False)
-        self._raw_drawer.setPlainText(full_raw)
+        if full_raw == self._last_raw_text:
+            return
+
         sb = self._raw_drawer.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        prev_val = sb.value()
+        prev_max = sb.maximum()
+        follow_bottom = (not sb.isSliderDown()) and ((prev_max <= 0) or ((prev_max - prev_val) <= 4))
+
+        cursor = self._raw_drawer.textCursor()
+        has_sel = cursor.hasSelection()
+        sel_anchor = cursor.anchor()
+        sel_pos = cursor.position()
+
+        self._last_raw_text = full_raw
+        self._raw_drawer.setPlainText(full_raw)
+
+        if has_sel:
+            new_len = len(full_raw)
+            c = self._raw_drawer.textCursor()
+            c.setPosition(min(sel_anchor, new_len))
+            c.setPosition(min(sel_pos, new_len), QTextCursor.MoveMode.KeepAnchor)
+            self._raw_drawer.setTextCursor(c)
+
+        if follow_bottom:
+            sb.setValue(sb.maximum())
+        else:
+            sb.setValue(min(prev_val, sb.maximum()))
 
     def show_processing(self, label: str) -> None:
         self._size_anim.stop()
@@ -1387,25 +1592,25 @@ class _StreamWindow(QWidget):
         steps = 7
         for k in range(steps, 0, -1):
             frac = k / float(steps)
-            expand = 8.5 * frac
-            dy = 3.0 * frac
-            alpha = int(16.0 * ((1.0 - frac * 0.85) ** 2))
+            expand = 7.5 * frac
+            dy = 2.5 * frac
+            alpha = int(15.0 * ((1.0 - frac * 0.85) ** 2))
             srect = rect.adjusted(-expand, -expand + dy, expand, expand + dy)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(0, 0, 0, alpha))
             painter.drawRoundedRect(srect, radius + expand * 0.5, radius + expand * 0.5)
 
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#0A0A0A"))
+        painter.setBrush(QColor(BG_SURFACE))
         painter.drawRoundedRect(rect, radius, radius)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor("#2E313B"), 1.0))
+        painter.setPen(QPen(QColor(BORDER_MAIN), 1.0))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), max(1.0, radius - 0.5), max(1.0, radius - 0.5))
 
 
 class FloatingOverlay(QObject):
-    """Coordinates the detached vibrating-wire potato orb and right-side expandable stream."""
+    """Coordinates the 40px live-waveform potato orb and right-side expandable stream."""
 
     stop_requested = Signal()
     cancel_requested = Signal()
@@ -1458,11 +1663,15 @@ class FloatingOverlay(QObject):
         self._orb.set_rms(rms)
         self._stream.update_elapsed(elapsed_s)
 
+    def update_live_spectrum(self, bands: list[float]) -> None:
+        self._orb.set_spectrum(bands)
+
     def update_live_transcript(self, full_raw: str, ticker_tail: str) -> None:
         self._stream.update_live_transcript(full_raw, ticker_tail)
 
     def show_processing(self, label: str = "Cleaning...") -> None:
         self._orb.set_rms(0.0)
+        self._orb.set_spectrum([0.0] * 32)
         self._stream.show_processing(label)
 
     def show_confirm_delivery(
