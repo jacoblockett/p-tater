@@ -102,3 +102,20 @@ def test_build_detector_modes_and_vk_helpers():
     assert not chord_det.process_event(resolve_vk("rshift"), True)
     assert not chord_det.process_event(resolve_vk("lctrl"), True)
     assert chord_det.process_event(resolve_vk("f9"), True)
+
+
+def test_chord_detector_recovers_from_stuck_modifier_and_timestamp_expiry():
+    lctrl = resolve_vk("lctrl")
+    space = resolve_vk("space")
+
+    # Timestamp aging (>12s) drops stale modifier without key-up
+    det = ChordDetector("lctrl+space")
+    assert not det.process_event(lctrl, True, 1.0)
+    assert not det.process_event(space, True, 20.0)
+
+    # Live Win32 key-down probe drops stuck modifier immediately if no longer physically held
+    physically_down: set[int] = {lctrl}
+    det_probe = ChordDetector("lctrl+space", is_vk_down_fn=lambda vk: vk in physically_down)
+    assert not det_probe.process_event(lctrl, True, 1.0)
+    physically_down.clear()  # Missed key-up across UAC / lock screen
+    assert not det_probe.process_event(space, True, 2.0)

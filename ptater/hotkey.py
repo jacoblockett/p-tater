@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Callable
 
+from ptater.win32_api import is_vk_down as _win_is_vk_down
+
 HOTKEY_MODES = ("double_tap", "single_key", "chord")
 MAX_CHORD_KEYS = 3
 
@@ -353,7 +355,12 @@ class DoubleTapDetector:
 class ChordDetector:
     """Pure state machine for modifier + key chord (or single dedicated key) detection."""
 
-    def __init__(self, chord_spec: str) -> None:
+    def __init__(
+        self,
+        chord_spec: str,
+        *,
+        is_vk_down_fn: Callable[[int], bool] | None = None,
+    ) -> None:
         parts = [p.strip().lower() for p in chord_spec.split("+") if p.strip()]
         if not parts:
             raise ValueError("Empty chord specification")
@@ -364,37 +371,55 @@ class ChordDetector:
                 self.required_groups.append(MODIFIER_ALIAS_GROUPS[mod])
             else:
                 self.required_groups.append((resolve_vk(mod),))
-        self._pressed_vks: set[int] = set()
+        self._pressed_vks: dict[int, float] = {}
         self._fired_for_hold = False
+        self._is_vk_down_fn = is_vk_down_fn
 
     def reset(self) -> None:
         self._pressed_vks.clear()
         self._fired_for_hold = False
 
+    def _prune_stale(self, now_s: float) -> None:
+        if now_s > 0.0:
+            stale = [vk for vk, ts in self._pressed_vks.items() if ts > 0.0 and (now_s - ts) > 12.0]
+            for vk in stale:
+                self._pressed_vks.pop(vk, None)
+        if self._is_vk_down_fn is not None:
+            dead = [vk for vk in self._pressed_vks if not self._is_vk_down_fn(vk)]
+            for vk in dead:
+                self._pressed_vks.pop(vk, None)
+
     def process_event(self, vk: int, is_down: bool, now_s: float = 0.0) -> bool:
         if is_down:
+            self._prune_stale(now_s)
             already_down = vk in self._pressed_vks
-            self._pressed_vks.add(vk)
+            self._pressed_vks[vk] = now_s
             if vk == self.main_vk and not already_down and not self._fired_for_hold:
                 if all(any(m in self._pressed_vks for m in grp) for grp in self.required_groups):
                     self._fired_for_hold = True
                     return True
             return False
 
-        self._pressed_vks.discard(vk)
+        self._pressed_vks.pop(vk, None)
         if vk == self.main_vk:
             self._fired_for_hold = False
         return False
 
 
-def build_detector(hotkey_mode: str, hotkey_key: str, double_tap_ms: int = 380):
+def build_detector(
+    hotkey_mode: str,
+    hotkey_key: str,
+    double_tap_ms: int = 380,
+    *,
+    is_vk_down_fn: Callable[[int], bool] | None = None,
+):
     mode = normalize_hotkey_mode(hotkey_mode)
     keys = split_hotkey_keys(hotkey_key) or ["rctrl"]
     if mode == "double_tap":
         return DoubleTapDetector(resolve_vk(keys[0]), threshold_ms=double_tap_ms)
     if mode == "single_key":
-        return ChordDetector(keys[0])
-    return ChordDetector(join_hotkey_keys(keys[:MAX_CHORD_KEYS]))
+        return ChordDetector(keys[0], is_vk_down_fn=is_vk_down_fn)
+    return ChordDetector(join_hotkey_keys(keys[:MAX_CHORD_KEYS]), is_vk_down_fn=is_vk_down_fn)
 
 
 class GlobalHotkeyListener:
@@ -414,7 +439,10 @@ class GlobalHotkeyListener:
         double_tap_ms: int,
         on_trigger: Callable[[], None],
     ) -> None:
-        self._detector = build_detector(hotkey_mode, hotkey_key, double_tap_ms)
+        self._vk_probe = _win_is_vk_down if os.name == "nt" else None
+        self._detector = build_detector(
+            hotkey_mode, hotkey_key, double_tap_ms, is_vk_down_fn=self._vk_probe
+        )
         self._on_trigger = on_trigger
         self._lock = threading.Lock()
         self._suspended = False
@@ -428,7 +456,9 @@ class GlobalHotkeyListener:
 
     def reconfigure(self, hotkey_mode: str, hotkey_key: str, double_tap_ms: int) -> None:
         with self._lock:
-            self._detector = build_detector(hotkey_mode, hotkey_key, double_tap_ms)
+            self._detector = build_detector(
+                hotkey_mode, hotkey_key, double_tap_ms, is_vk_down_fn=self._vk_probe
+            )
 
     def set_suspended(self, suspended: bool) -> None:
         """Pause or resume hook dispatch (used while capturing keybinds in Settings)."""
@@ -456,7 +486,9 @@ class GlobalHotkeyListener:
     def stop(self) -> None:
         self._stop_event.set()
         if os.name == "nt" and self._thread_id:
-            ctypes.windll.user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
+            from ptater.win32_api import user32
+
+            user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
@@ -464,27 +496,12 @@ class GlobalHotkeyListener:
 
     def _run_win32_loop(self) -> None:
         from ctypes import wintypes
+        from ptater.win32_api import HOOKPROC, KBDLLHOOKSTRUCT, kernel32, user32
 
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
         self._thread_id = kernel32.GetCurrentThreadId()
-
-        class KBDLLHOOKSTRUCT(ctypes.Structure):
-            _fields_ = [
-                ("vkCode", wintypes.DWORD),
-                ("scanCode", wintypes.DWORD),
-                ("flags", wintypes.DWORD),
-                ("time", wintypes.DWORD),
-                ("dwExtraInfo", ctypes.c_size_t),
-            ]
-
-        LRESULT = ctypes.c_ssize_t
-        HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-
-        user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-        user32.CallNextHookEx.restype = LRESULT
-        user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
-        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        msg = wintypes.MSG()
+        # Ensure the thread message queue exists before signaling _ready so PostThreadMessageW never drops WM_QUIT.
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
         def low_level_handler(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0:
@@ -513,9 +530,12 @@ class GlobalHotkeyListener:
 
         self._hook_proc = HOOKPROC(low_level_handler)
         self._hook_handle = user32.SetWindowsHookExW(self.WH_KEYBOARD_LL, self._hook_proc, None, 0)
+        if not self._hook_handle:
+            self.last_error = "Failed to install Windows global keyboard hook."
+            self._ready.set()
+            return
         self._ready.set()
 
-        msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
@@ -523,6 +543,32 @@ class GlobalHotkeyListener:
         if self._hook_handle:
             user32.UnhookWindowsHookEx(self._hook_handle)
             self._hook_handle = None
+
+    @staticmethod
+    def _open_linux_keyboards(evdev, existing_paths: set[str]) -> list[tuple[str, object]]:
+        opened: list[tuple[str, object]] = []
+        for dev_path in evdev.list_devices():
+            if dev_path in existing_paths:
+                continue
+            try:
+                dev = evdev.InputDevice(dev_path)
+            except OSError:
+                continue
+            low_name = (dev.name or "").lower()
+            if any(skip in low_name for skip in ("ydotool", "uinput", "ptater")):
+                dev.close()
+                continue
+            try:
+                caps = dev.capabilities(verbose=False)
+            except OSError:
+                dev.close()
+                continue
+            key_codes = set(caps.get(1, ()))
+            if key_codes & {29, 97, 30}:
+                opened.append((dev_path, dev))
+            else:
+                dev.close()
+        return opened
 
     def _run_linux_evdev_loop(self) -> None:
         import select
@@ -534,22 +580,8 @@ class GlobalHotkeyListener:
             self._ready.set()
             return
 
-        devices = []
-        for dev_path in evdev.list_devices():
-            try:
-                dev = evdev.InputDevice(dev_path)
-            except OSError:
-                continue
-            low_name = (dev.name or "").lower()
-            if any(skip in low_name for skip in ("ydotool", "uinput", "ptater")):
-                dev.close()
-                continue
-            caps = dev.capabilities(verbose=False)
-            key_codes = set(caps.get(1, ()))
-            if key_codes & {29, 97, 30}:
-                devices.append(dev)
-            else:
-                dev.close()
+        dev_by_path: dict[str, object] = dict(self._open_linux_keyboards(evdev, set()))
+        devices = list(dev_by_path.values())
 
         if not devices:
             self.last_error = (
@@ -559,9 +591,19 @@ class GlobalHotkeyListener:
             self._ready.set()
             return
 
+        last_scan = time.monotonic()
         self._ready.set()
         try:
-            while not self._stop_event.is_set() and devices:
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                if not devices or (now - last_scan) >= 3.0:
+                    last_scan = now
+                    for path, dev in self._open_linux_keyboards(evdev, set(dev_by_path.keys())):
+                        dev_by_path[path] = dev
+                        devices.append(dev)
+                if not devices:
+                    self._stop_event.wait(0.5)
+                    continue
                 try:
                     readable, _, _ = select.select(devices, [], [], 0.25)
                 except (OSError, ValueError):
@@ -591,10 +633,14 @@ class GlobalHotkeyListener:
                     except OSError:
                         if dev in devices:
                             devices.remove(dev)
+                        for p, d in list(dev_by_path.items()):
+                            if d is dev:
+                                del dev_by_path[p]
                         try:
                             dev.close()
                         except OSError:
                             pass
+                        last_scan = 0.0
         finally:
             for dev in devices:
                 try:
