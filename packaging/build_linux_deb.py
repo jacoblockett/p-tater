@@ -1,4 +1,4 @@
-"""Pure-Python builder for the native Debian/Ubuntu package p-tater_0.1.0_all.deb."""
+"""Pure-Python builder for the native Debian/Ubuntu package."""
 
 from __future__ import annotations
 
@@ -9,10 +9,13 @@ import time
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_OUTPUT = REPO_ROOT / "dist" / "installer" / "p-tater_0.1.0_all.deb"
+_INIT_NS: dict[str, object] = {}
+exec((REPO_ROOT / "ptater" / "__init__.py").read_text(encoding="utf-8"), _INIT_NS)
+VERSION = str(_INIT_NS["__version__"])
+DEFAULT_OUTPUT = REPO_ROOT / "dist" / "installer" / f"p-tater_{VERSION}_all.deb"
 
-CONTROL_TEXT = """Package: p-tater
-Version: 0.1.0
+CONTROL_TEXT = f"""Package: p-tater
+Version: {VERSION}
 Section: sound
 Priority: optional
 Architecture: all

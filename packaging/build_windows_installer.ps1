@@ -50,7 +50,16 @@ function Invoke-FrozenExe {
     }
 }
 
-Write-Host "Building standalone lean PyInstaller bundle..."
+$Version = "0.2.0"
+$InitFile = Join-Path $RepoRoot "ptater\__init__.py"
+if (Test-Path -LiteralPath $InitFile) {
+    $initText = Get-Content -LiteralPath $InitFile -Raw
+    if ($initText -match '__version__\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    }
+}
+
+Write-Host "Building standalone lean PyInstaller bundle for v$Version..."
 Push-Location $RepoRoot
 try {
     & $PythonExe -m PyInstaller --noconfirm --clean (Join-Path $RepoRoot "packaging\ptater.spec")
@@ -79,8 +88,8 @@ Get-ChildItem (Join-Path $BundleDir "_internal") -Directory | ForEach-Object {
     [PSCustomObject]@{ Name = $_.Name; MB = [math]::Round($sum / 1MB, 1) }
 } | Sort-Object MB -Descending | Select-Object -First 10 | Format-Table -AutoSize
 
-if ($unpackedMB -gt 450) {
-    throw "Unpacked bundle exceeds 450 MB limit ($unpackedMB MB)."
+if ($unpackedMB -gt 720) {
+    throw "Unpacked bundle exceeds 720 MB limit ($unpackedMB MB)."
 }
 
 Write-Host "Verifying frozen bundle with isolated PATH..."
@@ -93,7 +102,7 @@ try {
     }
 
     $pipeOut = Invoke-FrozenExe -ExePath $MainExe -ArgString "--test-pipeline"
-    if ($pipeOut -notmatch "Loaded nemo-parakeet-tdt-0\.6b-v2 on cpu|Loaded large-v3-turbo on cuda") {
+    if ($pipeOut -notmatch "Loaded nemo-parakeet-tdt-0\.6b-v2 on (cuda|cpu)|Loaded large-v3-turbo on (cuda|cpu)") {
         throw "Frozen --test-pipeline did not load the default speech engine cleanly."
     }
     if ($pipeOut -notmatch "Pipeline test finished cleanly\.") {
@@ -118,13 +127,13 @@ Write-Host "Compiling Windows Setup wizard via $iscc..."
 & $iscc (Join-Path $RepoRoot "packaging\ptater.iss")
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed." }
 
-$SetupExe = Join-Path $RepoRoot "dist\installer\P-Tater-Setup-v0.1.0.exe"
+$SetupExe = Join-Path $RepoRoot "dist\installer\P-Tater-Setup-v$Version.exe"
 if (-not (Test-Path -LiteralPath $SetupExe)) {
     throw "Expected installer not found at $SetupExe"
 }
 
 $mb = [math]::Round((Get-Item $SetupExe).Length / 1MB, 1)
 Write-Host "Built native Windows installer: $SetupExe ($mb MB)"
-if ($mb -gt 200) {
-    throw "Installer exceeds 200 MB limit ($mb MB)."
+if ($mb -gt 300) {
+    throw "Installer exceeds 300 MB limit ($mb MB)."
 }

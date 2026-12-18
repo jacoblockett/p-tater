@@ -3,7 +3,7 @@
 [Setup]
 AppId={{8E9D5C4A-3B72-4D9E-A8F1-5C21B60A9E12}
 AppName=P-Tater
-AppVersion=0.1.0
+AppVersion=0.2.0
 AppPublisher=P-Tater
 AppPublisherURL=https://github.com/jacoblockett/p-tater
 AppSupportURL=https://github.com/jacoblockett/p-tater/issues
@@ -16,7 +16,7 @@ SetupIconFile=..\assets\potato.ico
 UninstallDisplayIcon={app}\P-Tater.exe
 UninstallDisplayName=P-Tater
 OutputDir=..\dist\installer
-OutputBaseFilename=P-Tater-Setup-v0.1.0
+OutputBaseFilename=P-Tater-Setup-v0.2.0
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern

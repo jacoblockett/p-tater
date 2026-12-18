@@ -182,6 +182,8 @@ def _keep_bundle_entry(entry: tuple[str, str, str]) -> bool:
         return False
     if dest.endswith("opengl32sw.dll") or dest == "pyside6/opengl32sw.dll":
         return False
+    if "onnxruntime_providers_tensorrt" in dest:
+        return False
     base = dest.rsplit("/", 1)[-1]
     cuda_tokens = ("cublas", "cudnn", "cudart", "nvrtc", "curand", "cufft", "cusparse", "cusolver")
     if any(token in base for token in cuda_tokens):
