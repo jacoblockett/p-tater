@@ -54,6 +54,8 @@ class AppConfig:
     hotkey_key: str = "rctrl"
     double_tap_ms: int = 380
     cleanup_enabled: bool = True
+    gpu_context_cleanup: bool = True
+    hide_live_transcription: bool = False
     asr_engine: str = "parakeet"
     parakeet_model: str = "nemo-parakeet-tdt-0.6b-v2"
     whisper_model: str = "large-v3-turbo"
@@ -62,8 +64,8 @@ class AppConfig:
     noise_suppression: str = "medium"
     pause_threshold_s: float = 0.85
     long_pause_threshold_s: float = 1.8
-    idle_unload_minutes: int = 0
-    preload_whisper: bool = True
+    idle_unload_minutes: int = 5
+    preload_whisper: bool = False
     overlay_pos: list[int] | None = None
     start_with_windows: bool = False
 
@@ -92,6 +94,8 @@ def load_config(path: Path | None = None) -> AppConfig:
     if "noise_suppression" in filtered:
         filtered["noise_suppression"] = normalize_suppression_level(filtered["noise_suppression"])
     filtered["context_lookback_enabled"] = bool(filtered.get("context_lookback_enabled", False))
+    filtered["gpu_context_cleanup"] = bool(filtered.get("gpu_context_cleanup", True))
+    filtered["hide_live_transcription"] = bool(filtered.get("hide_live_transcription", False))
     return AppConfig(**filtered)
 
 

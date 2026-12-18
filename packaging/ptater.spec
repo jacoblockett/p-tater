@@ -13,6 +13,7 @@ IS_WIN = sys.platform == "win32"
 
 datas: list[tuple[str, str]] = [
     (str(REPO / "assets"), "assets"),
+    (str(REPO / "THIRD_PARTY_NOTICES.txt"), "."),
 ]
 binaries: list[tuple[str, str]] = []
 hiddenimports: list[str] = [
@@ -35,6 +36,7 @@ hiddenimports: list[str] = [
     "ptater.ui.history_dialog",
     "ptater.ui.overlay",
     "ptater.ui.settings_dialog",
+    "ptater.vram_guard",
     "deepfilter_stream",
     "onnx_asr",
     "onnxruntime",

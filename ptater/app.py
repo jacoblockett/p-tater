@@ -26,6 +26,7 @@ from ptater.config import (
 )
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
+from ptater.lookback import TwoStageCleanupPipeline
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TERMINAL_PROCESSES,
@@ -43,6 +44,7 @@ from ptater.transcriber import StreamingSession, WhisperEngine, create_asr_engin
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
+from ptater.vram_guard import VramPressureMonitor
 
 _LOG = logging.getLogger("ptater")
 
@@ -115,6 +117,7 @@ class PTaterApp(QObject):
     _sig_startup_error = Signal(str)
     _sig_finalize_done = Signal(str, str, float, str, str)
     _sig_finalize_error = Signal(str)
+    _sig_vram_pressure = Signal(str)
 
     def __init__(self, app: QApplication) -> None:
         super().__init__()
@@ -129,6 +132,7 @@ class PTaterApp(QObject):
         self._store = HistoryStore()
         self._whisper = create_asr_engine(self._config)
         self._cleaner = PurposeBuiltCleaner()
+        self._two_stage = TwoStageCleanupPipeline(self._cleaner)
         self._denoiser = NoiseSuppressor()
 
         self._state = "idle"
@@ -164,6 +168,12 @@ class PTaterApp(QObject):
         self._idle_timer.setInterval(30_000)
         self._idle_timer.timeout.connect(self._check_idle_unload)
 
+        self._vram_monitor = VramPressureMonitor(
+            is_loaded_fn=self._any_gpu_loaded,
+            is_idle_fn=lambda: self._state == "idle",
+            on_pressure_unload=self._sig_vram_pressure.emit,
+        )
+
         self._wire_signals()
         self._setup_tray()
 
@@ -177,9 +187,11 @@ class PTaterApp(QObject):
         self._sig_startup_error.connect(self._on_startup_error)
         self._sig_finalize_done.connect(self._on_finalize_done)
         self._sig_finalize_error.connect(self._on_finalize_error)
+        self._sig_vram_pressure.connect(self._on_vram_pressure_unload)
 
         self._overlay.stop_requested.connect(self._stop_dictation)
         self._overlay.cancel_requested.connect(self._cancel_dictation)
+        self._overlay.toggle_live_requested.connect(self._on_toggle_live_requested)
         self._overlay.paste_original_requested.connect(self._deliver_to_original)
         self._overlay.paste_current_requested.connect(self._deliver_to_current)
         self._overlay.copy_requested.connect(self._copy_pending)
@@ -281,6 +293,8 @@ class PTaterApp(QObject):
         self._startup_status = "Ready"
         self._startup_error = ""
         self._update_tray_visuals()
+        if self._any_gpu_loaded():
+            self._vram_monitor.mark_models_loaded()
         if was_warming and self._state == "idle":
             self._overlay.show_status_flash(
                 "P-Tater Ready",
@@ -319,6 +333,11 @@ class PTaterApp(QObject):
 
         need_whisper = self._config.preload_whisper
         need_denoiser = normalize_suppression_level(self._config.noise_suppression) != "off"
+        need_gpu_cleanup = (
+            self._config.cleanup_enabled
+            and self._config.gpu_context_cleanup
+            and self._two_stage.is_hardware_eligible()
+        )
         asr_model_name = self._whisper.model_name
 
         def preload_worker() -> None:
@@ -329,6 +348,10 @@ class PTaterApp(QObject):
                     self._cleaner.load()
                     if need_denoiser:
                         self._denoiser.load()
+                    if hasattr(self._whisper, "ensure_model_files_on_disk"):
+                        self._whisper.ensure_model_files_on_disk(on_status=self._sig_startup_status.emit)
+                    if need_gpu_cleanup:
+                        self._two_stage.ensure_assets_on_disk(on_status=self._sig_startup_status.emit)
                     if need_whisper:
                         self._sig_startup_status.emit(f"Loading {asr_model_name}...")
                         try:
@@ -359,16 +382,18 @@ class PTaterApp(QObject):
                 7000,
             )
         self._idle_timer.start()
+        self._vram_monitor.start()
         self._start_preload(initial=True)
 
     def shutdown(self) -> None:
+        self._vram_monitor.stop()
         self._idle_timer.stop()
         self._hotkey.stop()
         if self._recorder and self._recorder.is_running:
             self._recorder.stop()
         self._overlay.hide()
+        self._unload_all_gpu_models("shutdown")
         self._cleaner.unload()
-        self._whisper.unload()
         self._tray.hide()
         self._qt_app.quit()
 
@@ -411,6 +436,7 @@ class PTaterApp(QObject):
             if normalize_suppression_level(self._config.noise_suppression) != "off":
                 denoiser_session = self._denoiser.create_session(self._config.noise_suppression)
 
+            live_visible = not bool(self._config.hide_live_transcription)
             self._recorder = AudioRecorder(
                 device=self._config.input_device,
                 on_level=self._sig_audio_level.emit,
@@ -421,17 +447,38 @@ class PTaterApp(QObject):
                 recorder=self._recorder,
                 engine=self._whisper,
                 on_partial=self._sig_partial_text.emit,
+                live_preview_enabled=live_visible,
             )
             self._recorder.start()
             self._session.start()
             self._state = "listening"
             self._update_tray_visuals()
-            self._overlay.show_listening(monitor_rect=monitor_rect)
+            self._overlay.show_listening(monitor_rect=monitor_rect, live_visible=live_visible)
+
+            if not self._whisper.is_loaded:
+                def _warm_asr() -> None:
+                    try:
+                        self._whisper.load()
+                    except Exception:
+                        _LOG.exception("Lazy ASR model warm load failed")
+
+                threading.Thread(target=_warm_asr, name="PTaterWarmASR", daemon=True).start()
+
+            if (
+                self._config.cleanup_enabled
+                and self._config.gpu_context_cleanup
+                and self._two_stage.is_hardware_eligible()
+            ):
+                self._two_stage.warm_async()
         except Exception as exc:
             _LOG.exception("Failed to start dictation")
             self._state = "idle"
             self._update_tray_visuals()
             self._overlay.show_status_flash(f"Start error: {exc}", duration_ms=2400)
+
+    def _on_toggle_live_requested(self, live_visible: bool) -> None:
+        if self._session is not None:
+            self._session.set_live_preview_enabled(live_visible)
 
     def _stop_dictation(self) -> None:
         if self._state != "listening" or self._session is None:
@@ -444,6 +491,9 @@ class PTaterApp(QObject):
         session = self._session
         self._session = None
         cleanup_enabled = self._config.cleanup_enabled
+        use_gpu_cleanup = bool(
+            self._config.gpu_context_cleanup and self._two_stage.is_hardware_eligible()
+        )
         pause_s = self._config.pause_threshold_s
         long_pause_s = self._config.long_pause_threshold_s
 
@@ -454,11 +504,12 @@ class PTaterApp(QObject):
                     self._sig_finalize_done.emit("", "", duration_s, "empty", "")
                     return
                 if cleanup_enabled:
-                    clean_res = self._cleaner.clean(
+                    clean_res = self._two_stage.clean_final(
                         raw_text,
                         words=words,
                         pause_s=pause_s,
                         long_pause_s=long_pause_s,
+                        use_gpu=use_gpu_cleanup,
                     )
                     self._sig_finalize_done.emit(
                         raw_text,
@@ -485,7 +536,7 @@ class PTaterApp(QObject):
         self._overlay.hide()
 
         if session is not None:
-            threading.Thread(target=session.finalize, name="PTaterCancel", daemon=True).start()
+            threading.Thread(target=session.cancel, name="PTaterCancel", daemon=True).start()
 
     def _on_finalize_error(self, error_msg: str) -> None:
         self._state = "idle"
@@ -511,6 +562,8 @@ class PTaterApp(QObject):
     ) -> None:
         self._state = "idle"
         self._update_tray_visuals()
+        if self._any_gpu_loaded():
+            self._vram_monitor.mark_models_loaded()
 
         if not final_text.strip():
             self._overlay.show_status_flash("No speech detected", duration_ms=1100)
@@ -682,20 +735,42 @@ class PTaterApp(QObject):
             self._whisper = create_asr_engine(self._config)
             if self._config.preload_whisper and self._state == "idle":
                 self._start_preload(initial=False)
+        if (not self._config.gpu_context_cleanup or not self._config.cleanup_enabled) and self._state == "idle":
+            self._two_stage.unload()
+            if not self._any_gpu_loaded():
+                self._vram_monitor.mark_models_unloaded()
         self._update_tray_visuals()
+
+    def _any_gpu_loaded(self) -> bool:
+        return bool(self._whisper.is_loaded or self._two_stage.is_loaded)
+
+    def _unload_all_gpu_models(self, reason: str) -> None:
+        self._whisper.unload()
+        self._two_stage.unload()
+        self._vram_monitor.mark_models_unloaded()
+        _LOG.info("Unloaded GPU models (%s)", reason)
+
+    def _on_vram_pressure_unload(self, reason: str) -> None:
+        if self._state != "idle":
+            return
+        self._unload_all_gpu_models(reason)
 
     def _unload_models_now(self) -> None:
         if self._state != "idle":
             return
-        self._whisper.unload()
+        self._unload_all_gpu_models("manual")
         self._tray.showMessage("P-Tater", "Speech model memory unloaded.", QSystemTrayIcon.MessageIcon.Information, 1800)
 
     def _check_idle_unload(self) -> None:
         mins = self._config.idle_unload_minutes
-        if mins <= 0 or self._state != "idle" or not self._whisper.is_loaded:
+        if mins <= 0 or self._state != "idle" or not self._any_gpu_loaded():
             return
-        if (time.monotonic() - self._whisper.last_used_ts) >= (mins * 60):
-            self._whisper.unload()
+        last_used = max(
+            self._whisper.last_used_ts if self._whisper.is_loaded else 0.0,
+            self._two_stage.last_used_ts if self._two_stage.is_loaded else 0.0,
+        )
+        if last_used > 0.0 and (time.monotonic() - last_used) >= (mins * 60):
+            self._unload_all_gpu_models("idle_timeout")
 
 
 _INSTANCE_LOCK_HANDLE: object | None = None

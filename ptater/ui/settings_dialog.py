@@ -785,6 +785,7 @@ class _SectionCard(QFrame):
         sub: QLabel | None = None
         if hint:
             sub = QLabel(hint, row)
+            sub.setWordWrap(True)
             sub.setFont(_clean_font(8.5))
             sub.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
             left.addWidget(sub)
@@ -1007,6 +1008,20 @@ class SettingsDialog(QDialog):
             "Removes filler words and tightens pause punctuation via spaCy",
         )
 
+        self._gpu_context_cleanup = _ToggleSwitch(True, cleanup_card)
+        cleanup_card.add_row(
+            "Context Cleanup",
+            self._gpu_context_cleanup,
+            'Uses "S1-mini" by "Superwhisper" and Qwen2.5-14B on 16GB+ GPUs',
+        )
+
+        self._hide_live_transcription = _ToggleSwitch(False, cleanup_card)
+        cleanup_card.add_row(
+            "Hide Live Transcription",
+            self._hide_live_transcription,
+            "Show only the audio orb while speaking; toggle anytime from orb hover",
+        )
+
         self._pause_s = _StepperControl(0.30, 3.00, 0.05, decimals=2, suffix=" s", parent=cleanup_card)
         cleanup_card.add_row("Sentence Pause Cue", self._pause_s)
 
@@ -1037,11 +1052,15 @@ class SettingsDialog(QDialog):
         self._model_card.add_row(
             "Unload Memory After Idle",
             self._idle_unload_min,
-            "Frees speech model memory when unused",
+            "Frees GPU model memory automatically when idle or launching games",
         )
 
-        self._preload_whisper = _ToggleSwitch(True, self._model_card)
-        self._model_card.add_row("Preload Model at Startup", self._preload_whisper)
+        self._preload_whisper = _ToggleSwitch(False, self._model_card)
+        self._model_card.add_row(
+            "Preload Speech Model at Startup",
+            self._preload_whisper,
+            "Off keeps 0 GB VRAM when idle and loads lazily on hotkey",
+        )
 
         self._start_with_windows = _ToggleSwitch(False, self._model_card)
         self._model_card.add_row("Launch at Sign-In", self._start_with_windows)
@@ -1125,6 +1144,8 @@ class SettingsDialog(QDialog):
             self._apply_mode_ui(norm_mode)
             self._double_tap_ms.setValue(self._config.double_tap_ms)
             self._cleanup_enabled.setChecked(self._config.cleanup_enabled)
+            self._gpu_context_cleanup.setChecked(self._config.gpu_context_cleanup)
+            self._hide_live_transcription.setChecked(self._config.hide_live_transcription)
         finally:
             self._populating = False
 
@@ -1158,6 +1179,8 @@ class SettingsDialog(QDialog):
         self._config.hotkey_key = self._hotkey_input.value() or "rctrl"
         self._config.double_tap_ms = int(self._double_tap_ms.value())
         self._config.cleanup_enabled = bool(self._cleanup_enabled.isChecked())
+        self._config.gpu_context_cleanup = bool(self._gpu_context_cleanup.isChecked())
+        self._config.hide_live_transcription = bool(self._hide_live_transcription.isChecked())
         self._config.input_device = self._mic_combo.currentData()
         self._config.noise_suppression = str(self._noise_combo.currentData() or "medium")
         self._config.pause_threshold_s = float(self._pause_s.value())
