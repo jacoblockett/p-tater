@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import difflib
 import gc
 import logging
 import os
@@ -28,6 +29,14 @@ _ALLOW_MODEL_PATTERNS = [
     "tokenizer.json",
     "vocabulary.*",
 ]
+_PARAKEET_MODEL_FILES = (
+    "encoder-model.int8.onnx",
+    "decoder_joint-model.int8.onnx",
+    "nemo128.onnx",
+    "vocab.txt",
+    "config.json",
+)
+_PARAKEET_ALLOW_PATTERNS = ["*.json", "*.txt", "*int8*", "nemo128.onnx"]
 
 
 @dataclass(frozen=True)
@@ -35,6 +44,7 @@ class WordSpan:
     text: str
     start_s: float
     end_s: float
+    attach_prev: bool = False
 
 
 def format_pause_annotated_text(
@@ -63,7 +73,16 @@ def format_pause_annotated_text(
 
 
 def words_to_plain_text(words: list[WordSpan]) -> str:
-    return " ".join(w.text.strip() for w in words if w.text.strip())
+    parts: list[str] = []
+    for w in words:
+        tok = w.text.strip()
+        if not tok:
+            continue
+        if w.attach_prev and parts:
+            parts[-1] = parts[-1] + tok
+        else:
+            parts.append(tok)
+    return " ".join(parts)
 
 
 def split_annotated_chunks(annotated_text: str, max_words: int = 420) -> list[str]:
@@ -283,6 +302,308 @@ def ensure_local_whisper_model(
     raise RuntimeError(f"Failed to prepare Whisper model {model_name!r}: {last_exc}")
 
 
+def _is_valid_parakeet_model_dir(model_dir: Path, *, min_encoder_bytes: int = 50_000_000) -> bool:
+    if not model_dir.is_dir():
+        return False
+    for fname in _PARAKEET_MODEL_FILES:
+        fpath = model_dir / fname
+        if fpath.is_symlink() or not fpath.is_file():
+            return False
+        try:
+            if fname == "encoder-model.int8.onnx" and fpath.stat().st_size < min_encoder_bytes:
+                return False
+            with fpath.open("rb") as fh:
+                if not fh.read(1):
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def ensure_local_parakeet_model(
+    model_name: str = "nemo-parakeet-tdt-0.6b-v2",
+    *,
+    on_status: Callable[[str], None] | None = None,
+    max_attempts: int = 3,
+    retry_delays: tuple[float, ...] = (1.5, 3.0),
+    download_fn: Callable[[str, Path], None] | None = None,
+    models_root: Path | None = None,
+    min_encoder_bytes: int = 50_000_000,
+) -> Path:
+    """Ensure a self-contained non-symlinked Parakeet TDT ONNX model directory is ready."""
+    direct_path = Path(model_name)
+    if direct_path.is_dir() and _is_valid_parakeet_model_dir(direct_path, min_encoder_bytes=min_encoder_bytes):
+        return direct_path
+
+    folder_name = "parakeet-tdt-0.6b-v2"
+    if model_name == "nemo-parakeet-tdt-0.6b-v3":
+        folder_name = "parakeet-tdt-0.6b-v3"
+    elif "/" in model_name:
+        folder_name = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name.strip()) or folder_name
+
+    target_dir = (models_root or get_models_dir()) / folder_name
+    if _is_valid_parakeet_model_dir(target_dir, min_encoder_bytes=min_encoder_bytes):
+        return target_dir
+
+    repo_id = (
+        "istupakov/parakeet-tdt-0.6b-v3-onnx"
+        if model_name == "nemo-parakeet-tdt-0.6b-v3"
+        else "istupakov/parakeet-tdt-0.6b-v2-onnx"
+    )
+
+    def _default_download(r_id: str, dest: Path) -> None:
+        import huggingface_hub
+
+        huggingface_hub.snapshot_download(
+            r_id,
+            local_dir=str(dest),
+            allow_patterns=_PARAKEET_ALLOW_PATTERNS,
+        )
+
+    downloader = download_fn or _default_download
+    last_exc: Exception | None = None
+
+    for attempt in range(1, max(1, max_attempts) + 1):
+        if on_status:
+            if attempt == 1:
+                on_status("Downloading Parakeet TDT model (one-time)...")
+            else:
+                on_status(f"Retrying Parakeet download ({attempt}/{max_attempts})...")
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            downloader(repo_id, target_dir)
+            _materialize_any_symlinks(target_dir)
+            if _is_valid_parakeet_model_dir(target_dir, min_encoder_bytes=min_encoder_bytes):
+                return target_dir
+            raise RuntimeError(f"Downloaded Parakeet model failed integrity check: {target_dir}")
+        except Exception as exc:
+            last_exc = exc
+            _LOG.warning("Parakeet model download attempt %d/%d failed: %s", attempt, max_attempts, exc)
+            if attempt < max_attempts:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
+                if delay > 0.0:
+                    time.sleep(delay)
+
+    raise RuntimeError(f"Failed to prepare Parakeet model {model_name!r}: {last_exc}")
+
+
+def merge_parakeet_tokens(
+    tokens: list[str],
+    timestamps: list[float],
+    end_timestamps: list[float] | None = None,
+    *,
+    time_offset_s: float = 0.0,
+) -> list[WordSpan]:
+    """Merge SentencePiece subword tokens from onnx-asr into word-level WordSpan entries."""
+    words: list[WordSpan] = []
+    cur_text = ""
+    cur_start = time_offset_s
+    cur_end = time_offset_s
+    force_new = False
+
+    for idx, raw_tok in enumerate(tokens):
+        if not raw_tok:
+            continue
+        t_start = time_offset_s + float(timestamps[idx]) if idx < len(timestamps) else cur_end
+        if end_timestamps is not None and idx < len(end_timestamps):
+            t_end = time_offset_s + float(end_timestamps[idx])
+        else:
+            t_end = t_start
+
+        if raw_tok.strip() == "":
+            if cur_text:
+                words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
+                cur_text = ""
+            force_new = True
+            continue
+
+        starts_new = force_new or raw_tok[0].isspace() or not cur_text
+        if starts_new:
+            if cur_text:
+                words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
+            cur_text = raw_tok.lstrip()
+            cur_start = t_start
+            cur_end = max(t_start, t_end)
+            force_new = False
+        else:
+            cur_text += raw_tok
+            cur_end = max(cur_end, t_end)
+
+    if cur_text:
+        words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
+
+    return words
+
+
+def _norm_stitch_word(text: str) -> str:
+    return re.sub(r"[^\w']", "", text.lower())
+
+
+def stitch_overlapping_words(
+    committed: list[WordSpan],
+    new_words: list[WordSpan],
+    overlap_start_s: float,
+) -> list[WordSpan]:
+    """Splice newly decoded overlapping window words onto committed words without duplicating seams."""
+    if not committed:
+        return list(new_words)
+    if not new_words:
+        return list(committed)
+
+    prefix_end = 0
+    for idx, w in enumerate(committed):
+        if w.end_s <= overlap_start_s + 0.05:
+            prefix_end = idx + 1
+        else:
+            break
+
+    committed_tail = committed[prefix_end:]
+    if not committed_tail:
+        last_t = committed[-1].end_s
+        return list(committed) + [w for w in new_words if w.start_s >= last_t - 0.05]
+
+    c_norm = [_norm_stitch_word(w.text) for w in committed_tail]
+    n_norm = [_norm_stitch_word(w.text) for w in new_words]
+
+    sm = difflib.SequenceMatcher(None, c_norm, n_norm, autojunk=False)
+    best_match = None
+    best_size = 0
+    for block in sm.get_matching_blocks():
+        if block.size >= best_size and block.size > 0:
+            non_empty = sum(1 for k in range(block.size) if c_norm[block.a + k])
+            if non_empty > 0:
+                best_match = block
+                best_size = block.size
+
+    if best_match is not None and (best_size >= 2 or (best_size == 1 and len(committed_tail) <= 2)):
+        c_mid = best_match.a + (best_match.size // 2)
+        n_mid = best_match.b + (best_match.size // 2)
+        return list(committed[: prefix_end + c_mid]) + list(new_words[n_mid:])
+
+    overlap_mid_s = overlap_start_s + max(0.3, (committed[-1].end_s - overlap_start_s) / 2.0)
+    kept_prev = [w for w in committed if w.end_s <= overlap_mid_s]
+    kept_new = [w for w in new_words if w.start_s >= overlap_mid_s]
+    return kept_prev + kept_new
+
+
+class ParakeetEngine:
+    """Thread-safe local NVIDIA Parakeet TDT 0.6B ONNX ASR engine running on CPU without 30s cutoffs."""
+
+    def __init__(self, model_name: str = "nemo-parakeet-tdt-0.6b-v2") -> None:
+        self.model_name = model_name or "nemo-parakeet-tdt-0.6b-v2"
+        self._model = None
+        self._device = "cpu"
+        self._lock = threading.Lock()
+        self.last_used_ts = 0.0
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def load(self, on_status: Callable[[str], None] | None = None) -> None:
+        with self._lock:
+            if self._model is not None:
+                return
+            import onnx_asr
+
+            model_dir = ensure_local_parakeet_model(self.model_name, on_status=on_status)
+            if on_status:
+                on_status("Loading Parakeet TDT model...")
+            base = onnx_asr.load_model(
+                "nemo-parakeet-tdt-0.6b-v3" if self.model_name == "nemo-parakeet-tdt-0.6b-v3" else "nemo-parakeet-tdt-0.6b-v2",
+                path=str(model_dir),
+                quantization="int8",
+                providers=["CPUExecutionProvider"],
+            )
+            self._model = base.with_timestamps()
+            self._device = "cpu"
+            self.last_used_ts = time.monotonic()
+
+    def unload(self) -> None:
+        with self._lock:
+            if self._model is None:
+                return
+            self._model = None
+        gc.collect()
+
+    def transcribe_segment(
+        self,
+        audio_np: np.ndarray,
+        time_offset_s: float = 0.0,
+        initial_prompt: str | None = None,
+        fast_partial: bool = False,
+    ) -> list[WordSpan]:
+        del initial_prompt, fast_partial
+        if audio_np.size < int(SAMPLE_RATE * 0.12):
+            return []
+        if self._model is None:
+            self.load()
+        mono = np.asarray(audio_np, dtype=np.float32).reshape(-1)
+        with self._lock:
+            if self._model is None:
+                return []
+            self.last_used_ts = time.monotonic()
+            res = self._model.recognize(mono, sample_rate=SAMPLE_RATE)
+
+        tokens = list(getattr(res, "tokens", None) or [])
+        timestamps = list(getattr(res, "timestamps", None) or [])
+        end_timestamps = list(getattr(res, "end_timestamps", None) or [])
+        if tokens and timestamps:
+            return merge_parakeet_tokens(
+                tokens,
+                timestamps,
+                end_timestamps if end_timestamps else None,
+                time_offset_s=time_offset_s,
+            )
+
+        text = str(getattr(res, "text", res) or "").strip()
+        if not text:
+            return []
+        dur_s = mono.size / float(SAMPLE_RATE)
+        raw_words = text.split()
+        step = dur_s / max(1, len(raw_words))
+        return [
+            WordSpan(
+                text=tok,
+                start_s=time_offset_s + i * step,
+                end_s=time_offset_s + (i + 1) * step,
+            )
+            for i, tok in enumerate(raw_words)
+        ]
+
+    def transcribe_full_audio(self, full_audio: np.ndarray) -> list[WordSpan]:
+        """Transcribe an entire recording cleanly without mid-sentence chunk cuts."""
+        mono = np.asarray(full_audio, dtype=np.float32).reshape(-1)
+        if mono.size < int(SAMPLE_RATE * 0.12):
+            return []
+        single_pass_samples = int(SAMPLE_RATE * 65.0)
+        if mono.size <= single_pass_samples:
+            return self.transcribe_segment(mono, time_offset_s=0.0)
+
+        window_samples = int(SAMPLE_RATE * 45.0)
+        overlap_samples = int(SAMPLE_RATE * 3.0)
+        stride_samples = window_samples - overlap_samples
+
+        stitched: list[WordSpan] = []
+        pos = 0
+        while pos < mono.size:
+            end = min(mono.size, pos + window_samples)
+            chunk = mono[pos:end]
+            chunk_words = self.transcribe_segment(chunk, time_offset_s=pos / float(SAMPLE_RATE))
+            if not stitched:
+                stitched = chunk_words
+            else:
+                stitched = stitch_overlapping_words(stitched, chunk_words, pos / float(SAMPLE_RATE))
+            if end >= mono.size:
+                break
+            pos += stride_samples
+        return stitched
+
+
 class WhisperEngine:
     """Thread-safe local faster-whisper engine running on CUDA float16."""
 
@@ -409,14 +730,17 @@ class WhisperEngine:
                     continue
                 seg_words = getattr(seg, "words", None)
                 if seg_words:
-                    for w in seg_words:
-                        text = str(w.word).strip()
+                    for idx_w, w in enumerate(seg_words):
+                        raw_word = str(w.word)
+                        text = raw_word.strip()
                         if text:
+                            attach_prev = len(words) > 0 and idx_w > 0 and not raw_word[0].isspace()
                             words.append(
                                 WordSpan(
                                     text=text,
                                     start_s=time_offset_s + float(w.start),
                                     end_s=time_offset_s + float(w.end),
+                                    attach_prev=attach_prev,
                                 )
                             )
                 else:
@@ -478,18 +802,27 @@ def is_silence_hallucination(
     return False
 
 
+def create_asr_engine(config) -> ParakeetEngine | WhisperEngine:
+    """Instantiate the configured speech recognition engine cleanly."""
+    engine_kind = str(getattr(config, "asr_engine", "parakeet") or "parakeet").strip().lower()
+    if engine_kind == "whisper":
+        return WhisperEngine(getattr(config, "whisper_model", "large-v3-turbo"))
+    return ParakeetEngine(getattr(config, "parakeet_model", "nemo-parakeet-tdt-0.6b-v2"))
+
+
 class StreamingSession:
-    """Chunks an open recording stream in real time so recordings have no duration limit."""
+    """Chunks an open recording stream with overlap stitching so recordings have no duration limit."""
 
     SILENCE_RMS_THRESHOLD = 0.003
     SEAL_AFTER_SILENCE_S = 2.5
-    MAX_ACTIVE_CHUNK_S = 24.0
+    MAX_ACTIVE_CHUNK_S = 22.0
+    CHUNK_OVERLAP_S = 2.5
     PARTIAL_INTERVAL_S = 0.55
 
     def __init__(
         self,
         recorder: AudioRecorder,
-        engine: WhisperEngine,
+        engine: ParakeetEngine | WhisperEngine,
         on_partial: Callable[[str, str], None] | None = None,
         on_committed_words: Callable[[list[WordSpan]], None] | None = None,
     ) -> None:
@@ -544,10 +877,10 @@ class StreamingSession:
         except Exception:
             pass
 
-    def _commit_slice(self, end_sample: int) -> None:
+    def _commit_slice(self, end_sample: int, *, overlap_tail: bool = False) -> None:
         audio_slice, actual_end = self._recorder.get_audio_slice(self._active_start_sample, end_sample)
         offset_s = self._active_start_sample / float(SAMPLE_RATE)
-        committed_now: list[WordSpan] = []
+        before_len = len(self._committed_words)
         if audio_slice.size >= int(SAMPLE_RATE * 0.15):
             words = self._engine.transcribe_segment(
                 audio_slice,
@@ -555,15 +888,25 @@ class StreamingSession:
                 initial_prompt=self._recent_prompt(),
                 fast_partial=False,
             )
-            self._committed_words.extend(words)
-            committed_now = words
-        self._active_start_sample = actual_end
-        self._speech_detected_in_active = False
+            if self._committed_words and words and offset_s < self._committed_words[-1].end_s:
+                self._committed_words = stitch_overlapping_words(self._committed_words, words, offset_s)
+            else:
+                self._committed_words.extend(words)
+        if overlap_tail and actual_end > int(SAMPLE_RATE * self.CHUNK_OVERLAP_S):
+            self._active_start_sample = max(
+                self._active_start_sample, actual_end - int(SAMPLE_RATE * self.CHUNK_OVERLAP_S)
+            )
+            self._speech_detected_in_active = True
+            self._last_speech_ts = time.monotonic()
+        else:
+            self._active_start_sample = actual_end
+            self._speech_detected_in_active = False
         self._active_has_words = False
         self._emit_preview([])
-        if committed_now and self._on_committed_words is not None:
+        if len(self._committed_words) > before_len and self._on_committed_words is not None:
+            newly_added = self._committed_words[before_len:]
             try:
-                self._on_committed_words(committed_now)
+                self._on_committed_words(newly_added)
             except Exception:
                 pass
 
@@ -591,12 +934,17 @@ class StreamingSession:
                     self._active_start_sample = total - keep_samples
                 continue
 
-            if active_s >= self.MAX_ACTIVE_CHUNK_S or (
-                silence_s >= self.SEAL_AFTER_SILENCE_S and active_s >= 0.45
-            ):
+            if active_s >= self.MAX_ACTIVE_CHUNK_S:
                 if self._stop_event.is_set():
                     break
-                self._commit_slice(total)
+                self._commit_slice(total, overlap_tail=True)
+                self._last_partial_ts = time.monotonic()
+                continue
+
+            if silence_s >= self.SEAL_AFTER_SILENCE_S and active_s >= 0.45:
+                if self._stop_event.is_set():
+                    break
+                self._commit_slice(total, overlap_tail=False)
                 self._last_partial_ts = time.monotonic()
                 continue
 
@@ -630,6 +978,11 @@ class StreamingSession:
         total_samples = int(full_audio.shape[0])
         duration_s = total_samples / float(SAMPLE_RATE)
 
+        if hasattr(self._engine, "transcribe_full_audio") and duration_s >= 0.12:
+            final_words = self._engine.transcribe_full_audio(full_audio)
+            raw_text = words_to_plain_text(final_words)
+            return raw_text, final_words, duration_s
+
         if total_samples > self._active_start_sample:
             tail = full_audio[self._active_start_sample:total_samples]
             if tail.size >= int(SAMPLE_RATE * 0.12):
@@ -640,7 +993,12 @@ class StreamingSession:
                     initial_prompt=self._recent_prompt(),
                     fast_partial=False,
                 )
-                self._committed_words.extend(tail_words)
+                if self._committed_words and offset_s < self._committed_words[-1].end_s:
+                    self._committed_words = stitch_overlapping_words(
+                        self._committed_words, tail_words, offset_s
+                    )
+                else:
+                    self._committed_words.extend(tail_words)
 
         raw_text = words_to_plain_text(self._committed_words)
         return raw_text, list(self._committed_words), duration_s

@@ -47,6 +47,7 @@ def _cmd_check_env() -> int:
         ensure_cuda_runtime()
         print(f"cuBLAS ready: {is_cublas_available()}")
     from faster_whisper import WhisperModel  # noqa: F401
+    import onnx_asr  # noqa: F401
     import PySide6  # noqa: F401
 
     nlp = load_spacy_model("en_core_web_sm")
@@ -80,14 +81,14 @@ def _cmd_download_models() -> int:
     from ptater.cleaner import PurposeBuiltCleaner
     from ptater.config import load_config
     from ptater.denoiser import NoiseSuppressor
-    from ptater.transcriber import WhisperEngine
+    from ptater.transcriber import create_asr_engine
 
     cfg = load_config()
-    print(f"Downloading / verifying Whisper model: {cfg.whisper_model}")
-    whisper = WhisperEngine(cfg.whisper_model)
-    whisper.load()
-    print(f"Whisper ready on device={whisper.device}")
-    whisper.unload()
+    asr = create_asr_engine(cfg)
+    print(f"Downloading / verifying speech model: {asr.model_name}")
+    asr.load()
+    print(f"Speech engine ready on device={asr.device}")
+    asr.unload()
 
     print("Verifying spaCy en_core_web_sm...")
     cleaner = PurposeBuiltCleaner()
@@ -104,18 +105,18 @@ def _cmd_test_pipeline() -> int:
     from ptater.cleaner import PurposeBuiltCleaner
     from ptater.config import load_config
     from ptater.storage import HistoryStore
-    from ptater.transcriber import WhisperEngine, WordSpan
+    from ptater.transcriber import WordSpan, create_asr_engine
 
     cfg = load_config()
-    print("=== Stage 1: Whisper CUDA Smoke Test ===")
-    whisper = WhisperEngine(cfg.whisper_model)
+    print("=== Stage 1: Speech Recognition Smoke Test ===")
+    asr = create_asr_engine(cfg)
     t0 = time.monotonic()
-    whisper.load()
-    print(f"Loaded {cfg.whisper_model} on {whisper.device} in {time.monotonic() - t0:.2f}s")
+    asr.load()
+    print(f"Loaded {asr.model_name} on {asr.device} in {time.monotonic() - t0:.2f}s")
     silent = np.zeros((16000,), dtype=np.float32)
-    words = whisper.transcribe_segment(silent)
+    words = asr.transcribe_segment(silent)
     print(f"Inference on 1.0s synthetic buffer returned {len(words)} words (expected 0).")
-    whisper.unload()
+    asr.unload()
 
     print("\n=== Stage 2: Purpose-Built spaCy Verbatim Cleanup Benchmark ===")
     cleaner = PurposeBuiltCleaner()

@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "faster-whisper>=1.1.0",
+    "onnx-asr[hub]>=0.10.0",
     "spacy>=3.7.0",
     "PySide6>=6.7.0",
     "sounddevice>=0.4.7",

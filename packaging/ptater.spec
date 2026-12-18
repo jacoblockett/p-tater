@@ -26,6 +26,7 @@ hiddenimports: list[str] = [
     "ptater.denoiser",
     "ptater.guardrail",
     "ptater.hotkey",
+    "ptater.lookback",
     "ptater.platform_linux",
     "ptater.storage",
     "ptater.targeting",
@@ -35,6 +36,7 @@ hiddenimports: list[str] = [
     "ptater.ui.overlay",
     "ptater.ui.settings_dialog",
     "deepfilter_stream",
+    "onnx_asr",
     "onnxruntime",
     "soxr",
     "sounddevice",
@@ -45,7 +47,7 @@ hiddenimports: list[str] = [
     "spacy",
 ]
 
-for pkg in ("faster_whisper", "deepfilter_stream", "_sounddevice_data"):
+for pkg in ("faster_whisper", "onnx_asr", "deepfilter_stream", "_sounddevice_data"):
     try:
         datas += collect_data_files(pkg)
     except Exception:
@@ -66,6 +68,7 @@ for full_pkg in (
     "langcodes",
     "language_data",
     "ctranslate2",
+    "onnx_asr",
     "onnxruntime",
 ):
     try:
