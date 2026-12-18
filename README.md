@@ -1,39 +1,46 @@
 # P-Tater
 
-P-Tater is a 100% local system tray dictation application for Windows and Linux. It captures unlimited speech, displays a live raw preview while you talk, preserves your exact intent and tone during cleanup, and pastes cleanly back into your target input.
+P-Tater is a 100% local system tray dictation app for Windows and Linux. Speak for as long as you want, watch a live raw preview while you talk, clean up filler words without changing your phrasing or tone, and paste directly back into the text field where you started.
 
-## Core Features
+## What It Does
 
-- **Unlimited Local Dictation:** Runs `faster-whisper` with `large-v3-turbo` on local CUDA or CPU using continuous silence and segment chunking with no arbitrary duration limits.
-- **Flexible Global Hotkey:** Supports Double Tap, Single Key, and up to 3-key Chord modes using left or right modifier detection via a low-level Windows hook or Linux `evdev`. Default hotkey is double-tap `Right Ctrl`.
-- **Fluid Monochrome Overlay:** Shows a live spinning voice-reactive waveform ring, duration timer, scrolling live preview on the active monitor, and an expandable drawer with the untouched raw transcript.
-- **Sub-50ms Verbatim Cleanup:** Uses `spaCy` with `en_core_web_sm` and word timestamps on CPU with zero extra VRAM to remove pure fillers and stutters while preserving intentional repetition, similes, and tone.
-- **Local Neural Noise Cancellation:** Includes CPU streaming DeepFilterNet3 denoiser levels for Off, Low, Medium, and High.
-- **Smart Target Delivery:** Remembers your focused input field on Windows via UI Automation and supports Wayland and X11 clipboard-preserving paste on Linux.
+- **Unlimited Local Dictation:** Streams audio continuously to local `faster-whisper` (`large-v3-turbo`) on CUDA or CPU with no arbitrary time caps.
+- **Custom Global Hotkey:** Default is double-tap `Right Ctrl`, configurable in Settings to Double Tap, Single Key, or up to a 3-key Chord with left and right modifier distinction.
+- **Minimal Floating Overlay:** Displays a voice-reactive waveform ring, timer, live scrolling transcript on the active monitor, and an expandable raw text drawer.
+- **Fast Verbatim Cleanup:** Uses `spaCy` (`en_core_web_sm`) and word timestamps on CPU in under 50ms to remove fillers and stutters while preserving your wording, similes, and intentional repetition.
+- **Local Noise Cancellation:** Uses DeepFilterNet3 on CPU with selectable Off, Low, Medium, and High levels to suppress fan and background noise.
+- **Smart Delivery:** Puts text back into your starting window via Windows UI Automation or X11/Wayland clipboard-preserving paste, and prompts clearly if focus moved or the target closed.
 
-## Standard Installation
+## Simple Installation
 
 ### Windows
 
-Double-click `install.bat` or run the PowerShell installer from a terminal:
+1. Download `P-Tater-v0.1.0-windows-x64.zip` from the [GitHub Releases page](https://github.com/jacoblockett/p-tater/releases) and extract it, or clone this repository:
+
+```powershell
+git clone https://github.com/jacoblockett/p-tater.git
+cd p-tater
+```
+
+2. Double-click `install.bat`, or run in PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\install_windows.ps1
 ```
 
-This installs P-Tater to the standard per-user location `%LOCALAPPDATA%\Programs\P-Tater`, creates an isolated virtual environment, downloads required models, adds a Start Menu shortcut, and registers P-Tater in Windows Installed Apps.
+P-Tater installs per-user into `%LOCALAPPDATA%\Programs\P-Tater`, creates a Start Menu shortcut, downloads models, and registers in Windows Installed Apps.
 
-To uninstall on Windows, use **Installed Apps** in Windows Settings, double-click `uninstall.bat`, or run:
+To uninstall, use **Installed Apps** in Windows Settings, run `uninstall.bat`, or run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\P-Tater\uninstall.ps1"
 ```
 
-Pass `-PurgeData` to also remove configuration and transcript history in `%APPDATA%\P-Tater`.
+Pass `-PurgeData` to also remove config and transcript history in `%APPDATA%\P-Tater`.
 
 ### Linux
 
-First install the desktop audio, clipboard, and paste utilities for your distribution:
+1. Install desktop audio, clipboard, and paste packages for your distro:
 
 ```bash
 # Ubuntu / Debian
@@ -46,14 +53,27 @@ sudo dnf install portaudio xclip xdotool wl-clipboard ydotool
 sudo pacman -S portaudio xclip xdotool wl-clipboard ydotool
 ```
 
-Then run the installer:
+2. Download `p-tater-v0.1.0-linux.tar.gz` from the [GitHub Releases page](https://github.com/jacoblockett/p-tater/releases) and extract it, or clone this repository:
+
+```bash
+git clone https://github.com/jacoblockett/p-tater.git
+cd p-tater
+```
+
+3. Run the installer:
 
 ```bash
 chmod +x ./scripts/install_linux.sh
 ./scripts/install_linux.sh --setup-udev
 ```
 
-If you used `--setup-udev`, log out and back in once so `input` group permissions take effect for global hotkeys and `ydotool` paste. P-Tater installs into `~/.local/share/p-tater`, adds `~/.local/bin/p-tater`, and registers a desktop application entry and icon.
+4. Log out and back in once so `input` group permissions take effect for global hotkeys. If your Wayland desktop does not start `ydotoold` automatically, enable it with:
+
+```bash
+systemctl --user enable --now ydotool
+```
+
+P-Tater installs into `~/.local/share/p-tater`, adds `~/.local/bin/p-tater`, and installs a desktop entry and icon.
 
 To uninstall on Linux:
 
@@ -69,15 +89,9 @@ On Windows inside the `p-tater` Conda environment:
 
 ```powershell
 $env:PYTHONNOUSERSITE = "1"
-C:\Users\jacob\.conda\envs\p-tater\python.exe -m ptater --check-env
-C:\Users\jacob\.conda\envs\p-tater\python.exe -m ptater
-```
-
-Run tests:
-
-```powershell
-$env:PYTHONNOUSERSITE = "1"
-C:\Users\jacob\.conda\envs\p-tater\python.exe -m pytest -v
+python -m ptater --check-env
+python -m ptater
+python -m pytest -v
 ```
 
 Rebuild `P-Tater.exe` and `P-TaterConsole.exe` with `scripts/build_launcher.ps1`.
