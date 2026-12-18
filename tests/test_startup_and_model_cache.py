@@ -307,7 +307,7 @@ def test_ptater_app_tray_cache_vram_thresholds_deferred_asr_and_recorder_cleanup
             ctrl._cancel_dictation()
             assert ctrl._recorder is None
             assert ctrl._pending_asr_reload is False
-            assert isinstance(ctrl._whisper, app_mod.WhisperEngine)
+            assert ctrl._whisper.engine_kind == "whisper"
             assert ctrl._whisper.model_name == "base"
 
             # Non-blocking async GPU unload runs on a background thread and updates monitor

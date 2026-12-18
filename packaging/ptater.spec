@@ -20,6 +20,7 @@ hiddenimports: list[str] = [
     "ptater",
     "ptater.__main__",
     "ptater.app",
+    "ptater.asr_worker",
     "ptater.audio",
     "ptater.cleaner",
     "ptater.config",

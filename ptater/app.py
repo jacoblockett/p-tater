@@ -137,7 +137,7 @@ class PTaterApp(QObject):
 
         self._config: AppConfig = load_config()
         self._store = HistoryStore()
-        self._whisper = create_asr_engine(self._config)
+        self._whisper = create_asr_engine(self._config, isolated=True)
         self._cleaner = PurposeBuiltCleaner()
         self._two_stage = TwoStageCleanupPipeline(self._cleaner)
         self._denoiser = NoiseSuppressor()
@@ -919,11 +919,14 @@ class PTaterApp(QObject):
         self._pending_asr_reload = False
         want_whisper = normalize_asr_engine(self._config.asr_engine) == "whisper"
         want_model = self._config.whisper_model if want_whisper else self._config.parakeet_model
-        current_is_whisper = isinstance(self._whisper, WhisperEngine)
+        current_is_whisper = (
+            getattr(self._whisper, "engine_kind", None) == "whisper"
+            or isinstance(self._whisper, WhisperEngine)
+        )
         if want_whisper == current_is_whisper and self._whisper.model_name == want_model:
             return
         old_engine = self._whisper
-        self._whisper = create_asr_engine(self._config)
+        self._whisper = create_asr_engine(self._config, isolated=True)
         if self._config.preload_whisper:
             self._start_preload(unload_first=old_engine)
         else:

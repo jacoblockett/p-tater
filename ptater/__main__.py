@@ -193,6 +193,17 @@ def _cmd_test_pipeline() -> int:
 
 def main() -> int:
     multiprocessing.freeze_support()
+    if "--asr-worker" in sys.argv:
+        parser = argparse.ArgumentParser(prog="ptater")
+        parser.add_argument("--asr-worker", action="store_true")
+        parser.add_argument("--port", type=int, required=True)
+        parser.add_argument("--engine", type=str, default="parakeet")
+        parser.add_argument("--model", type=str, default="nemo-parakeet-tdt-0.6b-v2")
+        args = parser.parse_args()
+        from ptater.asr_worker import run_asr_worker
+
+        return run_asr_worker(args.port, args.engine, args.model)
+
     configure_cuda_dlls()
     if len(sys.argv) > 1:
         _attach_parent_console_if_needed()
