@@ -7,6 +7,7 @@ from ptater.targeting import (
     TargetSnapshot,
     _read_clipboard_text,
     capture_focused_target,
+    classify_uia_text_input,
     decide_delivery_action,
     get_cursor_monitor_work_rect,
     is_same_target,
@@ -171,3 +172,75 @@ def test_decide_delivery_action_text_input_only_rules():
     assert decide_delivery_action(explorer_list, input_b, True) == "paste_current"
     assert decide_delivery_action(explorer_list, explorer_list, True) == "prompt_copy_only"
     assert decide_delivery_action(input_a, explorer_list, False) == "prompt_copy_only"
+
+
+def test_classify_uia_text_input_rejects_readonly_browser_documents_and_chrome():
+    # Brave read-only web page Document exposes TextPattern alongside readonly state
+    assert not classify_uia_text_input(
+        control_type="Document",
+        has_value_pattern=True,
+        value_is_readonly=True,
+        legacy_is_readonly=True,
+        has_text_pattern=True,
+        text_attr_readonly=None,
+    )
+    # Browser nav items, headings, groups, links, buttons, or generic panes even with TextPattern
+    for ct in ("Group", "Text", "Custom", "Pane", "Hyperlink", "Button", "ListItem", "TreeItem", "MenuItem", "TabItem"):
+        assert not classify_uia_text_input(
+            control_type=ct,
+            has_value_pattern=False,
+            value_is_readonly=False,
+            legacy_is_readonly=False,
+            has_text_pattern=True,
+        )
+    # Read-only Edit or ComboBox
+    assert not classify_uia_text_input(
+        control_type="Edit",
+        has_value_pattern=True,
+        value_is_readonly=True,
+        legacy_is_readonly=True,
+        has_text_pattern=True,
+    )
+    assert not classify_uia_text_input(
+        control_type="ComboBox",
+        has_value_pattern=True,
+        value_is_readonly=True,
+        has_text_pattern=True,
+    )
+    # Generic Document without explicit editable confirmation is rejected
+    assert not classify_uia_text_input(
+        control_type="Document",
+        has_value_pattern=False,
+        value_is_readonly=None,
+        legacy_is_readonly=False,
+        has_text_pattern=True,
+        text_attr_readonly=None,
+    )
+
+    # Real editable inputs
+    assert classify_uia_text_input(
+        control_type="Edit",
+        has_value_pattern=True,
+        value_is_readonly=False,
+        legacy_is_readonly=False,
+        has_text_pattern=True,
+    )
+    assert classify_uia_text_input(
+        control_type="Document",
+        has_value_pattern=False,
+        value_is_readonly=None,
+        legacy_is_readonly=False,
+        has_text_pattern=True,
+        text_attr_readonly=False,
+    )
+    assert classify_uia_text_input(
+        control_type="ComboBox",
+        has_value_pattern=True,
+        value_is_readonly=False,
+        has_text_pattern=True,
+    )
+
+    # Terminals allow Pane viewports, reject chrome buttons and tabs
+    assert classify_uia_text_input(control_type="Pane", is_terminal=True)
+    assert not classify_uia_text_input(control_type="TabItem", is_terminal=True)
+    assert not classify_uia_text_input(control_type="Button", is_terminal=True)

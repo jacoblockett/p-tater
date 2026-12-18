@@ -214,49 +214,113 @@ def decide_delivery_action(
 
 _UIA_CONTROL_TYPE_NAMES: dict[int, str] = {
     50000: "Button",
+    50001: "Calendar",
     50002: "CheckBox",
     50003: "ComboBox",
     50004: "Edit",
     50005: "Hyperlink",
     50006: "Image",
     50007: "ListItem",
+    50008: "List",
+    50009: "Menu",
+    50010: "MenuBar",
     50011: "MenuItem",
+    50012: "ProgressBar",
     50013: "RadioButton",
     50014: "ScrollBar",
-    50016: "List",
+    50015: "Slider",
+    50016: "Spinner",
+    50017: "StatusBar",
+    50018: "Tab",
     50019: "TabItem",
     50020: "Text",
-    50023: "TreeItem",
-    50024: "ToolBar",
+    50021: "ToolBar",
+    50022: "ToolTip",
+    50023: "Tree",
+    50024: "TreeItem",
     50025: "Custom",
     50026: "Group",
     50027: "Thumb",
+    50028: "DataGrid",
+    50029: "DataItem",
     50030: "Document",
+    50031: "SplitButton",
     50032: "Window",
     50033: "Pane",
     50034: "Header",
     50035: "HeaderItem",
+    50036: "Table",
+    50037: "TitleBar",
+    50038: "Separator",
+    50039: "SemanticZoom",
+    50040: "AppBar",
 }
 
 NON_TEXT_CONTROL_TYPES: frozenset[str] = frozenset(
     {
+        "AppBar",
         "Button",
+        "Calendar",
         "CheckBox",
+        "DataGrid",
+        "DataItem",
+        "Group",
         "Header",
         "HeaderItem",
         "Hyperlink",
         "Image",
         "List",
         "ListItem",
+        "Menu",
+        "MenuBar",
         "MenuItem",
+        "ProgressBar",
         "RadioButton",
         "ScrollBar",
+        "SemanticZoom",
+        "Separator",
+        "Slider",
+        "Spinner",
+        "SplitButton",
+        "StatusBar",
+        "Tab",
         "TabItem",
+        "Table",
         "Thumb",
+        "TitleBar",
         "ToolBar",
+        "ToolTip",
+        "Tree",
         "TreeItem",
+        "Window",
     }
 )
+
+
+def classify_uia_text_input(
+    *,
+    control_type: str,
+    is_terminal: bool = False,
+    has_value_pattern: bool = False,
+    value_is_readonly: bool | None = None,
+    legacy_is_readonly: bool | None = None,
+    has_text_pattern: bool = False,
+    text_attr_readonly: bool | None = None,
+) -> bool:
+    """Return True only when a Windows UIA element represents an editable text input."""
+    if control_type in NON_TEXT_CONTROL_TYPES:
+        return False
+    if is_terminal:
+        return True
+    if value_is_readonly is True or legacy_is_readonly is True or text_attr_readonly is True:
+        return False
+    if control_type == "Edit":
+        return True
+    if control_type == "Document":
+        return value_is_readonly is False or text_attr_readonly is False
+    if control_type == "ComboBox":
+        return has_value_pattern and value_is_readonly is False and has_text_pattern
+    return False
 
 TERMINAL_PROCESSES: frozenset[str] = frozenset(
     {
@@ -513,28 +577,59 @@ def capture_focused_target() -> TargetSnapshot | None:
             is_text = True
         else:
             has_text_pat = False
+            text_pat_unk = None
             for pat_id in (10014, 10024):
                 try:
-                    if elem.GetCurrentPattern(pat_id) is not None:
+                    pat_unk = elem.GetCurrentPattern(pat_id)
+                    if pat_unk is not None:
                         has_text_pat = True
-                        break
+                        if pat_id == 10014 and text_pat_unk is None:
+                            text_pat_unk = pat_unk
                 except Exception:
                     pass
 
-            is_readonly = False
+            has_value_pat = False
+            value_is_readonly: bool | None = None
+            legacy_is_readonly: bool | None = None
+            text_attr_readonly: bool | None = None
             if uia_mod is not None:
                 try:
                     val_unk = elem.GetCurrentPattern(10002)
                     if val_unk is not None:
+                        has_value_pat = True
                         val_pat = val_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
-                        is_readonly = bool(val_pat.CurrentIsReadOnly)
+                        value_is_readonly = bool(val_pat.CurrentIsReadOnly)
                 except Exception:
                     pass
 
-            if ct in {"Edit", "Document", "ComboBox"}:
-                is_text = not is_readonly or has_text_pat
-            elif has_text_pat:
-                is_text = True
+                try:
+                    leg_unk = elem.GetCurrentPattern(10018)
+                    if leg_unk is not None:
+                        leg_pat = leg_unk.QueryInterface(uia_mod.IUIAutomationLegacyIAccessiblePattern)
+                        legacy_is_readonly = bool(int(leg_pat.CurrentState) & 0x40)
+                except Exception:
+                    pass
+
+                if ct == "Document" and text_pat_unk is not None:
+                    try:
+                        tp = text_pat_unk.QueryInterface(uia_mod.IUIAutomationTextPattern)
+                        doc_range = tp.DocumentRange
+                        if doc_range is not None:
+                            raw_ro = doc_range.GetAttributeValue(40015)
+                            if isinstance(raw_ro, bool):
+                                text_attr_readonly = raw_ro
+                    except Exception:
+                        pass
+
+            is_text = classify_uia_text_input(
+                control_type=ct,
+                is_terminal=is_terminal,
+                has_value_pattern=has_value_pat,
+                value_is_readonly=value_is_readonly,
+                legacy_is_readonly=legacy_is_readonly,
+                has_text_pattern=has_text_pat,
+                text_attr_readonly=text_attr_readonly,
+            )
 
         return (ct, cname, aid, rid, elem, is_text)
 
