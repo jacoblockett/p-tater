@@ -6,7 +6,9 @@ import ctypes
 import os
 from pathlib import Path
 import sys
-import winreg
+
+if os.name == "nt":
+    import winreg
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPaintEvent, QPen
@@ -27,6 +29,7 @@ from ptater.audio import list_input_devices
 from ptater.config import AppConfig
 from ptater.hotkey import (
     MAX_CHORD_KEYS,
+    evdev_code_to_key_name,
     format_key_chip,
     join_hotkey_keys,
     normalize_hotkey_mode,
@@ -56,24 +59,64 @@ _CARD_BORDER = "#222222"
 _ROW_DIVIDER = "#1C1C1C"
 
 
-def set_windows_startup(enabled: bool, project_root: Path) -> None:
-    """Register or remove HKCU Run entry pointing to P-Tater.exe (or pythonw fallback)."""
-    exe_path = project_root / "P-Tater.exe"
-    if exe_path.is_file():
-        cmd = f'"{exe_path}"'
-    else:
-        pyw = Path(sys.executable).with_name("pythonw.exe")
-        runner = pyw if pyw.is_file() else Path(sys.executable)
-        cmd = f'"{runner}" -m ptater'
+def _linux_autostart_file() -> Path:
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    return base / "autostart" / "p-tater.desktop"
 
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-        if enabled:
-            winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+
+def set_autostart(enabled: bool, project_root: Path) -> None:
+    """Register or remove sign-in autostart for Windows (HKCU Run) or Linux (XDG desktop file)."""
+    if os.name == "nt":
+        exe_path = project_root / "P-Tater.exe"
+        if exe_path.is_file():
+            cmd = f'"{exe_path}"'
         else:
-            try:
-                winreg.DeleteValue(key, RUN_VALUE_NAME)
-            except FileNotFoundError:
-                pass
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            runner = pyw if pyw.is_file() else Path(sys.executable)
+            cmd = f'"{runner}" -m ptater'
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, RUN_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return
+
+    if sys.platform.startswith("linux"):
+        desktop_file = _linux_autostart_file()
+        if not enabled:
+            desktop_file.unlink(missing_ok=True)
+            return
+
+        desktop_file.parent.mkdir(parents=True, exist_ok=True)
+        local_bin = Path.home() / ".local" / "bin" / "p-tater"
+        exec_cmd = str(local_bin) if local_bin.is_file() else f'"{sys.executable}" -m ptater'
+        icon_file = project_root / "assets" / "potato.png"
+        icon_val = str(icon_file) if icon_file.is_file() else "p-tater"
+        desktop_file.write_text(
+            "\n".join(
+                [
+                    "[Desktop Entry]",
+                    "Type=Application",
+                    "Name=P-Tater",
+                    "Comment=Local voice dictation",
+                    f"Exec={exec_cmd}",
+                    f"Icon={icon_val}",
+                    "Terminal=false",
+                    "Categories=AudioVideo;Utility;",
+                    "X-GNOME-Autostart-enabled=true",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+
+set_windows_startup = set_autostart
 
 
 class _ToggleSwitch(QWidget):
@@ -408,6 +451,58 @@ def _resolve_qt_key_release(
     return _resolve_qt_key_press(vk, scan, held_keys, is_vk_down=is_vk_down)
 
 
+_QT_KEY_TO_NAME: dict[int, str] = {
+    int(Qt.Key.Key_Space): "space",
+    int(Qt.Key.Key_Tab): "tab",
+    int(Qt.Key.Key_CapsLock): "capslock",
+    int(Qt.Key.Key_Return): "enter",
+    int(Qt.Key.Key_Enter): "enter",
+    int(Qt.Key.Key_Backspace): "backspace",
+    int(Qt.Key.Key_Insert): "insert",
+    int(Qt.Key.Key_Delete): "delete",
+    int(Qt.Key.Key_Home): "home",
+    int(Qt.Key.Key_End): "end",
+    int(Qt.Key.Key_PageUp): "pageup",
+    int(Qt.Key.Key_PageDown): "pagedown",
+    int(Qt.Key.Key_Up): "up",
+    int(Qt.Key.Key_Down): "down",
+    int(Qt.Key.Key_Left): "left",
+    int(Qt.Key.Key_Right): "right",
+    int(Qt.Key.Key_Print): "printscreen",
+    int(Qt.Key.Key_ScrollLock): "scrolllock",
+    int(Qt.Key.Key_Pause): "pause",
+    int(Qt.Key.Key_QuoteLeft): "grave",
+    int(Qt.Key.Key_Minus): "minus",
+    int(Qt.Key.Key_Equal): "equal",
+    int(Qt.Key.Key_BracketLeft): "lbracket",
+    int(Qt.Key.Key_BracketRight): "rbracket",
+    int(Qt.Key.Key_Backslash): "backslash",
+    int(Qt.Key.Key_Semicolon): "semicolon",
+    int(Qt.Key.Key_Apostrophe): "apostrophe",
+    int(Qt.Key.Key_Comma): "comma",
+    int(Qt.Key.Key_Period): "period",
+    int(Qt.Key.Key_Slash): "slash",
+    int(Qt.Key.Key_Control): "ctrl",
+    int(Qt.Key.Key_Alt): "alt",
+    int(Qt.Key.Key_Shift): "shift",
+    int(Qt.Key.Key_Super_L): "lwin",
+    int(Qt.Key.Key_Super_R): "rwin",
+    int(Qt.Key.Key_Meta): "lwin",
+    **{(int(Qt.Key.Key_A) + i): chr(ord("a") + i) for i in range(26)},
+    **{(int(Qt.Key.Key_0) + i): str(i) for i in range(10)},
+    **{(int(Qt.Key.Key_F1) + i): f"f{i + 1}" for i in range(24)},
+}
+
+
+def resolve_linux_qt_key(qt_key: int, native_scan_code: int) -> str | None:
+    """Resolve Linux X11/Wayland Qt key events cleanly using XKB evdev scan codes first."""
+    if native_scan_code >= 8:
+        by_scan = evdev_code_to_key_name(int(native_scan_code) - 8)
+        if by_scan is not None:
+            return by_scan
+    return _QT_KEY_TO_NAME.get(int(qt_key))
+
+
 class _HotkeyCaptureInput(QWidget):
     """Interactive keycap recorder supporting single-key and ordered up-to-3-key chord capture."""
 
@@ -537,11 +632,17 @@ class _HotkeyCaptureInput(QWidget):
             self.clearFocus()
             event.accept()
             return
-        name = _resolve_qt_key_press(
-            int(event.nativeVirtualKey() or 0),
-            int(event.nativeScanCode() or 0),
-            self._held_keys,
-        )
+        if os.name == "nt":
+            name = _resolve_qt_key_press(
+                int(event.nativeVirtualKey() or 0),
+                int(event.nativeScanCode() or 0),
+                self._held_keys,
+            )
+        else:
+            name = resolve_linux_qt_key(
+                int(event.key()),
+                int(event.nativeScanCode() or 0),
+            )
         if name is not None:
             if not self._capturing:
                 self._begin_capture()
@@ -552,11 +653,17 @@ class _HotkeyCaptureInput(QWidget):
         if event.isAutoRepeat():
             event.accept()
             return
-        name = _resolve_qt_key_release(
-            int(event.nativeVirtualKey() or 0),
-            int(event.nativeScanCode() or 0),
-            self._held_keys,
-        )
+        if os.name == "nt":
+            name = _resolve_qt_key_release(
+                int(event.nativeVirtualKey() or 0),
+                int(event.nativeScanCode() or 0),
+                self._held_keys,
+            )
+        else:
+            name = resolve_linux_qt_key(
+                int(event.key()),
+                int(event.nativeScanCode() or 0),
+            )
         if name is not None:
             self.handle_key_release(name)
         event.accept()
@@ -915,7 +1022,7 @@ class SettingsDialog(QDialog):
         model_card.add_row("Preload Whisper at Startup", self._preload_whisper)
 
         self._start_with_windows = _ToggleSwitch(False, model_card)
-        model_card.add_row("Launch at Windows Sign-In", self._start_with_windows)
+        model_card.add_row("Launch at Sign-In", self._start_with_windows)
         bl.addWidget(model_card)
         bl.addStretch(1)
 
@@ -1025,7 +1132,7 @@ class SettingsDialog(QDialog):
         self._config.start_with_windows = bool(self._start_with_windows.isChecked())
 
         try:
-            set_windows_startup(self._config.start_with_windows, self._project_root)
+            set_autostart(self._config.start_with_windows, self._project_root)
         except Exception:
             pass
 

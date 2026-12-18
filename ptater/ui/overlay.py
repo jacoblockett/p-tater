@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import math
+import os
 from pathlib import Path
 from typing import Callable
+
+if os.name == "nt":
+    from ctypes import wintypes
+
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -61,8 +65,12 @@ TEXT_MUTED = "#7A7A7A"
 
 
 def _clean_font(pt: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-    """Return a Segoe UI font configured with grayscale antialiasing for crisp DPI transparency."""
-    font = QFont("Segoe UI")
+    """Return a clean UI sans-serif font configured with grayscale antialiasing."""
+    if os.name == "nt":
+        font = QFont("Segoe UI")
+    else:
+        font = QFont("Inter")
+        font.setStyleHint(QFont.StyleHint.SansSerif)
     font.setPointSizeF(pt)
     font.setWeight(weight)
     font.setStyleStrategy(
@@ -194,6 +202,8 @@ def clamp_orb_center(
 
 def _apply_win32_no_activate(widget: QWidget, focusable: bool) -> None:
     """Toggle Win32 WS_EX_NOACTIVATE cleanly on a top-level frameless widget."""
+    if os.name != "nt":
+        return
     try:
         hwnd = int(widget.winId())
         GWL_EXSTYLE = -20
