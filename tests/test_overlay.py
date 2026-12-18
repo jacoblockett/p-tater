@@ -82,3 +82,48 @@ def test_overlay_expand_retract_and_flash_strictly_restore_sizes():
         assert (ov._stream.width(), ov._stream.height()) == flash_size
     finally:
         ov.close()
+
+
+def test_wire_gain_noise_gate_and_loud_curve():
+    from ptater.ui.overlay import compute_wire_gain
+
+    assert compute_wire_gain(0.0) == 0.0
+    assert compute_wire_gain(0.015) == 0.0
+    assert 0.08 <= compute_wire_gain(0.035) <= 0.38
+    assert abs(compute_wire_gain(0.08) - 0.38) < 1e-6
+    assert compute_wire_gain(0.18) == 1.0
+    assert compute_wire_gain(0.45) == 1.0
+
+    samples = [compute_wire_gain(x) for x in (0.016, 0.03, 0.05, 0.08, 0.13, 0.18)]
+    assert all(b >= a for a, b in zip(samples, samples[1:]))
+
+
+def test_clamp_orb_center_keeps_orb_and_stream_locked_inside_monitor():
+    from PySide6.QtCore import QRect
+    from ptater.ui.overlay import clamp_orb_center
+
+    avail = QRect(0, 0, 2048, 1104)
+    assert clamp_orb_center(1024, -40, avail, 310, 40) == (1024, 44)
+    assert clamp_orb_center(1024, 20, avail, 310, 40) == (1024, 44)
+    assert clamp_orb_center(10, 100, avail, 310, 40) == (64, 100)
+    assert clamp_orb_center(2000, 100, avail, 310, 40) == (1686, 100)
+    assert clamp_orb_center(1024, 1050, avail, 370, 224) == (1024, 890)
+
+    neg_avail = QRect(-2560, 0, 2048, 1104)
+    assert clamp_orb_center(-2550, -10, neg_avail, 310, 40) == (-2496, 44)
+
+
+def test_satellite_positions_and_no_compact_expand_arrow():
+    from PySide6.QtWidgets import QApplication
+    from ptater.ui.overlay import FloatingOverlay
+
+    app = QApplication.instance() or QApplication([])
+    del app
+    ov = FloatingOverlay(icon_path=None)
+    assert not hasattr(ov._stream, "_expand_btn")
+    ov._orb._position_satellites(1.0)
+    cancel_cy = ov._orb._cancel_btn.y() + ov._orb._cancel_btn.height() // 2
+    stop_cy = ov._orb._stop_btn.y() + ov._orb._stop_btn.height() // 2
+    assert cancel_cy == 35
+    assert stop_cy == 73
+    ov.close()
