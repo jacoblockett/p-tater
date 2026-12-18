@@ -560,6 +560,9 @@ def test_cuda_env_disk_probe_and_user_agent(monkeypatch, tmp_path):
         assert cuda_env.has_cuda_files_on_disk(include_cudnn=False) is True
         assert cuda_env.has_cuda_files_on_disk(include_cudnn=True) is False
         (d / "cudnn64_9.dll").write_bytes(b"3")
+        assert cuda_env.has_cuda_files_on_disk(include_cudnn=True) is False
+        for fname in cuda_env.WIN_CUDNN_REQUIRED_FILES:
+            (d / fname).write_bytes(b"3")
         assert cuda_env.has_cuda_files_on_disk(include_cudnn=True) is True
 
 

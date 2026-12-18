@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import contextmanager
 import ctypes
+import fnmatch
 import hashlib
 import json
 import logging
@@ -26,9 +27,37 @@ _CUBLAS_OK: bool | None = None
 _CUDNN_OK: bool | None = None
 
 WIN_CUBLAS_FILES = ("cublas64_12.dll", "cublasLt64_12.dll")
-WIN_CUDNN_FILES = ("cudnn64_9.dll", "cudnn_graph64_9.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll")
+WIN_CUDNN_REQUIRED_FILES = (
+    "cudnn64_9.dll",
+    "cudnn_graph64_9.dll",
+    "cudnn_ops64_9.dll",
+    "cudnn_cnn64_9.dll",
+    "cudnn_adv64_9.dll",
+)
+WIN_CUDNN_FILES = (
+    *WIN_CUDNN_REQUIRED_FILES,
+    "cudnn_heuristic64_9.dll",
+    "cudnn_engines_precompiled64_9.dll",
+    "cudnn_engines_runtime_compiled64_9.dll",
+    "cudnn_engines_tensor_ir64_9.dll",
+)
+WIN_CUDNN_WHEEL_PATTERNS = ("cudnn*64_9.dll",)
 LINUX_CUBLAS_FILES = ("libcublas.so.12", "libcublasLt.so.12")
-LINUX_CUDNN_FILES = ("libcudnn.so.9", "libcudnn_graph.so.9", "libcudnn_ops.so.9", "libcudnn_cnn.so.9")
+LINUX_CUDNN_REQUIRED_FILES = (
+    "libcudnn.so.9",
+    "libcudnn_graph.so.9",
+    "libcudnn_ops.so.9",
+    "libcudnn_cnn.so.9",
+    "libcudnn_adv.so.9",
+)
+LINUX_CUDNN_FILES = (
+    *LINUX_CUDNN_REQUIRED_FILES,
+    "libcudnn_heuristic.so.9",
+    "libcudnn_engines_precompiled.so.9",
+    "libcudnn_engines_runtime_compiled.so.9",
+    "libcudnn_engines_tensor_ir.so.9",
+)
+LINUX_CUDNN_WHEEL_PATTERNS = ("libcudnn*.so.9",)
 
 
 def get_managed_cuda_dir() -> Path:
@@ -211,28 +240,63 @@ def _load_win_cublas_pair_from_dir(directory: Path) -> bool:
 
 
 def _has_cudnn_files(directory: Path) -> bool:
-    """Return True if a directory contains Windows cuDNN 9 shared libraries."""
-    return (directory / "cudnn64_9.dll").is_file()
+    """Return True if a directory contains all required Windows cuDNN 9 shared libraries."""
+    return all((directory / fname).is_file() for fname in WIN_CUDNN_REQUIRED_FILES)
 
 
 def _load_win_cudnn_from_dir(directory: Path) -> bool:
     """Preload cuDNN 9 DLLs from one directory while suppressing Windows dialogs."""
-    cudnn = directory / "cudnn64_9.dll"
-    if not cudnn.is_file():
+    if not _has_cudnn_files(directory):
         return False
     with _win_suppress_error_mode():
         try:
-            for fname in WIN_CUDNN_FILES:
-                fp = directory / fname
-                if fp.is_file():
-                    _DLL_HANDLES.append(ctypes.WinDLL(str(fp)))
-            return True
+            for fname in WIN_CUDNN_REQUIRED_FILES:
+                _DLL_HANDLES.append(ctypes.WinDLL(str(directory / fname)))
         except OSError:
             return False
+        loaded_req = set(WIN_CUDNN_REQUIRED_FILES)
+        extras = sorted(
+            p for p in directory.glob("cudnn*64_9.dll") if p.is_file() and p.name not in loaded_req
+        )
+        for fp in extras:
+            try:
+                _DLL_HANDLES.append(ctypes.WinDLL(str(fp)))
+            except OSError:
+                continue
+        return True
+
+
+def _load_linux_cudnn_set(directory: Path | None) -> bool:
+    """Attempt to load all required Linux cuDNN 9 libraries from one directory or system path."""
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0x100)
+    if directory is not None:
+        if not all((directory / fname).is_file() for fname in LINUX_CUDNN_REQUIRED_FILES):
+            return False
+        try:
+            for fname in LINUX_CUDNN_REQUIRED_FILES:
+                _DLL_HANDLES.append(ctypes.CDLL(str(directory / fname), mode=rtld_global))
+        except OSError:
+            return False
+        loaded_req = set(LINUX_CUDNN_REQUIRED_FILES)
+        extras = sorted(
+            p for p in directory.glob("libcudnn*.so.9") if p.is_file() and p.name not in loaded_req
+        )
+        for fp in extras:
+            try:
+                _DLL_HANDLES.append(ctypes.CDLL(str(fp), mode=rtld_global))
+            except OSError:
+                continue
+        return True
+    try:
+        for fname in LINUX_CUDNN_REQUIRED_FILES:
+            _DLL_HANDLES.append(ctypes.CDLL(fname, mode=rtld_global))
+        return True
+    except OSError:
+        return False
 
 
 def is_cudnn_available() -> bool:
-    """Return True if cuDNN 9 can be loaded in the current process."""
+    """Return True if cuDNN 9 and its required sublibraries can be loaded."""
     global _CUDNN_OK
     configure_cuda_dlls()
     if _CUDNN_OK is True:
@@ -244,22 +308,29 @@ def is_cudnn_available() -> bool:
                 return True
         with _win_suppress_error_mode():
             try:
-                _DLL_HANDLES.append(ctypes.WinDLL("cudnn64_9.dll"))
+                base = ctypes.WinDLL("cudnn64_9.dll")
+                adv = ctypes.WinDLL("cudnn_adv64_9.dll")
+                _DLL_HANDLES.extend((base, adv))
                 _CUDNN_OK = True
                 return True
             except OSError:
                 return False
     if sys.platform.startswith("linux"):
-        rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0x100)
-        for cand in (get_managed_cuda_dir() / "libcudnn.so.9", "libcudnn.so.9"):
-            if isinstance(cand, Path) and not cand.is_file():
-                continue
-            try:
-                _DLL_HANDLES.append(ctypes.CDLL(str(cand), mode=rtld_global))
+        candidate_dirs = [get_managed_cuda_dir()]
+        for sp in _candidate_site_packages():
+            nvidia_dir = sp / "nvidia"
+            if nvidia_dir.is_dir():
+                candidate_dirs.extend(p for p in nvidia_dir.glob("*/lib") if p.is_dir())
+            torch_lib = sp / "torch" / "lib"
+            if torch_lib.is_dir():
+                candidate_dirs.append(torch_lib)
+        for cand_dir in candidate_dirs:
+            if _load_linux_cudnn_set(cand_dir):
                 _CUDNN_OK = True
                 return True
-            except OSError:
-                continue
+        if _load_linux_cudnn_set(None):
+            _CUDNN_OK = True
+            return True
         return False
     return False
 
@@ -428,7 +499,10 @@ def _sha256_file(path: Path) -> str:
 
 def _matches_target_binary(basename: str, targets: tuple[str, ...]) -> bool:
     for tgt in targets:
-        if basename == tgt or basename.startswith(tgt + "."):
+        if "*" in tgt or "?" in tgt:
+            if fnmatch.fnmatch(basename, tgt):
+                return True
+        elif basename == tgt or basename.startswith(tgt + "."):
             return True
     return False
 
@@ -523,7 +597,11 @@ def has_cuda_files_on_disk(*, include_cudnn: bool = False) -> bool:
         has_cublas = any((d / "libcublas.so.12").is_file() for d in dirs if d.is_dir())
         if not include_cudnn:
             return has_cublas
-        return has_cublas and any((d / "libcudnn.so.9").is_file() for d in dirs if d.is_dir())
+        return has_cublas and any(
+            all((d / fname).is_file() for fname in LINUX_CUDNN_REQUIRED_FILES)
+            for d in dirs
+            if d.is_dir()
+        )
     return False
 
 
@@ -542,10 +620,10 @@ def ensure_cuda_runtime(
     managed_dir = get_managed_cuda_dir()
     if sys.platform == "win32":
         cublas_pkg, cublas_files = "nvidia-cublas-cu12", WIN_CUBLAS_FILES
-        cudnn_pkg, cudnn_files = "nvidia-cudnn-cu12", WIN_CUDNN_FILES
+        cudnn_pkg, cudnn_files = "nvidia-cudnn-cu12", WIN_CUDNN_WHEEL_PATTERNS
     elif sys.platform.startswith("linux"):
         cublas_pkg, cublas_files = "nvidia-cublas-cu12", LINUX_CUBLAS_FILES
-        cudnn_pkg, cudnn_files = "nvidia-cudnn-cu12", LINUX_CUDNN_FILES
+        cudnn_pkg, cudnn_files = "nvidia-cudnn-cu12", LINUX_CUDNN_WHEEL_PATTERNS
     else:
         return False
 

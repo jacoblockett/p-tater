@@ -371,3 +371,34 @@ def test_app_user_model_id_helper_exists() -> None:
 
     assert app_mod.APP_USER_MODEL_ID == "P-Tater.Dictation"
     assert callable(win32_api.set_app_user_model_id)
+
+
+def test_has_and_load_cudnn_requires_adv_sublibrary(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Windows cuDNN DLL completeness test")
+
+    cudnn_dir = tmp_path / "cudnn_partial"
+    cudnn_dir.mkdir()
+    for fname in ("cudnn64_9.dll", "cudnn_graph64_9.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll"):
+        (cudnn_dir / fname).write_bytes(b"dll")
+
+    assert cuda_env._has_cudnn_files(cudnn_dir) is False
+    assert cuda_env._load_win_cudnn_from_dir(cudnn_dir) is False
+
+    (cudnn_dir / "cudnn_adv64_9.dll").write_bytes(b"dll")
+    assert cuda_env._has_cudnn_files(cudnn_dir) is True
+
+    loaded_names: list[str] = []
+
+    def fake_windll(path: str, **_kwargs):
+        loaded_names.append(Path(path).name)
+        return MagicMock()
+
+    with patch.object(cuda_env.ctypes, "WinDLL", side_effect=fake_windll):
+        assert cuda_env._load_win_cudnn_from_dir(cudnn_dir) is True
+
+    assert "cudnn_adv64_9.dll" in loaded_names
+    assert all(req in loaded_names for req in cuda_env.WIN_CUDNN_REQUIRED_FILES)
+    assert cuda_env._matches_target_binary(
+        "cudnn_engines_tensor_ir64_9.dll", cuda_env.WIN_CUDNN_WHEEL_PATTERNS
+    ) is True
