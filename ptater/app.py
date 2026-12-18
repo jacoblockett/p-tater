@@ -254,7 +254,6 @@ class PTaterApp(QObject):
         try:
             self._pending_delivery = None
             self._start_target = capture_focused_target()
-            window_rect = self._start_target.window_rect if self._start_target else None
             monitor_rect = (
                 self._start_target.monitor_work_rect
                 if self._start_target and self._start_target.monitor_work_rect
@@ -274,7 +273,7 @@ class PTaterApp(QObject):
             self._session.start()
             self._state = "listening"
             self._update_tray_visuals()
-            self._overlay.show_listening(window_rect=window_rect, monitor_rect=monitor_rect)
+            self._overlay.show_listening(monitor_rect=monitor_rect)
         except Exception as exc:
             _LOG.exception("Failed to start dictation")
             self._state = "idle"
@@ -442,7 +441,7 @@ class PTaterApp(QObject):
             target = saved_curr
             if target is None or not is_target_alive(target):
                 live_curr = capture_focused_target()
-                if live_curr and int(live_curr.hwnd) != int(self._overlay.winId()):
+                if live_curr and int(live_curr.hwnd) not in self._overlay.window_handles():
                     target = live_curr
 
             if target and self._paste_into_target(target, text, need_refocus=True):
