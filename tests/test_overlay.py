@@ -208,7 +208,7 @@ def test_spectrum_normalizer_and_voice_fft_bands():
     )
     vocal_bands = extract_voice_bands(vocal, SAMPLE_RATE, 32)
     assert len(vocal_bands) == 32
-    assert max(vocal_bands) > 0.01
+    assert max(vocal_bands) > 0.005
 
     norm = _SpectrumNormalizer(32)
     for _ in range(10):

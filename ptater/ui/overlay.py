@@ -926,19 +926,23 @@ class _OrbWindow(QWidget):
 
         # Build continuous closed voice-frequency wire path as the icon's own border
         pts = 64
+        raw_ring = [self._smooth_bands[k if k < 32 else (63 - k)] for k in range(pts)]
         ring_pts: list[QPointF] = []
         for k in range(pts):
             theta = (k / float(pts)) * math.tau
-            bi = k if k < 32 else (63 - k)
-            env = self._smooth_bands[bi]
+            env = (
+                0.22 * raw_ring[(k - 1) % pts]
+                + 0.56 * raw_ring[k]
+                + 0.22 * raw_ring[(k + 1) % pts]
+            )
             if env <= 0.0:
                 disp = 0.0
             else:
                 wave = (
-                    math.sin(self._phase * 2.4 + k * 0.85) * 0.65
-                    + math.cos(self._phase * 3.7 - k * 1.45) * 0.35
+                    math.sin(self._phase * 2.2 + k * 0.45) * 0.65
+                    + math.cos(self._phase * 3.3 - k * 0.75) * 0.35
                 )
-                disp = max(-2.2, min(8.0, env * (3.2 + 4.8 * wave)))
+                disp = max(-2.2, min(8.0, env * (3.0 + 5.0 * wave)))
             rad = r + disp
             ring_pts.append(QPointF(cx + rad * math.cos(theta), cy + rad * math.sin(theta)))
 
