@@ -216,6 +216,8 @@ if os.name == "nt":
     kernel32.GlobalFree.restype = wintypes.HGLOBAL
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.AttachConsole.argtypes = [wintypes.DWORD]
+    kernel32.AttachConsole.restype = wintypes.BOOL
     kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     kernel32.SetInformationJobObject.argtypes = [
@@ -360,3 +362,13 @@ def close_handle(handle: int | None) -> None:
         kernel32.CloseHandle(handle)
     except Exception:
         pass
+
+
+def attach_parent_console() -> bool:
+    """Attach stdout/stderr parent console on Windows if available."""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(kernel32.AttachConsole(0xFFFFFFFF))
+    except Exception:
+        return False

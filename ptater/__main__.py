@@ -8,10 +8,10 @@ import sys
 os.environ.setdefault("PYTHONNOUSERSITE", "1")
 
 import argparse
-import ctypes
 import multiprocessing
 import time
 
+from ptater import win32_api
 from ptater.cuda_env import configure_cuda_dlls, ensure_cuda_runtime, is_cublas_available
 
 
@@ -22,7 +22,7 @@ def _attach_parent_console_if_needed() -> None:
     if sys.stdout is not None:
         return
     try:
-        if ctypes.windll.kernel32.AttachConsole(-1):
+        if win32_api.attach_parent_console():
             sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
             sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
     except Exception:
