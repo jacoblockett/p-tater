@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPlainTextEdit,
     QSizePolicy,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -58,18 +59,50 @@ def _clean_font(pt: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
     return font
 
 
-def compute_wire_gain(rms: float) -> float:
-    """Map raw microphone RMS into a noise-gated [0.0, 1.0] wire excitation gain."""
+def compute_wire_gain(
+    rms: float,
+    noise_floor: float = 0.0,
+    speech_span: float = 0.025,
+) -> float:
+    """Map raw RMS above an adaptive noise floor into a calm normalized [0.0, 1.0] gain."""
     val = max(0.0, float(rms))
-    if val < 0.016:
+    gate = max(0.0, float(noise_floor)) * 1.35 + 0.0012
+    excess = val - gate
+    if excess <= 0.0:
         return 0.0
-    if val <= 0.08:
-        t = (val - 0.016) / (0.08 - 0.016)
-        return 0.38 * (t ** 0.9)
-    if val >= 0.18:
-        return 1.0
-    t = (val - 0.08) / (0.18 - 0.08)
-    return 0.38 + 0.62 * t
+    span = max(0.018, float(speech_span))
+    norm = min(1.0, excess / (span * 2.2))
+    return min(1.0, norm ** 0.85)
+
+
+class _WireLevelNormalizer:
+    """Adapts wire animation gain to each microphone's ambient floor and speaking volume."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._initialized = False
+        self._noise_floor = 0.0
+        self._speech_span = 0.025
+
+    def update(self, rms: float) -> float:
+        val = max(0.0, float(rms))
+        if not self._initialized:
+            self._noise_floor = min(val, 0.020)
+            self._initialized = True
+        elif val < self._noise_floor:
+            self._noise_floor = (self._noise_floor * 0.75) + (val * 0.25)
+        elif val < (self._noise_floor * 1.4 + 0.002):
+            self._noise_floor = (self._noise_floor * 0.985) + (val * 0.015)
+
+        excess = max(0.0, val - (self._noise_floor * 1.35 + 0.0012))
+        if excess > self._speech_span:
+            self._speech_span = (self._speech_span * 0.88) + (excess * 0.12)
+        elif excess > 0.0:
+            self._speech_span = max(0.018, self._speech_span * 0.996)
+
+        return compute_wire_gain(val, self._noise_floor, self._speech_span)
 
 
 def clamp_orb_center(
@@ -185,9 +218,21 @@ class _VectorCircleButton(QWidget):
         self._pressed = False
         self.setFixedSize(size, size)
         self.setToolTip(tooltip)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self._tooltip_timer = QTimer(self)
+        self._tooltip_timer.setSingleShot(True)
+        self._tooltip_timer.setInterval(220)
+        self._tooltip_timer.timeout.connect(self._show_tooltip)
+
+    def _show_tooltip(self) -> None:
+        tip = self.toolTip()
+        if tip and self.isVisible():
+            QToolTip.setFont(_clean_font(9.0))
+            QToolTip.showText(self.mapToGlobal(QPoint(self.width() // 2, self.height() + 4)), tip, self)
 
     def set_progress(self, progress: float) -> None:
         self._opacity = max(0.0, min(1.0, float(progress)))
@@ -197,17 +242,28 @@ class _VectorCircleButton(QWidget):
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
         self._hovered = True
+        if self.toolTip():
+            self._tooltip_timer.start()
         self.update()
 
     def leaveEvent(self, event) -> None:
         super().leaveEvent(event)
         self._hovered = False
         self._pressed = False
+        self._tooltip_timer.stop()
+        QToolTip.hideText()
         self.update()
+
+    def hideEvent(self, event) -> None:
+        self._tooltip_timer.stop()
+        QToolTip.hideText()
+        super().hideEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
+            self._tooltip_timer.stop()
+            QToolTip.hideText()
             self.update()
             event.accept()
             return
@@ -230,11 +286,11 @@ class _VectorCircleButton(QWidget):
         circle = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
 
         if self._kind == "stop":
-            fill = QColor("#D8D9DF") if self._pressed else (QColor("#E8E9EE") if self._hovered else QColor("#FFFFFF"))
+            fill = QColor("#D0D0D0") if self._pressed else (QColor("#F2F2F2") if self._hovered else QColor("#E4E4E4"))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fill)
             p.drawEllipse(circle)
-            p.setBrush(QColor("#0A0A0C"))
+            p.setBrush(QColor("#0A0A0A"))
             sq = 8.4
             p.drawRoundedRect(QRectF(cx - sq / 2.0, cy - sq / 2.0, sq, sq), 1.8, 1.8)
         elif self._kind == "cancel":
@@ -247,9 +303,9 @@ class _VectorCircleButton(QWidget):
                 ring = QColor("#FF7680")
                 fg = QColor("#FF8A93")
             else:
-                fill = QColor("#15161A")
+                fill = QColor("#0A0A0A")
                 ring = QColor("#31343D")
-                fg = QColor("#EAECEF")
+                fg = QColor("#D5D5D5")
             p.setPen(QPen(ring, 1.1))
             p.setBrush(fill)
             p.drawEllipse(circle)
@@ -268,7 +324,7 @@ class _VectorCircleButton(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor("#252730"))
                 p.drawEllipse(circle)
-            fg = QColor("#FFFFFF") if (self._hovered or self._pressed) else QColor("#B4B7C2")
+            fg = QColor("#D5D5D5") if (self._hovered or self._pressed) else QColor("#B4B7C2")
             pen = QPen(fg, 1.65)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -409,20 +465,20 @@ class _VectorPillButton(QWidget):
         radius = rect.height() / 2.0
 
         if self._primary:
-            bg = QColor("#D8D9DF") if self._pressed else (QColor("#E8E9EE") if self._hovered else QColor("#FFFFFF"))
-            fg = QColor("#09090B")
+            bg = QColor("#C2C2C2") if self._pressed else (QColor("#E5E5E5") if self._hovered else QColor("#D5D5D5"))
+            fg = QColor("#0A0A0A")
             painter.setPen(Qt.PenStyle.NoPen)
         else:
             if self._pressed:
-                bg = QColor("#2D3039")
+                bg = QColor("#2A2D36")
                 border = QColor("#4A4E5C")
             elif self._hovered:
-                bg = QColor("#262831")
+                bg = QColor("#22242C")
                 border = QColor("#434754")
             else:
-                bg = QColor("#1D1F26")
+                bg = QColor("#17181D")
                 border = QColor("#323540")
-            fg = QColor("#F4F5F7")
+            fg = QColor("#D5D5D5")
             painter.setPen(QPen(border, 1.0))
 
         painter.setBrush(bg)
@@ -460,7 +516,7 @@ class _InsetWell(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#16181D"))
+        painter.setBrush(QColor("#141416"))
         painter.drawRoundedRect(rect, 10.0, 10.0)
 
 
@@ -490,6 +546,10 @@ class _OrbWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
+        self.setStyleSheet(
+            "QToolTip { background-color: #0A0A0A; color: #D5D5D5; border: 1px solid #2E313B; border-radius: 6px; padding: 4px 8px; }"
+        )
         self.setMouseTracking(True)
         self.setFixedSize(self.CANVAS_W, self.CANVAS_H)
 
@@ -497,6 +557,7 @@ class _OrbWindow(QWidget):
         if icon_path and icon_path.is_file():
             self._pixmap = QPixmap(str(icon_path))
 
+        self._normalizer = _WireLevelNormalizer()
         self._target_gain = 0.0
         self._amp = 0.0
         self._phase = 0.0
@@ -506,10 +567,10 @@ class _OrbWindow(QWidget):
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._stream_size_provider: Callable[[], tuple[int, int]] | None = None
 
-        self._cancel_btn = _VectorCircleButton("cancel", "Cancel and clear recording", self, size=26)
+        self._cancel_btn = _VectorCircleButton("cancel", "Cancel Recording", self, size=26)
         self._cancel_btn.clicked.connect(self.cancel_requested.emit)
 
-        self._stop_btn = _VectorCircleButton("stop", "Stop recording", self, size=26)
+        self._stop_btn = _VectorCircleButton("stop", "Stop Recording", self, size=26)
         self._stop_btn.clicked.connect(self.stop_requested.emit)
 
         self._wire_timer = QTimer(self)
@@ -547,6 +608,7 @@ class _OrbWindow(QWidget):
         return (self.x() + self.ORB_CX, self.y() + self.ORB_CY)
 
     def start_active(self) -> None:
+        self._normalizer.reset()
         self._target_gain = 0.0
         self._amp = 0.0
         self._hovered = False
@@ -565,7 +627,7 @@ class _OrbWindow(QWidget):
         self.hide()
 
     def set_rms(self, rms: float) -> None:
-        self._target_gain = compute_wire_gain(rms)
+        self._target_gain = self._normalizer.update(rms)
 
     def _tick_wire(self) -> None:
         rate = 0.32 if self._target_gain > self._amp else 0.14
@@ -713,7 +775,7 @@ class _OrbWindow(QWidget):
         painter.drawPath(wire_path)
 
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 255))
+        painter.setBrush(QColor("#0A0A0A"))
         painter.drawEllipse(QRectF(cx - r, cy - r, r * 2.0, r * 2.0))
 
         if self._pixmap is not None:
@@ -805,7 +867,7 @@ class _ScrollingTickerWidget(QWidget):
         fm = QFontMetrics(self._font)
         text_w = fm.horizontalAdvance(self._text)
         avail = max(10, self.width() - 6)
-        text_color = QColor("#8E919B") if self._is_placeholder else QColor("#FFFFFF")
+        text_color = QColor("#8E919B") if self._is_placeholder else QColor("#D5D5D5")
 
         if text_w <= avail:
             draw_x = 2
@@ -874,6 +936,7 @@ class _StreamWindow(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
 
         self._state = "hidden"
         self._expanded = False
@@ -904,13 +967,20 @@ class _StreamWindow(QWidget):
     def _build_ui(self) -> None:
         self.setStyleSheet(
             """
+            QToolTip {
+                background-color: #0A0A0A;
+                color: #D5D5D5;
+                border: 1px solid #2E313B;
+                border-radius: 6px;
+                padding: 4px 8px;
+            }
             QPlainTextEdit {
                 background: transparent;
-                color: #F2F2F5;
+                color: #D5D5D5;
                 border: none;
                 padding: 0px;
-                selection-background-color: #FFFFFF;
-                selection-color: #000000;
+                selection-background-color: #D5D5D5;
+                selection-color: #0A0A0A;
             }
             QScrollBar:vertical {
                 background: transparent;
@@ -999,7 +1069,7 @@ class _StreamWindow(QWidget):
 
         self._confirm_title = QLabel("Choose paste target", self._confirm_panel)
         self._confirm_title.setFont(_clean_font(10.0, QFont.Weight.Bold))
-        self._confirm_title.setStyleSheet("color: #FFFFFF; background: transparent; border: none;")
+        self._confirm_title.setStyleSheet("color: #D5D5D5; background: transparent; border: none;")
         conf_layout.addWidget(self._confirm_title)
 
         self._confirm_sub = QLabel("", self._confirm_panel)
@@ -1326,7 +1396,7 @@ class _StreamWindow(QWidget):
             painter.drawRoundedRect(srect, radius + expand * 0.5, radius + expand * 0.5)
 
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(13, 14, 17, 248))
+        painter.setBrush(QColor("#0A0A0A"))
         painter.drawRoundedRect(rect, radius, radius)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
