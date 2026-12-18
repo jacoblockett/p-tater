@@ -22,6 +22,15 @@ from PySide6.QtWidgets import (
 
 from ptater.storage import HistoryStore, TranscriptEntry
 from ptater.targeting import write_clipboard_text
+from ptater.ui.overlay import (
+    BG_ELEVATED,
+    BG_HOVER,
+    BG_SURFACE,
+    BORDER_HOVER,
+    BORDER_MAIN,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+)
 
 
 class HistoryDialog(QDialog):
@@ -41,6 +50,39 @@ class HistoryDialog(QDialog):
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(860, 560)
         self._build_ui()
+        self.setStyleSheet(
+            f"""
+            QDialog, QWidget {{
+                background-color: {BG_SURFACE};
+                color: {TEXT_PRIMARY};
+            }}
+            QListWidget, QPlainTextEdit {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_MAIN};
+                border-radius: 6px;
+                padding: 4px;
+            }}
+            QListWidget::item:selected {{
+                background-color: {BG_HOVER};
+                color: {TEXT_PRIMARY};
+            }}
+            QPushButton {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_MAIN};
+                border-radius: 6px;
+                padding: 5px 12px;
+            }}
+            QPushButton:hover {{
+                background-color: {BG_HOVER};
+                border-color: {BORDER_HOVER};
+            }}
+            QSplitter::handle {{
+                background-color: {BORDER_MAIN};
+            }}
+            """
+        )
         self.reload()
 
     def _build_ui(self) -> None:
@@ -129,10 +171,10 @@ class HistoryDialog(QDialog):
         )
         if entry.guardrail_notes:
             self._guardrail_label.setText(f"Guardrail Active: {entry.guardrail_notes}")
-            self._guardrail_label.setStyleSheet("color: #D97706; font-weight: 600;")
+            self._guardrail_label.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600;")
         else:
             self._guardrail_label.setText("Guardrail: Clean pass (no rewrite detected)")
-            self._guardrail_label.setStyleSheet("color: #16A34A;")
+            self._guardrail_label.setStyleSheet(f"color: {TEXT_MUTED};")
         self._cleaned_edit.setPlainText(entry.cleaned_text)
         self._raw_edit.setPlainText(entry.raw_text)
 

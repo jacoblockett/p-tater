@@ -24,6 +24,15 @@ from PySide6.QtWidgets import (
 
 from ptater.audio import list_input_devices
 from ptater.config import AppConfig
+from ptater.ui.overlay import (
+    BG_ELEVATED,
+    BG_HOVER,
+    BG_SURFACE,
+    BORDER_HOVER,
+    BORDER_MAIN,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+)
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE_NAME = "P-Tater"
@@ -69,6 +78,50 @@ class SettingsDialog(QDialog):
             self.setWindowIcon(QIcon(str(icon_path)))
         self.resize(470, 390)
         self._build_ui()
+        self.setStyleSheet(
+            f"""
+            QDialog, QWidget, QLabel, QCheckBox {{
+                background-color: {BG_SURFACE};
+                color: {TEXT_PRIMARY};
+            }}
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_MAIN};
+                border-radius: 6px;
+                padding: 4px 8px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_MAIN};
+                selection-background-color: {BG_HOVER};
+                selection-color: {TEXT_PRIMARY};
+            }}
+            QPushButton {{
+                background-color: {BG_ELEVATED};
+                color: {TEXT_PRIMARY};
+                border: 1px solid {BORDER_MAIN};
+                border-radius: 6px;
+                padding: 5px 14px;
+            }}
+            QPushButton:hover {{
+                background-color: {BG_HOVER};
+                border-color: {BORDER_HOVER};
+            }}
+            QCheckBox::indicator {{
+                width: 15px;
+                height: 15px;
+                border: 1px solid {BORDER_MAIN};
+                border-radius: 3px;
+                background-color: {BG_ELEVATED};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {TEXT_PRIMARY};
+                border-color: {TEXT_PRIMARY};
+            }}
+            """
+        )
         self._populate()
 
     def _build_ui(self) -> None:
