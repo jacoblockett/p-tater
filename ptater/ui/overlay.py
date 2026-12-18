@@ -1456,7 +1456,7 @@ class _StreamWindow(QWidget):
         btn_row.addStretch(1)
 
         self._dismiss_btn = _VectorPillButton(
-            "Dismiss", primary=False, height=28, font_pt=9.0, parent=self._confirm_panel
+            "Cancel", primary=False, height=28, font_pt=9.0, parent=self._confirm_panel
         )
         self._dismiss_btn.clicked.connect(self.dismiss_requested.emit)
         btn_row.addWidget(self._dismiss_btn)

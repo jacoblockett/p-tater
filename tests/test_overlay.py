@@ -230,6 +230,8 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         app.processEvents()
         assert ov._stream._paste_orig_btn.target_label == orig_label
         assert ov._stream._paste_curr_btn.target_label == curr_label
+        assert ov._stream._dismiss_btn._text == "Cancel"
+        assert ov._stream._dismiss_btn._base_text == "Cancel"
     finally:
         ov.close()
 
