@@ -922,7 +922,7 @@ class _OrbWindow(QWidget):
         )
 
         # Build continuous closed voice-frequency wire path folded symmetrically and spinning smoothly
-        pts = 64
+        pts = 128 if self._processing else 64
         b16 = [max(self._smooth_bands[2 * i], self._smooth_bands[2 * i + 1]) for i in range(16)]
         ring16 = b16 + list(reversed(b16)) + b16 + list(reversed(b16))
         ring_pts: list[QPointF] = []
@@ -933,7 +933,7 @@ class _OrbWindow(QWidget):
                     math.sin(theta - self._proc_angle),
                     math.cos(theta - self._proc_angle),
                 )
-                disp = 5.2 * math.exp(-0.5 * (diff / 0.38) ** 2)
+                disp = 4.2 * math.exp(-0.5 * (diff / 0.13) ** 2)
             else:
                 env = (
                     0.22 * ring16[(k - 1) % pts]

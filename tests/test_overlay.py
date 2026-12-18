@@ -727,3 +727,42 @@ def test_stream_transparent_snapshots_have_zero_background_fill():
         assert_transparent_corners(ov._stream.grab_transparent())
     finally:
         ov.close()
+
+
+def test_orb_processing_peak_is_tight_and_unclipped():
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage
+    from ptater.ui.overlay import _OrbWindow
+
+    app = _qt_app()
+    orb = _OrbWindow(icon_path=Path(__file__).resolve().parent.parent / "assets" / "potato.png")
+    try:
+        orb._processing = True
+        orb._spin_angle = 0.0
+        orb._proc_angle = 0.0  # pointing right (+x)
+        buf = QImage(orb.width(), orb.height(), QImage.Format.Format_ARGB32_Premultiplied)
+        buf.fill(Qt.GlobalColor.transparent)
+        orb.render(buf)
+        app.processEvents()
+
+        cx, cy = int(orb.ORB_CX), int(orb.ORB_CY)
+        # Right edge (+x) extends out to ~24-25px (peak crest), while perpendicular (+y/-y) stay crisp ~20-21px
+        def max_opaque_radius(dx: int, dy: int) -> int:
+            farthest = 0
+            for d in range(1, 34):
+                x, y = cx + dx * d, cy + dy * d
+                if 0 <= x < buf.width() and 0 <= y < buf.height():
+                    if buf.pixelColor(x, y).alpha() >= 180:
+                        farthest = d
+            return farthest
+
+        r_peak = max_opaque_radius(1, 0)
+        r_top = max_opaque_radius(0, -1)
+        r_bot = max_opaque_radius(0, 1)
+        r_opp = max_opaque_radius(-1, 0)
+
+        assert r_peak >= r_opp + 3
+        assert r_top <= r_opp + 1
+        assert r_bot <= r_opp + 1
+    finally:
+        orb.close()
