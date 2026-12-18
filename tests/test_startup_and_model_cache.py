@@ -204,17 +204,23 @@ def test_ptater_app_readiness_gate_and_retry_state() -> None:
 
     qt_app = QApplication.instance() or QApplication([])
 
+    show_msg = MagicMock()
     with (
         patch.object(app_mod.GlobalHotkeyListener, "start", lambda self: None),
         patch.object(app_mod.GlobalHotkeyListener, "stop", lambda self: None),
         patch.object(QSystemTrayIcon, "show", lambda self: None),
-        patch.object(QSystemTrayIcon, "showMessage", lambda *args, **kwargs: None),
+        patch.object(QSystemTrayIcon, "showMessage", show_msg),
     ):
         ctrl = app_mod.PTaterApp(qt_app)
         try:
             ctrl._overlay.show_status_flash = MagicMock()
             ctrl._start_dictation = MagicMock()
             ctrl._start_preload = MagicMock()
+
+            # Unload action accurately reflects unloaded state when no GPU models are loaded
+            ctrl._refresh_unload_action()
+            assert ctrl._unload_action.isEnabled() is False
+            assert ctrl._unload_action.text() == "AI Models Unloaded"
 
             ctrl._startup_state = "loading"
             ctrl._on_hotkey_triggered()
@@ -235,8 +241,17 @@ def test_ptater_app_readiness_gate_and_retry_state() -> None:
             assert ctrl._startup_state == "ready"
             assert ctrl._retry_load_action.isVisible() is False
 
+            # Simulate loaded AI model -> menu becomes enabled with clear wording
+            with patch.object(ctrl, "_any_gpu_loaded", return_value=True):
+                ctrl._refresh_unload_action()
+                assert ctrl._unload_action.isEnabled() is True
+                assert "AI Models" in ctrl._unload_action.text()
+
             ctrl._on_hotkey_triggered()
             ctrl._start_dictation.assert_called_once()
+
+            # Zero Windows toast notifications emitted
+            show_msg.assert_not_called()
 
             from ptater import __version__
 

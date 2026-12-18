@@ -116,7 +116,7 @@ class PTaterApp(QObject):
     _sig_hotkey = Signal()
     _sig_audio_level = Signal(float, float)
     _sig_audio_spectrum = Signal(object)
-    _sig_partial_text = Signal(str, str)
+    _sig_partial_text = Signal(str, str, int)
     _sig_models_ready = Signal()
     _sig_startup_status = Signal(str)
     _sig_startup_error = Signal(str)
@@ -168,7 +168,8 @@ class PTaterApp(QObject):
         self._retry_load_action = QAction("Retry Model Load", self)
         self._cleanup_action = QAction("Stage 2 Verbatim Cleanup", self)
         self._noise_actions: dict[str, QAction] = {}
-        self._unload_action = QAction("Unload Speech Memory Now", self)
+        self._unload_action = QAction("AI Models Unloaded", self)
+        self._unload_action.setEnabled(False)
 
         self._hotkey = GlobalHotkeyListener(
             self._config.hotkey_mode,
@@ -276,6 +277,7 @@ class PTaterApp(QObject):
         self._tray_menu.addAction(self._version_action)
 
         self._tray.setContextMenu(self._tray_menu)
+        self._tray_menu.aboutToShow.connect(self._refresh_unload_action)
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
 
@@ -314,6 +316,18 @@ class PTaterApp(QObject):
                 self._tray.setToolTip(f"P-Tater Ready ({hotkey_label})")
                 self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
                 self._retry_load_action.setVisible(False)
+        self._refresh_unload_action()
+
+    def _refresh_unload_action(self) -> None:
+        if self._state != "idle":
+            self._unload_action.setText("AI Models Active")
+            self._unload_action.setEnabled(False)
+        elif self._any_gpu_loaded():
+            self._unload_action.setText("Unload AI Models (Free RAM/VRAM)")
+            self._unload_action.setEnabled(True)
+        else:
+            self._unload_action.setText("AI Models Unloaded")
+            self._unload_action.setEnabled(False)
 
     def _on_startup_status(self, message: str) -> None:
         if self._startup_state != "loading":
@@ -322,20 +336,13 @@ class PTaterApp(QObject):
         self._update_tray_visuals()
 
     def _on_models_ready(self) -> None:
-        was_warming = self._startup_state != "ready"
         self._preload_in_flight = False
         self._startup_state = "ready"
         self._startup_status = "Ready"
         self._startup_error = ""
-        self._update_tray_visuals()
         if self._any_gpu_loaded():
             self._vram_monitor.mark_models_loaded()
-        if was_warming and self._state == "idle":
-            self._overlay.show_status_flash(
-                "P-Tater Ready",
-                duration_ms=1000,
-                monitor_rect=get_cursor_monitor_work_rect(),
-            )
+        self._update_tray_visuals()
 
     def _on_startup_error(self, message: str) -> None:
         self._preload_in_flight = False
@@ -343,12 +350,6 @@ class PTaterApp(QObject):
         self._startup_status = "Model load failed"
         self._startup_error = message
         self._update_tray_visuals()
-        self._tray.showMessage(
-            "P-Tater Model Load Error",
-            f"{message}\nRight-click tray or press hotkey to retry.",
-            QSystemTrayIcon.MessageIcon.Warning,
-            6000,
-        )
         if self._state == "idle":
             self._overlay.show_status_flash(
                 "Model load failed",
@@ -423,12 +424,6 @@ class PTaterApp(QObject):
         hotkey_err = getattr(self._hotkey, "last_error", None)
         if hotkey_err:
             _LOG.warning("Global hotkey listener warning: %s", hotkey_err)
-            self._tray.showMessage(
-                "P-Tater Hotkey Warning",
-                hotkey_err,
-                QSystemTrayIcon.MessageIcon.Warning,
-                7000,
-            )
         self._idle_timer.start()
         self._vram_monitor.start()
         self._start_preload()
@@ -549,7 +544,7 @@ class PTaterApp(QObject):
             self._session = StreamingSession(
                 recorder=self._recorder,
                 engine=self._whisper,
-                on_partial=self._sig_partial_text.emit,
+                on_partial_styled=self._sig_partial_text.emit,
                 live_preview_enabled=live_visible,
             )
             self._recorder.start()
@@ -685,6 +680,9 @@ class PTaterApp(QObject):
         )
 
     def _on_delivery_done(self, flash_msg: str, duration_ms: int) -> None:
+        if not flash_msg:
+            self._overlay.hide()
+            return
         self._overlay.show_status_flash(
             flash_msg,
             duration_ms=duration_ms,
@@ -720,8 +718,7 @@ class PTaterApp(QObject):
                 if active_target is not None and self._paste_into_target(
                     active_target, text, need_refocus=need_refocus
                 ):
-                    msg = f"Pasted to {active_target.display_label}" if resolve_current_if_dead else success_msg
-                    self._sig_delivery_done.emit(msg, 850)
+                    self._sig_delivery_done.emit("", 0)
                 else:
                     write_clipboard_text(text)
                     self._sig_delivery_done.emit(fallback_msg, fallback_duration_ms)
@@ -755,7 +752,7 @@ class PTaterApp(QObject):
 
         if not final_text.strip():
             release_target_snapshot(start_target)
-            self._overlay.show_status_flash("No speech detected", duration_ms=1100)
+            self._overlay.hide()
             self._apply_pending_asr_reload()
             return
 
@@ -976,15 +973,10 @@ class PTaterApp(QObject):
         return bool(self._whisper.is_loaded or self._two_stage.is_loaded)
 
     def _on_unload_done(self, reason: str) -> None:
+        del reason
         if not self._any_gpu_loaded():
             self._vram_monitor.mark_models_unloaded()
-        if reason == "manual":
-            self._tray.showMessage(
-                "P-Tater",
-                "Speech model memory unloaded.",
-                QSystemTrayIcon.MessageIcon.Information,
-                1800,
-            )
+        self._refresh_unload_action()
 
     def _unload_all_gpu_models(self, reason: str, *, blocking: bool = False) -> None:
         def _do_unload() -> None:
@@ -1007,8 +999,11 @@ class PTaterApp(QObject):
         self._unload_all_gpu_models(reason)
 
     def _unload_models_now(self) -> None:
-        if self._state != "idle":
+        if self._state != "idle" or not self._any_gpu_loaded():
+            self._refresh_unload_action()
             return
+        self._unload_action.setText("Unloading AI Models...")
+        self._unload_action.setEnabled(False)
         self._unload_all_gpu_models("manual")
 
     def _check_idle_unload(self) -> None:

@@ -705,7 +705,7 @@ class SettingsDialog(QDialog):
             0, 120, 5, decimals=0, suffix=" min", zero_label="Keep loaded", parent=self._model_card
         )
         self._model_card.add_row(
-            "Unload Memory After Idle",
+            "Unload AI Models After Idle",
             self._idle_unload_min,
             "Frees GPU model memory automatically when idle or launching games",
         )
