@@ -1,9 +1,10 @@
-"""Global hotkey detection (double-tap modifier and chord modes) for Windows."""
+"""Global hotkey detection (double-tap modifier and chord modes) for Windows and Linux."""
 
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
+import os
+import sys
 import threading
 import time
 from typing import Callable
@@ -141,6 +142,77 @@ MODIFIER_ALIAS_GROUPS: dict[str, tuple[int, ...]] = {
     "shift": (0xA0, 0xA1, 0x10),
     "win": (0x5B, 0x5C),
 }
+
+# Standard Linux input-event-codes.h keycodes mapped to canonical Win32 VK codes.
+EVDEV_KEY_TO_VK: dict[int, int] = {
+    29: 0xA2,    # KEY_LEFTCTRL
+    97: 0xA3,    # KEY_RIGHTCTRL
+    56: 0xA4,    # KEY_LEFTALT
+    100: 0xA5,   # KEY_RIGHTALT
+    42: 0xA0,    # KEY_LEFTSHIFT
+    54: 0xA1,    # KEY_RIGHTSHIFT
+    125: 0x5B,   # KEY_LEFTMETA
+    126: 0x5C,   # KEY_RIGHTMETA
+    57: 0x20,    # KEY_SPACE
+    15: 0x09,    # KEY_TAB
+    58: 0x14,    # KEY_CAPSLOCK
+    28: 0x0D,    # KEY_ENTER
+    14: 0x08,    # KEY_BACKSPACE
+    110: 0x2D,   # KEY_INSERT
+    111: 0x2E,   # KEY_DELETE
+    102: 0x24,   # KEY_HOME
+    107: 0x23,   # KEY_END
+    104: 0x21,   # KEY_PAGEUP
+    109: 0x22,   # KEY_PAGEDOWN
+    103: 0x26,   # KEY_UP
+    108: 0x28,   # KEY_DOWN
+    105: 0x25,   # KEY_LEFT
+    106: 0x27,   # KEY_RIGHT
+    99: 0x2C,    # KEY_SYSRQ
+    70: 0x91,    # KEY_SCROLLLOCK
+    119: 0x13,   # KEY_PAUSE
+    41: 0xC0,    # KEY_GRAVE
+    12: 0xBD,    # KEY_MINUS
+    13: 0xBB,    # KEY_EQUAL
+    26: 0xDB,    # KEY_LEFTBRACE
+    27: 0xDD,    # KEY_RIGHTBRACE
+    43: 0xDC,    # KEY_BACKSLASH
+    39: 0xBA,    # KEY_SEMICOLON
+    40: 0xDE,    # KEY_APOSTROPHE
+    51: 0xBC,    # KEY_COMMA
+    52: 0xBE,    # KEY_DOT
+    53: 0xBF,    # KEY_SLASH
+    **{(2 + idx): ord(str(idx + 1)) for idx in range(9)},
+    11: ord("0"),
+    **{code: ord(ch) for code, ch in zip(range(16, 26), "QWERTYUIOP")},
+    **{code: ord(ch) for code, ch in zip(range(30, 39), "ASDFGHJKL")},
+    **{code: ord(ch) for code, ch in zip(range(44, 51), "ZXCVBNM")},
+    **{(59 + idx): (0x70 + idx) for idx in range(10)},
+    87: 0x7A,    # KEY_F11
+    88: 0x7B,    # KEY_F12
+    **{(183 + idx): (0x7C + idx) for idx in range(12)},
+    82: 0x60,    # KEY_KP0
+    79: 0x61,    # KEY_KP1
+    80: 0x62,    # KEY_KP2
+    81: 0x63,    # KEY_KP3
+    75: 0x64,    # KEY_KP4
+    76: 0x65,    # KEY_KP5
+    77: 0x66,    # KEY_KP6
+    71: 0x67,    # KEY_KP7
+    72: 0x68,    # KEY_KP8
+    73: 0x69,    # KEY_KP9
+}
+
+
+def evdev_code_to_vk(code: int) -> int | None:
+    """Convert a Linux evdev keycode to P-Tater's canonical virtual key code."""
+    return EVDEV_KEY_TO_VK.get(int(code))
+
+
+def evdev_code_to_key_name(code: int) -> str | None:
+    """Convert a Linux evdev keycode directly to P-Tater's canonical lowercase key name."""
+    vk = evdev_code_to_vk(code)
+    return _VK_TO_NAME.get(vk) if vk is not None else None
 
 
 def normalize_hotkey_mode(mode: str | None) -> str:
@@ -326,7 +398,7 @@ def build_detector(hotkey_mode: str, hotkey_key: str, double_tap_ms: int = 380):
 
 
 class GlobalHotkeyListener:
-    """Background Win32 low-level keyboard hook thread."""
+    """Background global keyboard hook thread for Windows (Win32) and Linux (evdev)."""
 
     WH_KEYBOARD_LL = 13
     WM_KEYDOWN = 0x0100
@@ -351,6 +423,8 @@ class GlobalHotkeyListener:
         self._hook_handle = None
         self._hook_proc = None
         self._ready = threading.Event()
+        self._stop_event = threading.Event()
+        self.last_error: str | None = None
 
     def reconfigure(self, hotkey_mode: str, hotkey_key: str, double_tap_ms: int) -> None:
         with self._lock:
@@ -366,19 +440,31 @@ class GlobalHotkeyListener:
         if self._thread and self._thread.is_alive():
             return
         self._ready.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="PTaterHotkeyHook", daemon=True)
+        self._stop_event.clear()
+        self.last_error = None
+        if os.name == "nt":
+            target = self._run_win32_loop
+        elif sys.platform.startswith("linux"):
+            target = self._run_linux_evdev_loop
+        else:
+            self._ready.set()
+            return
+        self._thread = threading.Thread(target=target, name="PTaterHotkeyHook", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=2.0)
 
     def stop(self) -> None:
-        if self._thread_id:
+        self._stop_event.set()
+        if os.name == "nt" and self._thread_id:
             ctypes.windll.user32.PostThreadMessageW(self._thread_id, self.WM_QUIT, 0, 0)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
         self._thread_id = 0
 
-    def _run_loop(self) -> None:
+    def _run_win32_loop(self) -> None:
+        from ctypes import wintypes
+
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
         self._thread_id = kernel32.GetCurrentThreadId()
@@ -437,3 +523,79 @@ class GlobalHotkeyListener:
         if self._hook_handle:
             user32.UnhookWindowsHookEx(self._hook_handle)
             self._hook_handle = None
+
+    def _run_linux_evdev_loop(self) -> None:
+        import select
+
+        try:
+            import evdev
+        except ImportError:
+            self.last_error = "Python evdev package is not installed. Run pip install evdev."
+            self._ready.set()
+            return
+
+        devices = []
+        for dev_path in evdev.list_devices():
+            try:
+                dev = evdev.InputDevice(dev_path)
+            except OSError:
+                continue
+            low_name = (dev.name or "").lower()
+            if any(skip in low_name for skip in ("ydotool", "uinput", "ptater")):
+                dev.close()
+                continue
+            caps = dev.capabilities(verbose=False)
+            key_codes = set(caps.get(1, ()))
+            if key_codes & {29, 97, 30}:
+                devices.append(dev)
+            else:
+                dev.close()
+
+        if not devices:
+            self.last_error = (
+                "No readable keyboard devices under /dev/input. "
+                "Add your user to the input group: sudo usermod -aG input $USER, then log out and back in."
+            )
+            self._ready.set()
+            return
+
+        self._ready.set()
+        try:
+            while not self._stop_event.is_set() and devices:
+                try:
+                    readable, _, _ = select.select(devices, [], [], 0.25)
+                except (OSError, ValueError):
+                    break
+                for dev in list(readable):
+                    try:
+                        for ev in dev.read():
+                            if ev.type != 1 or ev.value not in (0, 1):
+                                continue
+                            vk = evdev_code_to_vk(ev.code)
+                            if vk is None:
+                                continue
+                            is_down = ev.value == 1
+                            now_s = time.monotonic()
+                            with self._lock:
+                                if self._suspended:
+                                    triggered = False
+                                else:
+                                    triggered = self._detector.process_event(vk, is_down, now_s)
+                            if triggered:
+                                try:
+                                    self._on_trigger()
+                                except Exception:
+                                    pass
+                    except OSError:
+                        if dev in devices:
+                            devices.remove(dev)
+                        try:
+                            dev.close()
+                        except OSError:
+                            pass
+        finally:
+            for dev in devices:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
