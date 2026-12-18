@@ -158,14 +158,16 @@ def test_config_and_settings_dialog_asr_engine_and_custom_vocab(tmp_path: Path) 
 
     defaults = AppConfig()
     assert defaults.asr_engine == "parakeet"
-    assert defaults.context_lookback_enabled is False
+    assert defaults.gpu_context_cleanup is True
+    assert not hasattr(defaults, "context_lookback_enabled")
+    assert not hasattr(defaults, "overlay_pos")
 
     cfg_path = tmp_path / "config.json"
     cfg = AppConfig(asr_engine="whisper")
     save_config(cfg, cfg_path)
     loaded = load_config(cfg_path)
     assert loaded.asr_engine == "whisper"
-    assert loaded.context_lookback_enabled is False
+    assert loaded.gpu_context_cleanup is True
 
     QApplication.instance() or QApplication([])
     with patch("ptater.ui.settings_dialog.list_input_devices", return_value=[]):

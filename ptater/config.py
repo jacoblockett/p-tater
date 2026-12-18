@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import os
-import sys
 from dataclasses import asdict, dataclass, fields
+import json
+import math
+import os
 from pathlib import Path
+import sys
+import tempfile
 from typing import Any
 
 from ptater.denoiser import normalize_suppression_level
@@ -59,18 +61,38 @@ class AppConfig:
     asr_engine: str = "parakeet"
     parakeet_model: str = "nemo-parakeet-tdt-0.6b-v2"
     whisper_model: str = "large-v3-turbo"
-    context_lookback_enabled: bool = False
     input_device: int | str | None = None
     noise_suppression: str = "medium"
     pause_threshold_s: float = 0.85
     long_pause_threshold_s: float = 1.8
     idle_unload_minutes: int = 5
     preload_whisper: bool = False
-    overlay_pos: list[int] | None = None
     start_with_windows: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _clamp_int(val: Any, minimum: int, maximum: int, default: int) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, num))
+
+
+def _clamp_float(val: Any, minimum: float, maximum: float, default: float) -> float:
+    if isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(minimum, min(maximum, num))
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -93,15 +115,43 @@ def load_config(path: Path | None = None) -> AppConfig:
         filtered["asr_engine"] = normalize_asr_engine(filtered["asr_engine"])
     if "noise_suppression" in filtered:
         filtered["noise_suppression"] = normalize_suppression_level(filtered["noise_suppression"])
-    filtered["context_lookback_enabled"] = bool(filtered.get("context_lookback_enabled", False))
+    filtered["double_tap_ms"] = _clamp_int(filtered.get("double_tap_ms"), 150, 1200, 380)
+    pause_s = _clamp_float(filtered.get("pause_threshold_s"), 0.2, 4.0, 0.85)
+    filtered["pause_threshold_s"] = pause_s
+    long_min = max(0.5, pause_s + 0.1)
+    filtered["long_pause_threshold_s"] = _clamp_float(
+        filtered.get("long_pause_threshold_s"), long_min, 10.0, max(1.8, pause_s + 0.2)
+    )
+    filtered["idle_unload_minutes"] = _clamp_int(filtered.get("idle_unload_minutes"), 0, 240, 5)
+    filtered["cleanup_enabled"] = bool(filtered.get("cleanup_enabled", True))
     filtered["gpu_context_cleanup"] = bool(filtered.get("gpu_context_cleanup", True))
     filtered["hide_live_transcription"] = bool(filtered.get("hide_live_transcription", False))
+    filtered["preload_whisper"] = bool(filtered.get("preload_whisper", False))
+    filtered["start_with_windows"] = bool(filtered.get("start_with_windows", False))
     return AppConfig(**filtered)
 
 
 def save_config(config: AppConfig, path: Path | None = None) -> Path:
-    """Persist AppConfig as formatted JSON."""
+    """Persist AppConfig atomically as formatted JSON."""
     target = path or get_default_config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
+    payload = json.dumps(config.to_dict(), indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=".tmp_config_",
+            suffix=".json",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
     return target
