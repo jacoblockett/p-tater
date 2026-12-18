@@ -19,25 +19,28 @@ def extract_voice_bands(
     sample_rate: int = SAMPLE_RATE,
     num_bands: int = 32,
 ) -> list[float]:
-    """Compute num_bands log-spaced voice-frequency (85-4200 Hz) FFT magnitudes."""
+    """Compute num_bands log-spaced core vocal-range (100-2000 Hz) FFT magnitudes."""
     if mono.size < 16 or num_bands <= 0:
         return [0.0] * max(0, num_bands)
 
     win = np.hanning(mono.size).astype(np.float32)
     mag = np.abs(np.fft.rfft(mono * win)) / float(mono.size)
     freqs = np.fft.rfftfreq(mono.size, d=1.0 / float(sample_rate))
-    hi_limit = min(4200.0, float(sample_rate) * 0.48)
-    edges = np.geomspace(85.0, max(90.0, hi_limit), num_bands + 1)
+    hi_limit = min(2000.0, float(sample_rate) * 0.48)
+    edges = np.geomspace(100.0, max(110.0, hi_limit), num_bands + 1)
 
     bands: list[float] = []
+    denom = float(max(1, num_bands - 1))
     for i in range(num_bands):
         mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
         if np.any(mask):
-            bands.append(float(np.max(mag[mask])))
+            val = float(np.max(mag[mask]))
         else:
             center = 0.5 * (edges[i] + edges[i + 1])
             nearest = int(np.argmin(np.abs(freqs - center)))
-            bands.append(float(mag[nearest]))
+            val = float(mag[nearest])
+        tilt = 1.0 + 0.75 * (i / denom)
+        bands.append(val * tilt)
     return bands
 
 
