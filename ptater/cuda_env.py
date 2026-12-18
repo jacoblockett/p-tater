@@ -20,6 +20,10 @@ _LOG = logging.getLogger("ptater")
 
 _CONFIGURED = False
 _DLL_HANDLES: list[object] = []
+_ADDED_DLL_DIRS: set[str] = set()
+_LOADED_LINUX_SOS: set[Path] = set()
+_CUBLAS_OK: bool | None = None
+_CUDNN_OK: bool | None = None
 
 WIN_CUBLAS_FILES = ("cublas64_12.dll", "cublasLt64_12.dll")
 WIN_CUDNN_FILES = ("cudnn64_9.dll", "cudnn_graph64_9.dll", "cudnn_ops64_9.dll", "cudnn_cnn64_9.dll")
@@ -99,10 +103,11 @@ def _configure_linux_cuda_libs() -> list[Path]:
         for pattern in patterns:
             for so_path in sorted(lib_dir.glob(pattern)):
                 resolved = so_path.resolve()
-                if not so_path.is_file() or resolved in seen:
+                if not so_path.is_file() or resolved in seen or resolved in _LOADED_LINUX_SOS:
                     continue
                 try:
                     _DLL_HANDLES.append(ctypes.CDLL(str(so_path), mode=rtld_global))
+                    _LOADED_LINUX_SOS.add(resolved)
                     seen.add(resolved)
                     loaded.append(so_path)
                 except OSError:
@@ -228,14 +233,19 @@ def _load_win_cudnn_from_dir(directory: Path) -> bool:
 
 def is_cudnn_available() -> bool:
     """Return True if cuDNN 9 can be loaded in the current process."""
+    global _CUDNN_OK
     configure_cuda_dlls()
+    if _CUDNN_OK is True:
+        return True
     if sys.platform == "win32":
         for candidate_dir in _candidate_win_cuda_dirs():
             if _load_win_cudnn_from_dir(candidate_dir):
+                _CUDNN_OK = True
                 return True
         with _win_suppress_error_mode():
             try:
                 _DLL_HANDLES.append(ctypes.WinDLL("cudnn64_9.dll"))
+                _CUDNN_OK = True
                 return True
             except OSError:
                 return False
@@ -245,7 +255,8 @@ def is_cudnn_available() -> bool:
             if isinstance(cand, Path) and not cand.is_file():
                 continue
             try:
-                ctypes.CDLL(str(cand), mode=rtld_global)
+                _DLL_HANDLES.append(ctypes.CDLL(str(cand), mode=rtld_global))
+                _CUDNN_OK = True
                 return True
             except OSError:
                 continue
@@ -255,9 +266,15 @@ def is_cudnn_available() -> bool:
 
 def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
     """Register managed, frozen, and site-packages CUDA library directories."""
-    global _CONFIGURED
+    global _CONFIGURED, _CUBLAS_OK, _CUDNN_OK
     if _CONFIGURED and not force:
         return []
+    if not _DLL_HANDLES:
+        _ADDED_DLL_DIRS.clear()
+        _LOADED_LINUX_SOS.clear()
+    if force:
+        _CUBLAS_OK = None
+        _CUDNN_OK = None
     if sys.platform.startswith("linux"):
         loaded = _configure_linux_cuda_libs()
         _CONFIGURED = True
@@ -284,9 +301,10 @@ def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
     new_entries: list[str] = []
     for dll_dir in selected:
         dll_str = str(dll_dir)
-        if hasattr(os, "add_dll_directory"):
+        if hasattr(os, "add_dll_directory") and dll_str not in _ADDED_DLL_DIRS:
             try:
                 _DLL_HANDLES.append(os.add_dll_directory(dll_str))
+                _ADDED_DLL_DIRS.add(dll_str)
             except OSError:
                 pass
         new_entries.append(dll_str)
@@ -300,14 +318,19 @@ def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
 
 def is_cublas_available() -> bool:
     """Return True if cuBLAS 12 can be loaded in the current process."""
+    global _CUBLAS_OK
     configure_cuda_dlls()
+    if _CUBLAS_OK is True:
+        return True
     if sys.platform == "win32":
         for candidate_dir in _candidate_win_cuda_dirs():
             if _load_win_cublas_pair_from_dir(candidate_dir):
+                _CUBLAS_OK = True
                 return True
         with _win_suppress_error_mode():
             try:
                 _DLL_HANDLES.append(ctypes.WinDLL("cublas64_12.dll"))
+                _CUBLAS_OK = True
                 return True
             except OSError:
                 return False
@@ -318,7 +341,8 @@ def is_cublas_available() -> bool:
             if isinstance(cand, Path) and not cand.is_file():
                 continue
             try:
-                ctypes.CDLL(str(cand), mode=rtld_global)
+                _DLL_HANDLES.append(ctypes.CDLL(str(cand), mode=rtld_global))
+                _CUBLAS_OK = True
                 return True
             except OSError:
                 continue
@@ -372,14 +396,20 @@ def select_wheel_from_pypi_meta(
     return None
 
 
+def _user_agent() -> str:
+    from ptater import __version__
+
+    return f"P-Tater/{__version__}"
+
+
 def _default_fetch_json(url: str) -> dict[str, object]:
-    req = urllib.request.Request(url, headers={"User-Agent": "P-Tater/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
     with urllib.request.urlopen(req, timeout=20.0) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def _default_download_file(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "P-Tater/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
     with urllib.request.urlopen(req, timeout=180.0) as resp, dest.open("wb") as out:
         while True:
             chunk = resp.read(1 << 20)
@@ -466,6 +496,35 @@ def _has_cuda_device() -> bool:
         return int(ctranslate2.get_cuda_device_count()) > 0
     except Exception:
         return False
+
+
+def has_cuda_device() -> bool:
+    """Return True if at least one CUDA device is visible."""
+    return _has_cuda_device()
+
+
+def has_cuda_files_on_disk(*, include_cudnn: bool = False) -> bool:
+    """Check whether required cuBLAS/cuDNN shared libraries exist on disk without loading them."""
+    if sys.platform == "win32":
+        dirs = _candidate_win_cuda_dirs()
+        has_cublas = any(_has_cublas_pair(d) for d in dirs)
+        if not include_cudnn:
+            return has_cublas
+        return has_cublas and any(_has_cudnn_files(d) for d in dirs)
+    if sys.platform.startswith("linux"):
+        dirs = [get_managed_cuda_dir()]
+        for sp in _candidate_site_packages():
+            nvidia_dir = sp / "nvidia"
+            if nvidia_dir.is_dir():
+                dirs.extend(p for p in nvidia_dir.glob("*/lib") if p.is_dir())
+            torch_lib = sp / "torch" / "lib"
+            if torch_lib.is_dir():
+                dirs.append(torch_lib)
+        has_cublas = any((d / "libcublas.so.12").is_file() for d in dirs if d.is_dir())
+        if not include_cudnn:
+            return has_cublas
+        return has_cublas and any((d / "libcudnn.so.9").is_file() for d in dirs if d.is_dir())
+    return False
 
 
 def ensure_cuda_runtime(
