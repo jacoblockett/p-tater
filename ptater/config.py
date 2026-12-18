@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from ptater.hotkey import normalize_hotkey_mode
 
 def get_app_data_dir() -> Path:
     """Return %APPDATA%\\P-Tater on Windows or XDG config dir on Linux."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         appdata = os.environ.get("APPDATA")
         base = Path(appdata) if appdata else Path.home()
         data_dir = base / "P-Tater"
@@ -28,7 +29,7 @@ def get_app_data_dir() -> Path:
 
 def get_runtime_dir() -> Path:
     """Return writable per-user runtime directory for locks and transient files."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         return get_app_data_dir()
     xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
     if xdg_rt:

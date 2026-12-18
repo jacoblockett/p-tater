@@ -67,7 +67,7 @@ def _linux_autostart_file() -> Path:
 
 def set_autostart(enabled: bool, project_root: Path) -> None:
     """Register or remove sign-in autostart for Windows (HKCU Run) or Linux (XDG desktop file)."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         exe_path = project_root / "P-Tater.exe"
         if exe_path.is_file():
             cmd = f'"{exe_path}"'
