@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from ptater import __version__
+from ptater import __version__, win32_api
 from ptater.audio import AudioRecorder
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import (
@@ -31,21 +31,24 @@ from ptater.lookback import TwoStageCleanupPipeline
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TERMINAL_PROCESSES,
+    WIN_CTRL_SHIFT_V_TERMINALS,
     TargetSnapshot,
     capture_focused_target,
     decide_delivery_action,
     get_cursor_monitor_work_rect,
+    is_same_target,
     is_target_alive,
     paste_text_preserving_clipboard,
     read_char_before_caret,
     refocus_target,
+    release_target_snapshot,
     write_clipboard_text,
 )
 from ptater.transcriber import StreamingSession, WhisperEngine, create_asr_engine
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
-from ptater.vram_guard import VramPressureMonitor
+from ptater.vram_guard import VramPressureMonitor, query_nvidia_vram_mb
 
 _LOG = logging.getLogger("ptater")
 
@@ -119,6 +122,8 @@ class PTaterApp(QObject):
     _sig_finalize_done = Signal(str, str, float, str, str)
     _sig_finalize_error = Signal(str)
     _sig_vram_pressure = Signal(str)
+    _sig_delivery_done = Signal(str, int)
+    _sig_unload_done = Signal(str)
 
     def __init__(self, app: QApplication) -> None:
         super().__init__()
@@ -141,10 +146,13 @@ class PTaterApp(QObject):
         self._startup_status = "Warming models..."
         self._startup_error = ""
         self._preload_in_flight = False
+        self._pending_asr_reload = False
+        self._unload_lock = threading.Lock()
         self._recorder: AudioRecorder | None = None
         self._session: StreamingSession | None = None
         self._start_target: TargetSnapshot | None = None
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
+        self._tray_icons: dict[str | None, QIcon] = {}
 
         self._overlay = FloatingOverlay(icon_path=self._pill_logo_path)
         self._history_dialog: HistoryDialog | None = None
@@ -169,10 +177,18 @@ class PTaterApp(QObject):
         self._idle_timer.setInterval(30_000)
         self._idle_timer.timeout.connect(self._check_idle_unload)
 
+        vram_info = query_nvidia_vram_mb()
+        if vram_info is not None and vram_info[0] < 19500.0:
+            min_free_mb, external_spike_mb = 1536.0, 1536.0
+        else:
+            min_free_mb, external_spike_mb = 4096.0, 2048.0
+
         self._vram_monitor = VramPressureMonitor(
             is_loaded_fn=self._any_gpu_loaded,
             is_idle_fn=lambda: self._state == "idle",
             on_pressure_unload=self._sig_vram_pressure.emit,
+            min_free_mb=min_free_mb,
+            external_spike_mb=external_spike_mb,
         )
 
         self._wire_signals()
@@ -189,6 +205,8 @@ class PTaterApp(QObject):
         self._sig_finalize_done.connect(self._on_finalize_done)
         self._sig_finalize_error.connect(self._on_finalize_error)
         self._sig_vram_pressure.connect(self._on_vram_pressure_unload)
+        self._sig_delivery_done.connect(self._on_delivery_done)
+        self._sig_unload_done.connect(self._on_unload_done)
 
         self._overlay.stop_requested.connect(self._stop_dictation)
         self._overlay.cancel_requested.connect(self._cancel_dictation)
@@ -207,7 +225,7 @@ class PTaterApp(QObject):
         self._toggle_action.triggered.connect(self._on_hotkey_triggered)
         self._tray_menu.addAction(self._toggle_action)
 
-        self._retry_load_action.triggered.connect(lambda: self._start_preload(initial=False))
+        self._retry_load_action.triggered.connect(self._start_preload)
         self._retry_load_action.setVisible(False)
         self._tray_menu.addAction(self._retry_load_action)
 
@@ -257,31 +275,38 @@ class PTaterApp(QObject):
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
 
+    def _get_tray_icon(self, badge_color: str | None) -> QIcon:
+        icon = self._tray_icons.get(badge_color)
+        if icon is None:
+            icon = _make_tray_icon(self._tray_base_png, badge_color)
+            self._tray_icons[badge_color] = icon
+        return icon
+
     def _update_tray_visuals(self) -> None:
         if self._state == "listening":
-            self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#EF4444"))
+            self._tray.setIcon(self._get_tray_icon("#EF4444"))
             self._tray.setToolTip("P-Tater Listening")
             self._toggle_action.setText("Stop Dictation")
             self._retry_load_action.setVisible(False)
         elif self._state == "processing":
-            self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#F59E0B"))
+            self._tray.setIcon(self._get_tray_icon("#F59E0B"))
             self._tray.setToolTip("P-Tater Finalizing")
             self._toggle_action.setText("Finalizing...")
             self._retry_load_action.setVisible(False)
         else:
             hotkey_label = format_hotkey_display(self._config.hotkey_mode, self._config.hotkey_key)
             if self._startup_state == "loading":
-                self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#F59E0B"))
+                self._tray.setIcon(self._get_tray_icon("#F59E0B"))
                 self._tray.setToolTip(f"P-Tater {self._startup_status}")
                 self._toggle_action.setText("Warming Models...")
                 self._retry_load_action.setVisible(False)
             elif self._startup_state == "error":
-                self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#EF4444"))
+                self._tray.setIcon(self._get_tray_icon("#EF4444"))
                 self._tray.setToolTip("P-Tater Model load failed")
                 self._toggle_action.setText("Retry Model Load")
                 self._retry_load_action.setVisible(True)
             else:
-                self._tray.setIcon(_make_tray_icon(self._tray_base_png, None))
+                self._tray.setIcon(self._get_tray_icon(None))
                 self._tray.setToolTip(f"P-Tater Ready ({hotkey_label})")
                 self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
                 self._retry_load_action.setVisible(False)
@@ -327,8 +352,7 @@ class PTaterApp(QObject):
                 monitor_rect=get_cursor_monitor_work_rect(),
             )
 
-    def _start_preload(self, *, initial: bool = False) -> None:
-        del initial
+    def _start_preload(self) -> None:
         if self._preload_in_flight:
             return
         self._preload_in_flight = True
@@ -337,6 +361,7 @@ class PTaterApp(QObject):
         self._startup_error = ""
         self._update_tray_visuals()
 
+        need_cleaner = bool(self._config.cleanup_enabled)
         need_whisper = self._config.preload_whisper
         need_denoiser = normalize_suppression_level(self._config.noise_suppression) != "off"
         need_gpu_cleanup = (
@@ -351,7 +376,8 @@ class PTaterApp(QObject):
             last_exc: Exception | None = None
             for attempt in range(1, 4):
                 try:
-                    self._cleaner.load()
+                    if need_cleaner:
+                        self._cleaner.load()
                     if need_denoiser:
                         self._denoiser.load()
                     if hasattr(self._whisper, "ensure_model_files_on_disk"):
@@ -389,18 +415,64 @@ class PTaterApp(QObject):
             )
         self._idle_timer.start()
         self._vram_monitor.start()
-        self._start_preload(initial=True)
+        self._start_preload()
+
+    def _clear_pending_delivery(self) -> None:
+        pending = self._pending_delivery
+        self._pending_delivery = None
+        if pending is not None:
+            _, orig_t, curr_t = pending
+            release_target_snapshot(orig_t)
+            release_target_snapshot(curr_t)
 
     def shutdown(self) -> None:
+        global _INSTANCE_LOCK_HANDLE
         self._vram_monitor.stop()
         self._idle_timer.stop()
         self._hotkey.stop()
-        if self._recorder and self._recorder.is_running:
-            self._recorder.stop()
-        self._overlay.hide()
-        self._unload_all_gpu_models("shutdown")
+        if self._session is not None:
+            try:
+                self._session.cancel()
+            except Exception:
+                pass
+            self._session = None
+        if self._recorder is not None:
+            try:
+                if self._recorder.is_running:
+                    self._recorder.stop()
+            except Exception:
+                pass
+            self._recorder = None
+        self._clear_pending_delivery()
+        release_target_snapshot(self._start_target)
+        self._start_target = None
+        self._overlay.close()
+        if self._history_dialog is not None:
+            self._history_dialog.close()
+        if self._settings_dialog is not None:
+            self._settings_dialog.close()
+        self._unload_all_gpu_models("shutdown", blocking=True)
         self._cleaner.unload()
+        self._denoiser.unload()
+        if os.name != "nt":
+            try:
+                from ptater import platform_linux
+
+                platform_linux.reap_all_clipboard_procs()
+            except Exception:
+                pass
         self._tray.hide()
+        if _INSTANCE_LOCK_HANDLE is not None:
+            if os.name == "nt":
+                win32_api.close_handle(
+                    _INSTANCE_LOCK_HANDLE if isinstance(_INSTANCE_LOCK_HANDLE, int) else None
+                )
+            else:
+                try:
+                    _INSTANCE_LOCK_HANDLE.close()
+                except Exception:
+                    pass
+            _INSTANCE_LOCK_HANDLE = None
         self._qt_app.quit()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -422,7 +494,7 @@ class PTaterApp(QObject):
                     duration_ms=1100,
                     monitor_rect=get_cursor_monitor_work_rect(),
                 )
-                self._start_preload(initial=False)
+                self._start_preload()
                 return
             self._start_dictation()
         elif self._state == "listening":
@@ -430,7 +502,8 @@ class PTaterApp(QObject):
 
     def _start_dictation(self) -> None:
         try:
-            self._pending_delivery = None
+            self._clear_pending_delivery()
+            release_target_snapshot(self._start_target)
             self._start_target = capture_focused_target()
             monitor_rect = (
                 self._start_target.monitor_work_rect
@@ -439,8 +512,16 @@ class PTaterApp(QObject):
             )
 
             denoiser_session = None
-            if normalize_suppression_level(self._config.noise_suppression) != "off":
-                denoiser_session = self._denoiser.create_session(self._config.noise_suppression)
+            noise_lvl = normalize_suppression_level(self._config.noise_suppression)
+            if noise_lvl != "off":
+                if self._denoiser.is_loaded:
+                    denoiser_session = self._denoiser.create_session(noise_lvl)
+                else:
+                    threading.Thread(
+                        target=self._denoiser.load,
+                        name="PTaterWarmDenoiser",
+                        daemon=True,
+                    ).start()
 
             live_visible = not bool(self._config.hide_live_transcription)
             self._recorder = AudioRecorder(
@@ -478,6 +559,21 @@ class PTaterApp(QObject):
                 self._two_stage.warm_async()
         except Exception as exc:
             _LOG.exception("Failed to start dictation")
+            if self._session is not None:
+                try:
+                    self._session.cancel()
+                except Exception:
+                    pass
+                self._session = None
+            if self._recorder is not None:
+                try:
+                    if self._recorder.is_running:
+                        self._recorder.stop()
+                except Exception:
+                    pass
+                self._recorder = None
+            release_target_snapshot(self._start_target)
+            self._start_target = None
             self._state = "idle"
             self._update_tray_visuals()
             self._overlay.show_status_flash(f"Start error: {exc}", duration_ms=2400)
@@ -496,6 +592,7 @@ class PTaterApp(QObject):
 
         session = self._session
         self._session = None
+        self._recorder = None
         cleanup_enabled = self._config.cleanup_enabled
         use_gpu_cleanup = bool(
             self._config.gpu_context_cleanup and self._two_stage.is_hardware_eligible()
@@ -537,17 +634,24 @@ class PTaterApp(QObject):
             return
         session = self._session
         self._session = None
+        self._recorder = None
+        release_target_snapshot(self._start_target)
+        self._start_target = None
         self._state = "idle"
         self._update_tray_visuals()
         self._overlay.hide()
+        self._apply_pending_asr_reload()
 
         if session is not None:
             threading.Thread(target=session.cancel, name="PTaterCancel", daemon=True).start()
 
     def _on_finalize_error(self, error_msg: str) -> None:
+        release_target_snapshot(self._start_target)
+        self._start_target = None
         self._state = "idle"
         self._update_tray_visuals()
         self._overlay.show_status_flash(f"Error: {error_msg[:60]}", duration_ms=2600)
+        self._apply_pending_asr_reload()
 
     def _paste_into_target(self, target: TargetSnapshot | None, text: str, need_refocus: bool) -> bool:
         if need_refocus and target is not None:
@@ -555,8 +659,68 @@ class PTaterApp(QObject):
                 return False
         char_before = read_char_before_caret(target)
         spaced_text = self._cleaner.format_for_caret(text, char_before)
-        is_terminal = bool(target and target.process_name.lower() in TERMINAL_PROCESSES)
-        return paste_text_preserving_clipboard(spaced_text, is_terminal=is_terminal)
+        proc_lower = target.process_name.lower() if target else ""
+        is_terminal = bool(proc_lower in TERMINAL_PROCESSES)
+        use_ctrl_shift_v = bool(os.name == "nt" and proc_lower in WIN_CTRL_SHIFT_V_TERMINALS)
+        return paste_text_preserving_clipboard(
+            spaced_text,
+            is_terminal=is_terminal,
+            use_ctrl_shift_v=use_ctrl_shift_v,
+        )
+
+    def _on_delivery_done(self, flash_msg: str, duration_ms: int) -> None:
+        self._overlay.show_status_flash(
+            flash_msg,
+            duration_ms=duration_ms,
+            monitor_rect=get_cursor_monitor_work_rect(),
+        )
+
+    def _deliver_async(
+        self,
+        *,
+        target: TargetSnapshot | None,
+        text: str,
+        need_refocus: bool,
+        success_msg: str,
+        fallback_msg: str = "Copied to clipboard",
+        fallback_duration_ms: int = 850,
+        resolve_current_if_dead: bool = False,
+        release_targets: tuple[TargetSnapshot | None, ...] = (),
+    ) -> None:
+        excluded_hwnds = self._overlay.window_handles() if resolve_current_if_dead else set()
+
+        def worker() -> None:
+            extra_target: TargetSnapshot | None = None
+            try:
+                active_target = target
+                if resolve_current_if_dead and (active_target is None or not is_target_alive(active_target)):
+                    live_curr = capture_focused_target()
+                    if live_curr is not None:
+                        if int(live_curr.hwnd) not in excluded_hwnds:
+                            active_target = live_curr
+                            extra_target = live_curr
+                        else:
+                            release_target_snapshot(live_curr)
+                if active_target is not None and self._paste_into_target(
+                    active_target, text, need_refocus=need_refocus
+                ):
+                    msg = f"Pasted to {active_target.display_label}" if resolve_current_if_dead else success_msg
+                    self._sig_delivery_done.emit(msg, 850)
+                else:
+                    write_clipboard_text(text)
+                    self._sig_delivery_done.emit(fallback_msg, fallback_duration_ms)
+            except Exception:
+                _LOG.exception("Failed during async paste delivery")
+                write_clipboard_text(text)
+                self._sig_delivery_done.emit(fallback_msg, 1600)
+            finally:
+                seen: set[int] = set()
+                for snap in (*release_targets, target, extra_target):
+                    if snap is not None and id(snap) not in seen:
+                        seen.add(id(snap))
+                        release_target_snapshot(snap)
+
+        threading.Thread(target=worker, name="PTaterDeliver", daemon=True).start()
 
     def _on_finalize_done(
         self,
@@ -566,18 +730,23 @@ class PTaterApp(QObject):
         mode: str,
         guardrail_notes: str,
     ) -> None:
+        start_target = self._start_target
+        self._start_target = None
         self._state = "idle"
         self._update_tray_visuals()
         if self._any_gpu_loaded():
             self._vram_monitor.mark_models_loaded()
 
         if not final_text.strip():
+            release_target_snapshot(start_target)
             self._overlay.show_status_flash("No speech detected", duration_ms=1100)
+            self._apply_pending_asr_reload()
             return
 
+        current_target: TargetSnapshot | None = None
+        handed_to_delivery = False
         try:
             current_target = capture_focused_target()
-            start_target = self._start_target
 
             target_app = start_target.app_name if start_target else (current_target.app_name if current_target else "")
             target_label = start_target.display_label if start_target else (current_target.display_label if current_target else "Unknown")
@@ -597,24 +766,33 @@ class PTaterApp(QObject):
             action = decide_delivery_action(start_target, current_target, orig_alive)
 
             if action == "paste_original" and start_target is not None:
-                same_spot = current_target is not None and start_target.hwnd == current_target.hwnd and start_target.runtime_id == current_target.runtime_id
-                if self._paste_into_target(start_target, final_text, need_refocus=not same_spot):
-                    self._overlay.show_status_flash(f"Pasted to {start_target.display_label}")
-                else:
-                    write_clipboard_text(final_text)
-                    self._overlay.show_status_flash("Copied to clipboard")
+                same_spot = is_same_target(start_target, current_target)
+                self._overlay.hide()
+                handed_to_delivery = True
+                self._deliver_async(
+                    target=start_target,
+                    text=final_text,
+                    need_refocus=not same_spot,
+                    success_msg=f"Pasted to {start_target.display_label}",
+                    release_targets=(start_target, current_target),
+                )
                 return
 
             if action == "paste_current" and current_target is not None:
-                if self._paste_into_target(current_target, final_text, need_refocus=False):
-                    self._overlay.show_status_flash(f"Pasted to {current_target.display_label}")
-                else:
-                    write_clipboard_text(final_text)
-                    self._overlay.show_status_flash("Copied to clipboard")
+                self._overlay.hide()
+                handed_to_delivery = True
+                self._deliver_async(
+                    target=current_target,
+                    text=final_text,
+                    need_refocus=False,
+                    success_msg=f"Pasted to {current_target.display_label}",
+                    release_targets=(start_target, current_target),
+                )
                 return
 
             curr_label = current_target.display_label if current_target else "Current Input"
             orig_label = start_target.display_label if start_target else "Original Input"
+            handed_to_delivery = True
             self._pending_delivery = (final_text, start_target, current_target)
             self._overlay.show_confirm_delivery(
                 final_text=final_text,
@@ -628,50 +806,50 @@ class PTaterApp(QObject):
             _LOG.exception("Failed during _on_finalize_done")
             write_clipboard_text(final_text)
             self._overlay.show_status_flash(f"Copied (delivery error: {str(exc)[:32]})", duration_ms=2400)
+        finally:
+            if not handed_to_delivery:
+                release_target_snapshot(start_target)
+                release_target_snapshot(current_target)
+            self._apply_pending_asr_reload()
 
     def _deliver_to_original(self) -> None:
         if not self._pending_delivery:
             return
-        text, orig_target, _ = self._pending_delivery
+        text, orig_target, curr_target = self._pending_delivery
         self._pending_delivery = None
-        try:
-            if orig_target and self._paste_into_target(orig_target, text, need_refocus=True):
-                self._overlay.show_status_flash(f"Pasted to {orig_target.display_label}")
-            else:
-                write_clipboard_text(text)
-                self._overlay.show_status_flash("Original unavailable; copied to clipboard", duration_ms=1600)
-        except Exception:
-            _LOG.exception("Failed during _deliver_to_original")
-            write_clipboard_text(text)
-            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1600)
+        self._overlay.hide()
+        self._deliver_async(
+            target=orig_target,
+            text=text,
+            need_refocus=True,
+            success_msg=f"Pasted to {orig_target.display_label}" if orig_target else "Pasted",
+            fallback_msg="Original unavailable; copied to clipboard",
+            fallback_duration_ms=1600,
+            release_targets=(orig_target, curr_target),
+        )
 
     def _deliver_to_current(self) -> None:
         if not self._pending_delivery:
             return
-        text, _, saved_curr = self._pending_delivery
+        text, orig_target, saved_curr = self._pending_delivery
         self._pending_delivery = None
-        try:
-            target = saved_curr
-            if target is None or not is_target_alive(target):
-                live_curr = capture_focused_target()
-                if live_curr and int(live_curr.hwnd) not in self._overlay.window_handles():
-                    target = live_curr
-
-            if target and self._paste_into_target(target, text, need_refocus=True):
-                self._overlay.show_status_flash(f"Pasted to {target.display_label}")
-            else:
-                write_clipboard_text(text)
-                self._overlay.show_status_flash("Copied to clipboard")
-        except Exception:
-            _LOG.exception("Failed during _deliver_to_current")
-            write_clipboard_text(text)
-            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1600)
+        self._overlay.hide()
+        self._deliver_async(
+            target=saved_curr,
+            text=text,
+            need_refocus=True,
+            success_msg=f"Pasted to {saved_curr.display_label}" if saved_curr else "Pasted",
+            fallback_msg="Copied to clipboard",
+            fallback_duration_ms=1600,
+            resolve_current_if_dead=True,
+            release_targets=(orig_target, saved_curr),
+        )
 
     def _copy_pending(self) -> None:
         if not self._pending_delivery:
             return
         text, _, _ = self._pending_delivery
-        self._pending_delivery = None
+        self._clear_pending_delivery()
         write_clipboard_text(text)
         self._overlay.show_status_flash("Copied to clipboard")
 
@@ -680,7 +858,7 @@ class PTaterApp(QObject):
             write_clipboard_text(raw_text)
 
     def _dismiss_pending(self) -> None:
-        self._pending_delivery = None
+        self._clear_pending_delivery()
         self._overlay.hide()
 
     def _toggle_cleanup_mode(self, checked: bool) -> None:
@@ -693,7 +871,10 @@ class PTaterApp(QObject):
         save_config(self._config)
         for key, act in self._noise_actions.items():
             act.setChecked(key == norm)
-        if norm != "off" and not self._denoiser.is_loaded:
+        if norm == "off":
+            if self._state == "idle":
+                self._denoiser.unload()
+        elif not self._denoiser.is_loaded:
             threading.Thread(target=self._denoiser.load, name="PTaterLoadDenoiser", daemon=True).start()
 
     def _open_history(self) -> None:
@@ -706,18 +887,35 @@ class PTaterApp(QObject):
         self._history_dialog.activateWindow()
 
     def _open_settings(self) -> None:
-        if self._settings_dialog is not None and self._settings_dialog.isVisible():
-            self._settings_dialog.raise_()
-            self._settings_dialog.activateWindow()
+        if self._settings_dialog is None:
+            dlg = SettingsDialog(self._config, self._project_root, icon_path=self._app_icon_path)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+            dlg.capture_active_changed.connect(self._hotkey.set_suspended)
+            dlg.config_saved.connect(self._on_config_saved)
+            self._settings_dialog = dlg
+        else:
+            if not self._settings_dialog.isVisible():
+                self._settings_dialog.reload_from_config(self._config)
+        self._settings_dialog.show()
+        self._settings_dialog.raise_()
+        self._settings_dialog.activateWindow()
+
+    def _apply_pending_asr_reload(self) -> None:
+        if not self._pending_asr_reload or self._state != "idle":
             return
-        dlg = SettingsDialog(self._config, self._project_root, icon_path=self._app_icon_path)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
-        dlg.capture_active_changed.connect(self._hotkey.set_suspended)
-        dlg.config_saved.connect(self._on_config_saved)
-        self._settings_dialog = dlg
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
+        self._pending_asr_reload = False
+        want_whisper = normalize_asr_engine(self._config.asr_engine) == "whisper"
+        want_model = self._config.whisper_model if want_whisper else self._config.parakeet_model
+        current_is_whisper = isinstance(self._whisper, WhisperEngine)
+        if want_whisper == current_is_whisper and self._whisper.model_name == want_model:
+            return
+        old_engine = self._whisper
+        self._whisper = create_asr_engine(self._config)
+        if self._config.preload_whisper:
+            old_engine.unload()
+            self._start_preload()
+        else:
+            threading.Thread(target=old_engine.unload, name="PTaterUnloadOldASR", daemon=True).start()
 
     def _on_config_saved(self, new_cfg: AppConfig) -> None:
         self._config = new_cfg
@@ -726,7 +924,10 @@ class PTaterApp(QObject):
         norm_noise = normalize_suppression_level(self._config.noise_suppression)
         for key, act in self._noise_actions.items():
             act.setChecked(key == norm_noise)
-        if norm_noise != "off" and not self._denoiser.is_loaded:
+        if norm_noise == "off":
+            if self._state == "idle":
+                self._denoiser.unload()
+        elif not self._denoiser.is_loaded:
             threading.Thread(target=self._denoiser.load, name="PTaterLoadDenoiser", daemon=True).start()
         self._hotkey.reconfigure(
             self._config.hotkey_mode,
@@ -737,10 +938,9 @@ class PTaterApp(QObject):
         want_model = self._config.whisper_model if want_whisper else self._config.parakeet_model
         current_is_whisper = isinstance(self._whisper, WhisperEngine)
         if want_whisper != current_is_whisper or self._whisper.model_name != want_model:
-            self._whisper.unload()
-            self._whisper = create_asr_engine(self._config)
-            if self._config.preload_whisper and self._state == "idle":
-                self._start_preload(initial=False)
+            self._pending_asr_reload = True
+            if self._state == "idle":
+                self._apply_pending_asr_reload()
         if (not self._config.gpu_context_cleanup or not self._config.cleanup_enabled) and self._state == "idle":
             self._two_stage.unload()
             if not self._any_gpu_loaded():
@@ -750,11 +950,31 @@ class PTaterApp(QObject):
     def _any_gpu_loaded(self) -> bool:
         return bool(self._whisper.is_loaded or self._two_stage.is_loaded)
 
-    def _unload_all_gpu_models(self, reason: str) -> None:
-        self._whisper.unload()
-        self._two_stage.unload()
-        self._vram_monitor.mark_models_unloaded()
-        _LOG.info("Unloaded GPU models (%s)", reason)
+    def _on_unload_done(self, reason: str) -> None:
+        if not self._any_gpu_loaded():
+            self._vram_monitor.mark_models_unloaded()
+        if reason == "manual":
+            self._tray.showMessage(
+                "P-Tater",
+                "Speech model memory unloaded.",
+                QSystemTrayIcon.MessageIcon.Information,
+                1800,
+            )
+
+    def _unload_all_gpu_models(self, reason: str, *, blocking: bool = False) -> None:
+        def _do_unload() -> None:
+            with self._unload_lock:
+                self._whisper.unload()
+                self._two_stage.unload()
+            _LOG.info("Unloaded GPU models (%s)", reason)
+            if not blocking:
+                self._sig_unload_done.emit(reason)
+
+        if blocking:
+            _do_unload()
+            self._vram_monitor.mark_models_unloaded()
+            return
+        threading.Thread(target=_do_unload, name="PTaterUnloadGPU", daemon=True).start()
 
     def _on_vram_pressure_unload(self, reason: str) -> None:
         if self._state != "idle":
@@ -765,7 +985,6 @@ class PTaterApp(QObject):
         if self._state != "idle":
             return
         self._unload_all_gpu_models("manual")
-        self._tray.showMessage("P-Tater", "Speech model memory unloaded.", QSystemTrayIcon.MessageIcon.Information, 1800)
 
     def _check_idle_unload(self) -> None:
         mins = self._config.idle_unload_minutes
@@ -789,32 +1008,23 @@ def _acquire_single_instance_mutex() -> int | None:
 
         lock_path = get_runtime_dir() / "p-tater.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(lock_path, "w", encoding="utf-8")
+        fh = open(lock_path, "a+", encoding="utf-8")
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             fh.close()
             return None
+        fh.seek(0)
+        fh.truncate(0)
         fh.write(str(os.getpid()))
         fh.flush()
         _INSTANCE_LOCK_HANDLE = fh
         return fh.fileno()
-    import ctypes
-    from ctypes import wintypes
-
-    ERROR_ALREADY_EXISTS = 183
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    handle = kernel32.CreateMutexW(None, True, "Local\\PTaterDictationSingleInstance")
-    if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-        kernel32.CloseHandle(handle)
+    handle = win32_api.create_single_instance_mutex("Local\\PTaterDictationSingleInstance")
+    if handle is None:
         return None
-    _INSTANCE_LOCK_HANDLE = int(handle) if handle else 1
-    return _INSTANCE_LOCK_HANDLE
+    _INSTANCE_LOCK_HANDLE = handle
+    return handle
 
 
 def run_tray_app() -> int:

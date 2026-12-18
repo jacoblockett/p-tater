@@ -336,3 +336,27 @@ def assign_pid_to_job(job_handle: int | None, pid: int) -> bool:
                 kernel32.CloseHandle(proc_handle)
             except Exception:
                 pass
+
+
+def create_single_instance_mutex(name: str) -> int | None:
+    """Create a named Win32 mutex; return its handle or None if another instance already owns it."""
+    if os.name != "nt":
+        return 1
+    ERROR_ALREADY_EXISTS = 183
+    handle = kernel32.CreateMutexW(None, True, str(name))
+    if not handle:
+        return None
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        kernel32.CloseHandle(handle)
+        return None
+    return int(handle)
+
+
+def close_handle(handle: int | None) -> None:
+    """Close a Win32 kernel handle safely."""
+    if os.name != "nt" or not handle or handle == 1:
+        return
+    try:
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass

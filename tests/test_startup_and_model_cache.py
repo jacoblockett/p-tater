@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from ptater import cuda_env, transcriber
+from ptater.config import AppConfig
 
 
 def _write_dummy_model_files(target_dir: Path, *, model_bytes: int = 128) -> None:
@@ -228,7 +229,7 @@ def test_ptater_app_readiness_gate_and_retry_state() -> None:
             ctrl._on_hotkey_triggered()
             assert ctrl._state == "idle"
             ctrl._start_dictation.assert_not_called()
-            ctrl._start_preload.assert_called_once_with(initial=False)
+            ctrl._start_preload.assert_called_once_with()
 
             ctrl._on_models_ready()
             assert ctrl._startup_state == "ready"
@@ -244,4 +245,106 @@ def test_ptater_app_readiness_gate_and_retry_state() -> None:
             assert tray_actions[-1].isEnabled() is False
         finally:
             ctrl._idle_timer.stop()
+            ctrl._overlay.close()
+
+
+def test_ptater_app_tray_cache_vram_thresholds_deferred_asr_and_recorder_cleanup(monkeypatch, tmp_path) -> None:
+    import threading
+    import time
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+    import ptater.app as app_mod
+
+    qt_app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(app_mod, "query_nvidia_vram_mb", lambda: (16376.0, 2000.0, 14376.0))
+    monkeypatch.setattr(app_mod, "save_config", lambda _cfg: None)
+    monkeypatch.setattr("ptater.ui.settings_dialog.list_input_devices", lambda: [])
+
+    with (
+        patch.object(app_mod.GlobalHotkeyListener, "start", lambda self: None),
+        patch.object(app_mod.GlobalHotkeyListener, "stop", lambda self: None),
+        patch.object(QSystemTrayIcon, "show", lambda self: None),
+        patch.object(QSystemTrayIcon, "showMessage", lambda *args, **kwargs: None),
+    ):
+        ctrl = app_mod.PTaterApp(qt_app)
+        try:
+            # 16 GB GPU uses tighter adaptive VRAM pressure thresholds
+            assert ctrl._vram_monitor._min_free_mb == 1536.0
+            assert ctrl._vram_monitor._external_spike_mb == 1536.0
+
+            # Tray icon cache reuses QIcon objects per badge color
+            i1 = ctrl._get_tray_icon(None)
+            i2 = ctrl._get_tray_icon(None)
+            i_red = ctrl._get_tray_icon("#EF4444")
+            assert i1 is i2
+            assert i_red is not i1
+
+            # Deferred ASR engine reload while recording is active
+            ctrl._state = "listening"
+            ctrl._recorder = MagicMock()
+            ctrl._session = MagicMock()
+            new_cfg = AppConfig(asr_engine="whisper", whisper_model="base", preload_whisper=False)
+            ctrl._on_config_saved(new_cfg)
+            assert ctrl._pending_asr_reload is True
+            # Still the original Parakeet engine until session stops/cancels
+            assert not isinstance(ctrl._whisper, app_mod.WhisperEngine)
+
+            ctrl._cancel_dictation()
+            assert ctrl._recorder is None
+            assert ctrl._pending_asr_reload is False
+            assert isinstance(ctrl._whisper, app_mod.WhisperEngine)
+            assert ctrl._whisper.model_name == "base"
+
+            # Non-blocking async GPU unload runs on a background thread and updates monitor
+            unload_threads: list[int] = []
+            monkeypatch.setattr(
+                ctrl._whisper,
+                "unload",
+                lambda: unload_threads.append(threading.get_ident()),
+            )
+            monkeypatch.setattr(
+                ctrl._two_stage,
+                "unload",
+                lambda: unload_threads.append(threading.get_ident()),
+            )
+            ctrl._unload_all_gpu_models("manual", blocking=False)
+            deadline = time.monotonic() + 2.0
+            while len(unload_threads) < 2 and time.monotonic() < deadline:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            assert len(unload_threads) == 2
+            assert all(tid != threading.get_ident() for tid in unload_threads)
+
+            # SettingsDialog is reused across repeated opens via reload_from_config
+            ctrl._open_settings()
+            dlg1 = ctrl._settings_dialog
+            assert dlg1 is not None
+            dlg1.hide()
+            ctrl._config.double_tap_ms = 500
+            ctrl._open_settings()
+            assert ctrl._settings_dialog is dlg1
+            assert dlg1._double_tap_ms.value() == 500
+            dlg1.close()
+
+            # Async delivery emits completion flash and releases snapshots
+            released: list[int] = []
+            monkeypatch.setattr(app_mod, "release_target_snapshot", lambda s: released.append(id(s)) if s else None)
+            monkeypatch.setattr(ctrl, "_paste_into_target", lambda *_a, **_kw: True)
+            snap = MagicMock()
+            snap.display_label = "Notepad"
+            ctrl._deliver_async(
+                target=snap,
+                text="hello",
+                need_refocus=False,
+                success_msg="Pasted to Notepad",
+                release_targets=(snap,),
+            )
+            deadline = time.monotonic() + 2.0
+            while len(released) < 1 and time.monotonic() < deadline:
+                qt_app.processEvents()
+                time.sleep(0.01)
+            assert len(released) == 1
+        finally:
+            ctrl._idle_timer.stop()
+            ctrl._vram_monitor.stop()
             ctrl._overlay.close()
