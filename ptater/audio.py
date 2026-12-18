@@ -79,14 +79,13 @@ class AudioRecorder:
                 return
             mono = np.array(indata[:, 0], dtype=np.float32, copy=True)
             rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-            level = min(1.0, rms * 14.0)
             with self._lock:
                 self._frames.append(mono)
                 self._total_samples += int(mono.shape[0])
                 self._latest_rms = rms
             if self._on_level is not None:
                 try:
-                    self._on_level(level, self.elapsed_seconds)
+                    self._on_level(rms, self.elapsed_seconds)
                 except Exception:
                     pass
 

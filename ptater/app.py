@@ -22,10 +22,11 @@ from ptater.storage import HistoryStore
 from ptater.targeting import (
     TargetSnapshot,
     capture_focused_target,
+    decide_delivery_action,
     get_cursor_monitor_work_rect,
-    is_same_target,
     is_target_alive,
     paste_text_preserving_clipboard,
+    read_char_before_caret,
     refocus_target,
     write_clipboard_text,
 )
@@ -33,7 +34,6 @@ from ptater.transcriber import StreamingSession, WhisperEngine
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
-
 
 _LOG = logging.getLogger("ptater")
 
@@ -46,15 +46,6 @@ def _configure_logging() -> None:
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
     _LOG.addHandler(handler)
     _LOG.setLevel(logging.INFO)
-
-
-def _is_non_editable_explorer(target: TargetSnapshot | None) -> bool:
-    if target is None:
-        return False
-    return (
-        target.process_name.lower() == "explorer.exe"
-        and target.control_type not in ("Edit", "Document", "ComboBox")
-    )
 
 
 def _project_root() -> Path:
@@ -111,7 +102,7 @@ class PTaterApp(QObject):
         self._whisper = WhisperEngine(self._config.whisper_model)
         self._cleaner = PurposeBuiltCleaner()
 
-        self._state = "idle"  # idle | listening | processing
+        self._state = "idle"
         self._models_loading = False
         self._recorder: AudioRecorder | None = None
         self._session: StreamingSession | None = None
@@ -157,7 +148,6 @@ class PTaterApp(QObject):
         self._overlay.copy_requested.connect(self._copy_pending)
         self._overlay.copy_raw_requested.connect(self._copy_raw_text)
         self._overlay.dismiss_requested.connect(self._dismiss_pending)
-        self._overlay.position_changed.connect(self._on_overlay_moved)
 
     def _setup_tray(self) -> None:
         if self._app_icon_path.is_file():
@@ -264,6 +254,7 @@ class PTaterApp(QObject):
         try:
             self._pending_delivery = None
             self._start_target = capture_focused_target()
+            window_rect = self._start_target.window_rect if self._start_target else None
             monitor_rect = (
                 self._start_target.monitor_work_rect
                 if self._start_target and self._start_target.monitor_work_rect
@@ -283,7 +274,7 @@ class PTaterApp(QObject):
             self._session.start()
             self._state = "listening"
             self._update_tray_visuals()
-            self._overlay.show_listening(monitor_rect=monitor_rect, saved_pos=self._config.overlay_pos)
+            self._overlay.show_listening(window_rect=window_rect, monitor_rect=monitor_rect)
         except Exception as exc:
             _LOG.exception("Failed to start dictation")
             self._state = "idle"
@@ -295,7 +286,7 @@ class PTaterApp(QObject):
             return
         self._state = "processing"
         self._update_tray_visuals()
-        label = "Cleaning verbatim..." if self._config.cleanup_enabled else "Finalizing..."
+        label = "Cleaning..." if self._config.cleanup_enabled else "Finalizing..."
         self._overlay.show_processing(label)
 
         session = self._session
@@ -327,6 +318,7 @@ class PTaterApp(QObject):
                 else:
                     self._sig_finalize_done.emit(raw_text, raw_text, duration_s, "raw", "")
             except Exception as exc:
+                _LOG.exception("Error finalizing dictation")
                 self._sig_finalize_error.emit(str(exc))
 
         threading.Thread(target=worker, name="PTaterFinalize", daemon=True).start()
@@ -347,6 +339,14 @@ class PTaterApp(QObject):
         self._state = "idle"
         self._update_tray_visuals()
         self._overlay.show_status_flash(f"Error: {error_msg[:60]}", duration_ms=2600)
+
+    def _paste_into_target(self, target: TargetSnapshot | None, text: str, need_refocus: bool) -> bool:
+        if need_refocus and target is not None:
+            if not refocus_target(target):
+                return False
+        char_before = read_char_before_caret(target)
+        spaced_text = self._cleaner.format_for_caret(text, char_before)
+        return paste_text_preserving_clipboard(spaced_text)
 
     def _on_finalize_done(
         self,
@@ -381,34 +381,36 @@ class PTaterApp(QObject):
             if self._history_dialog and self._history_dialog.isVisible():
                 self._history_dialog.reload()
 
-            if start_target is None:
-                if (
-                    current_target is not None
-                    and not _is_non_editable_explorer(current_target)
-                    and paste_text_preserving_clipboard(final_text)
-                ):
+            orig_alive = is_target_alive(start_target)
+            action = decide_delivery_action(start_target, current_target, orig_alive)
+
+            if action == "paste_original" and start_target is not None:
+                same_spot = current_target is not None and start_target.hwnd == current_target.hwnd and start_target.runtime_id == current_target.runtime_id
+                if self._paste_into_target(start_target, final_text, need_refocus=not same_spot):
+                    self._overlay.show_status_flash(f"Pasted to {start_target.display_label}")
+                else:
+                    write_clipboard_text(final_text)
+                    self._overlay.show_status_flash("Copied to clipboard")
+                return
+
+            if action == "paste_current" and current_target is not None:
+                if self._paste_into_target(current_target, final_text, need_refocus=False):
                     self._overlay.show_status_flash(f"Pasted to {current_target.display_label}")
                 else:
                     write_clipboard_text(final_text)
                     self._overlay.show_status_flash("Copied to clipboard")
                 return
 
-            if is_same_target(start_target, current_target) and not _is_non_editable_explorer(start_target):
-                if paste_text_preserving_clipboard(final_text):
-                    self._overlay.show_status_flash(f"Pasted to {start_target.display_label}")
-                else:
-                    write_clipboard_text(final_text)
-                    self._overlay.show_status_flash("Paste blocked; copied to clipboard", duration_ms=1800)
-                return
-
-            orig_alive = is_target_alive(start_target)
-            curr_label = current_target.display_label if current_target else "Current Window"
+            curr_label = current_target.display_label if current_target else "Current Input"
+            orig_label = start_target.display_label if start_target else "Original Input"
             self._pending_delivery = (final_text, start_target, current_target)
             self._overlay.show_confirm_delivery(
                 final_text=final_text,
-                original_label=start_target.display_label,
+                original_label=orig_label,
                 original_alive=orig_alive,
                 current_label=curr_label,
+                can_paste_original=(action == "prompt_both"),
+                can_paste_current=(action in ("prompt_both", "prompt_closed_with_current")),
             )
         except Exception as exc:
             _LOG.exception("Failed during _on_finalize_done")
@@ -421,15 +423,15 @@ class PTaterApp(QObject):
         text, orig_target, _ = self._pending_delivery
         self._pending_delivery = None
         try:
-            if orig_target and refocus_target(orig_target) and paste_text_preserving_clipboard(text):
+            if orig_target and self._paste_into_target(orig_target, text, need_refocus=True):
                 self._overlay.show_status_flash(f"Pasted to {orig_target.display_label}")
             else:
                 write_clipboard_text(text)
-                self._overlay.show_status_flash("Original unavailable; copied to clipboard", duration_ms=1800)
+                self._overlay.show_status_flash("Original unavailable; copied to clipboard", duration_ms=1600)
         except Exception:
             _LOG.exception("Failed during _deliver_to_original")
             write_clipboard_text(text)
-            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1800)
+            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1600)
 
     def _deliver_to_current(self) -> None:
         if not self._pending_delivery:
@@ -443,17 +445,15 @@ class PTaterApp(QObject):
                 if live_curr and int(live_curr.hwnd) != int(self._overlay.winId()):
                     target = live_curr
 
-            if target and refocus_target(target) and paste_text_preserving_clipboard(text):
+            if target and self._paste_into_target(target, text, need_refocus=True):
                 self._overlay.show_status_flash(f"Pasted to {target.display_label}")
-            elif paste_text_preserving_clipboard(text):
-                self._overlay.show_status_flash("Pasted to active input")
             else:
                 write_clipboard_text(text)
                 self._overlay.show_status_flash("Copied to clipboard")
         except Exception:
             _LOG.exception("Failed during _deliver_to_current")
             write_clipboard_text(text)
-            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1800)
+            self._overlay.show_status_flash("Copied to clipboard", duration_ms=1600)
 
     def _copy_pending(self) -> None:
         if not self._pending_delivery:
@@ -470,10 +470,6 @@ class PTaterApp(QObject):
     def _dismiss_pending(self) -> None:
         self._pending_delivery = None
         self._overlay.hide()
-
-    def _on_overlay_moved(self, x: int, y: int) -> None:
-        self._config.overlay_pos = [int(x), int(y)]
-        save_config(self._config)
 
     def _toggle_cleanup_mode(self, checked: bool) -> None:
         self._config.cleanup_enabled = bool(checked)
