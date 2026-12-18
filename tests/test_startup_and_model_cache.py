@@ -348,3 +348,11 @@ def test_ptater_app_tray_cache_vram_thresholds_deferred_asr_and_recorder_cleanup
             ctrl._idle_timer.stop()
             ctrl._vram_monitor.stop()
             ctrl._overlay.close()
+
+
+def test_app_user_model_id_helper_exists() -> None:
+    import ptater.app as app_mod
+    from ptater import win32_api
+
+    assert app_mod.APP_USER_MODEL_ID == "P-Tater.Dictation"
+    assert callable(win32_api.set_app_user_model_id)

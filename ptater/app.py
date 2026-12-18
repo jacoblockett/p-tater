@@ -51,6 +51,7 @@ from ptater.ui.settings_dialog import SettingsDialog
 from ptater.vram_guard import VramPressureMonitor, query_nvidia_vram_mb
 
 _LOG = logging.getLogger("ptater")
+APP_USER_MODEL_ID = "P-Tater.Dictation"
 
 
 def _configure_logging() -> None:
@@ -154,7 +155,10 @@ class PTaterApp(QObject):
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
         self._tray_icons: dict[str | None, QIcon] = {}
 
-        self._overlay = FloatingOverlay(icon_path=self._pill_logo_path)
+        self._overlay = FloatingOverlay(
+            icon_path=self._pill_logo_path,
+            window_icon_path=self._app_icon_path,
+        )
         self._history_dialog: HistoryDialog | None = None
         self._settings_dialog: SettingsDialog | None = None
 
@@ -1054,7 +1058,13 @@ def run_tray_app() -> int:
     mutex_handle = _acquire_single_instance_mutex()
     if mutex_handle is None:
         return 0
+    win32_api.set_app_user_model_id(APP_USER_MODEL_ID)
     qt_app = QApplication(sys.argv)
+    qt_app.setApplicationName("P-Tater")
+    qt_app.setApplicationDisplayName("P-Tater")
+    qt_app.setApplicationVersion(__version__)
+    qt_app.setOrganizationName("P-Tater")
+    qt_app.setDesktopFileName("p-tater")
     qt_app.setQuitOnLastWindowClosed(False)
     controller = PTaterApp(qt_app)
     controller.start()

@@ -230,9 +230,11 @@ if os.name == "nt":
     kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
 
-    # Shell32 fullscreen notification state
+    # Shell32 fullscreen notification state and taskbar app identity
     shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
     shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+    shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+    shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
 
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
@@ -370,5 +372,15 @@ def attach_parent_console() -> bool:
         return False
     try:
         return bool(kernel32.AttachConsole(0xFFFFFFFF))
+    except Exception:
+        return False
+
+
+def set_app_user_model_id(app_id: str) -> bool:
+    """Assign an explicit Windows AppUserModelID so all process UI shares one app identity."""
+    if os.name != "nt" or not app_id:
+        return False
+    try:
+        return shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id)) == 0
     except Exception:
         return False
