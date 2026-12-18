@@ -18,7 +18,7 @@ from ptater.audio import AudioRecorder
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import AppConfig, get_app_data_dir, load_config, save_config
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
-from ptater.hotkey import GlobalHotkeyListener
+from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TargetSnapshot,
@@ -214,11 +214,7 @@ class PTaterApp(QObject):
             self._toggle_action.setText("Finalizing...")
         else:
             self._tray.setIcon(_make_tray_icon(self._tray_base_png, None))
-            hotkey_label = (
-                f"Double-tap {self._config.hotkey_key.upper()}"
-                if self._config.hotkey_mode == "double_tap"
-                else self._config.hotkey_key.upper()
-            )
+            hotkey_label = format_hotkey_display(self._config.hotkey_mode, self._config.hotkey_key)
             if self._models_loading:
                 self._tray.setToolTip("P-Tater Loading models...")
             else:
@@ -526,6 +522,7 @@ class PTaterApp(QObject):
             return
         dlg = SettingsDialog(self._config, self._project_root, icon_path=self._app_icon_path)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        dlg.capture_active_changed.connect(self._hotkey.set_suspended)
         dlg.config_saved.connect(self._on_config_saved)
         self._settings_dialog = dlg
         dlg.show()

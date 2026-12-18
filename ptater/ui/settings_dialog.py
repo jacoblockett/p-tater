@@ -7,7 +7,7 @@ import sys
 import winreg
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPaintEvent, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -23,6 +23,14 @@ from PySide6.QtWidgets import (
 
 from ptater.audio import list_input_devices
 from ptater.config import AppConfig
+from ptater.hotkey import (
+    MAX_CHORD_KEYS,
+    format_key_chip,
+    join_hotkey_keys,
+    normalize_hotkey_mode,
+    split_hotkey_keys,
+    vk_to_key_name,
+)
 from ptater.ui.overlay import (
     BG_ELEVATED,
     BG_HOVER,
@@ -335,6 +343,223 @@ class _CleanComboBox(QComboBox):
         p.drawPath(path)
 
 
+def _key_name_from_qt_event(event) -> str | None:
+    """Resolve exact left/right Win32 key name from a Qt QKeyEvent."""
+    vk = int(event.nativeVirtualKey() or 0)
+    scan = int(event.nativeScanCode() or 0)
+    is_ext = bool(scan & 0x100)
+    if vk == 0x11:
+        return "rctrl" if is_ext else "lctrl"
+    if vk == 0x12:
+        return "ralt" if is_ext else "lalt"
+    if vk == 0x10:
+        return "rshift" if (scan & 0xFF) == 0x36 else "lshift"
+    if vk in (0x5B, 0x5C):
+        return "rwin" if vk == 0x5C else "lwin"
+    return vk_to_key_name(vk)
+
+
+class _HotkeyCaptureInput(QWidget):
+    """Interactive keycap recorder supporting single-key and ordered up-to-3-key chord capture."""
+
+    hotkey_changed = Signal(str)
+    capture_state_changed = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._mode = "double_tap"
+        self._keys: list[str] = ["rctrl"]
+        self._held_keys: list[str] = []
+        self._pre_capture_keys: list[str] = ["rctrl"]
+        self._capturing = False
+        self._hovered = False
+        self._chip_font = _clean_font(9.0, QFont.Weight.DemiBold)
+        self._hint_font = _clean_font(8.0)
+
+        self.setFixedHeight(34)
+        self.setMinimumWidth(196)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        norm = normalize_hotkey_mode(mode)
+        self._mode = norm
+        self._held_keys.clear()
+        if norm in ("double_tap", "single_key") and len(self._keys) > 1:
+            self._keys = self._keys[:1]
+        elif len(self._keys) > MAX_CHORD_KEYS:
+            self._keys = self._keys[:MAX_CHORD_KEYS]
+        self.update()
+
+    def value(self) -> str:
+        return join_hotkey_keys(self._keys)
+
+    def set_value(self, spec: str) -> None:
+        parsed = split_hotkey_keys(spec)
+        if not parsed:
+            parsed = ["rctrl"]
+        if self._mode in ("double_tap", "single_key"):
+            self._keys = parsed[:1]
+        else:
+            self._keys = parsed[:MAX_CHORD_KEYS]
+        self._held_keys.clear()
+        self.update()
+
+    def handle_key_press(self, key_name: str) -> None:
+        """Record a normalized key press into the active hotkey/chord state machine."""
+        k = key_name.strip().lower()
+        if not k:
+            return
+        if not self._held_keys:
+            self._keys = [k]
+            self._held_keys = [k]
+        elif self._mode == "chord":
+            if k not in self._held_keys:
+                self._held_keys.append(k)
+            if k not in self._keys and len(self._keys) < MAX_CHORD_KEYS:
+                self._keys.append(k)
+        else:
+            self._keys = [k]
+            self._held_keys = [k]
+        self.hotkey_changed.emit(self.value())
+        self.update()
+
+    def handle_key_release(self, key_name: str) -> None:
+        """Track key releases so the next press after full release overwrites the binding."""
+        k = key_name.strip().lower()
+        if k in self._held_keys:
+            self._held_keys.remove(k)
+
+    def _begin_capture(self) -> None:
+        if not self._capturing:
+            self._capturing = True
+            self._pre_capture_keys = list(self._keys)
+            self._held_keys.clear()
+            self.capture_state_changed.emit(True)
+            self.update()
+
+    def _end_capture(self, restore: bool = False) -> None:
+        if restore:
+            self._keys = list(self._pre_capture_keys)
+            self.hotkey_changed.emit(self.value())
+        self._held_keys.clear()
+        if self._capturing:
+            self._capturing = False
+            self.capture_state_changed.emit(False)
+            self.update()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self._begin_capture()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self._begin_capture()
+
+    def focusOutEvent(self, event) -> None:
+        self._end_capture(restore=False)
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.isAutoRepeat():
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and not self._held_keys:
+            self._end_capture(restore=True)
+            self.clearFocus()
+            event.accept()
+            return
+        name = _key_name_from_qt_event(event)
+        if name is not None:
+            if not self._capturing:
+                self._begin_capture()
+            self.handle_key_press(name)
+        event.accept()
+
+    def keyReleaseEvent(self, event) -> None:
+        if event.isAutoRepeat():
+            event.accept()
+            return
+        name = _key_name_from_qt_event(event)
+        if name is not None:
+            self.handle_key_release(name)
+        event.accept()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        w = float(self.width())
+        h = float(self.height())
+        rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        border = QColor(TEXT_PRIMARY) if self._capturing else QColor(BORDER_HOVER if self._hovered else BORDER_MAIN)
+        p.setPen(QPen(border, 1.0))
+        p.setBrush(QColor(BG_ELEVATED))
+        p.drawRoundedRect(rect, 8.0, 8.0)
+
+        hint_text = ""
+        if self._capturing:
+            hint_text = "Press..." if self._mode != "chord" else "Up to 3"
+        hint_fm = QFontMetrics(self._hint_font)
+        hint_w = float(hint_fm.horizontalAdvance(hint_text) + 10) if hint_text else 0.0
+        max_chip_right = w - 8.0 - hint_w
+
+        fm = QFontMetrics(self._chip_font)
+        plus_fm = QFontMetrics(self._hint_font)
+        x = 8.0
+        chip_h = 22.0
+        chip_y = (h - chip_h) / 2.0
+
+        for idx, k in enumerate(self._keys):
+            if idx > 0:
+                plus_w = float(plus_fm.horizontalAdvance("+") + 6)
+                if x + plus_w > max_chip_right:
+                    break
+                p.setFont(self._hint_font)
+                p.setPen(QColor(TEXT_MUTED))
+                p.drawText(QRectF(x, 0.0, plus_w, h), Qt.AlignmentFlag.AlignCenter, "+")
+                x += plus_w
+
+            label = format_key_chip(k)
+            chip_w = float(max(24, fm.horizontalAdvance(label) + 14))
+            if x + chip_w > max_chip_right:
+                break
+            chip_rect = QRectF(x, chip_y, chip_w, chip_h)
+            p.setPen(QPen(QColor("#303030"), 1.0))
+            p.setBrush(QColor(BG_HOVER))
+            p.drawRoundedRect(chip_rect, 5.0, 5.0)
+            p.setFont(self._chip_font)
+            p.setPen(QColor(TEXT_PRIMARY))
+            p.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, label)
+            x += chip_w
+
+        if hint_text:
+            p.setFont(self._hint_font)
+            p.setPen(QColor(TEXT_MUTED))
+            p.drawText(QRectF(w - hint_w - 6.0, 0.0, hint_w, h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, hint_text)
+
+
 class _SectionCard(QFrame):
     """Grouped monochrome settings card with header and clean hairline-separated rows."""
 
@@ -342,6 +567,7 @@ class _SectionCard(QFrame):
         super().__init__(parent)
         self.setObjectName("SettingsCard")
         self._row_count = 0
+        self._entries: dict[QWidget, tuple[QWidget, QWidget | None, QLabel, QLabel | None]] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
@@ -358,6 +584,7 @@ class _SectionCard(QFrame):
         outer.addLayout(self._rows_layout)
 
     def add_row(self, title: str, control: QWidget, hint: str = "") -> None:
+        line: QWidget | None = None
         if self._row_count > 0:
             line = QWidget(self)
             line.setFixedHeight(1)
@@ -377,6 +604,7 @@ class _SectionCard(QFrame):
         lbl.setFont(_clean_font(9.5, QFont.Weight.Medium))
         lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
         left.addWidget(lbl)
+        sub: QLabel | None = None
         if hint:
             sub = QLabel(hint, row)
             sub.setFont(_clean_font(8.5))
@@ -389,13 +617,33 @@ class _SectionCard(QFrame):
         rl.addWidget(control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         self._rows_layout.addWidget(row)
+        self._entries[control] = (row, line, lbl, sub)
         self._row_count += 1
+
+    def set_row_visible(self, control: QWidget, visible: bool) -> None:
+        entry = self._entries.get(control)
+        if entry is None:
+            return
+        row, line, _lbl, _sub = entry
+        row.setVisible(visible)
+        if line is not None:
+            line.setVisible(visible)
+
+    def set_row_text(self, control: QWidget, title: str, hint: str | None = None) -> None:
+        entry = self._entries.get(control)
+        if entry is None:
+            return
+        _row, _line, lbl, sub = entry
+        lbl.setText(title)
+        if hint is not None and sub is not None:
+            sub.setText(hint)
 
 
 class SettingsDialog(QDialog):
     """Non-modal monochrome configuration dialog for P-Tater."""
 
     config_saved = Signal(object)
+    capture_active_changed = Signal(bool)
 
     def __init__(
         self,
@@ -407,6 +655,14 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self._config = config
         self._project_root = project_root
+        self._current_mode = normalize_hotkey_mode(config.hotkey_mode)
+        self._mode_keys: dict[str, str] = {
+            "double_tap": "rctrl",
+            "single_key": "f9",
+            "chord": "ctrl+alt+space",
+        }
+        self._mode_keys[self._current_mode] = config.hotkey_key or self._mode_keys[self._current_mode]
+        self._populating = False
         self.setWindowTitle("P-Tater Settings")
         if icon_path and icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
@@ -523,22 +779,27 @@ class SettingsDialog(QDialog):
         bl.setSpacing(12)
 
         # 1. Hotkey
-        hotkey_card = _SectionCard("Hotkey", body)
-        self._hotkey_mode = _CleanComboBox(hotkey_card)
-        self._hotkey_mode.addItem("Double-tap modifier key", "double_tap")
-        self._hotkey_mode.addItem("Chord or single key", "chord")
+        self._hotkey_card = _SectionCard("Hotkey", body)
+        self._hotkey_mode = _CleanComboBox(self._hotkey_card)
+        self._hotkey_mode.addItem("Double Tap", "double_tap")
+        self._hotkey_mode.addItem("Single Key", "single_key")
+        self._hotkey_mode.addItem("Chord", "chord")
         self._hotkey_mode.currentIndexChanged.connect(self._on_mode_changed)
-        hotkey_card.add_row("Activation Mode", self._hotkey_mode)
+        self._hotkey_card.add_row("Activation Mode", self._hotkey_mode)
 
-        self._hotkey_key = _CleanComboBox(hotkey_card)
-        self._hotkey_key.setEditable(True)
-        hotkey_card.add_row("Key or Chord", self._hotkey_key)
+        self._hotkey_input = _HotkeyCaptureInput(self._hotkey_card)
+        self._hotkey_input.capture_state_changed.connect(self.capture_active_changed.emit)
+        self._hotkey_card.add_row(
+            "Key",
+            self._hotkey_input,
+            "Click and press any single key",
+        )
 
         self._double_tap_ms = _StepperControl(
-            180, 900, 20, decimals=0, suffix=" ms", parent=hotkey_card
+            180, 900, 20, decimals=0, suffix=" ms", parent=self._hotkey_card
         )
-        hotkey_card.add_row("Double-Tap Window", self._double_tap_ms, "Maximum gap between taps")
-        bl.addWidget(hotkey_card)
+        self._hotkey_card.add_row("Double-Tap Window", self._double_tap_ms, "Maximum gap between taps")
+        bl.addWidget(self._hotkey_card)
 
         # 2. Audio & Noise Cancellation
         audio_card = _SectionCard("Audio & Noise Cancellation", body)
@@ -617,26 +878,55 @@ class SettingsDialog(QDialog):
         fl.addWidget(save_btn)
         root.addWidget(footer)
 
-    def _on_mode_changed(self) -> None:
-        mode = self._hotkey_mode.currentData()
-        current_text = self._hotkey_key.currentText()
-        self._hotkey_key.clear()
-        if mode == "double_tap":
-            self._hotkey_key.addItems(["rctrl", "ralt", "lctrl", "lalt", "rshift"])
-            self._double_tap_ms.setEnabled(True)
+    def hideEvent(self, event) -> None:
+        self.capture_active_changed.emit(False)
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self.capture_active_changed.emit(False)
+        super().closeEvent(event)
+
+    def _apply_mode_ui(self, mode: str) -> None:
+        norm = normalize_hotkey_mode(mode)
+        self._hotkey_card.set_row_visible(self._double_tap_ms, norm == "double_tap")
+        if norm == "chord":
+            self._hotkey_card.set_row_text(
+                self._hotkey_input,
+                "Key Combination",
+                "Click and press up to 3 keys in order",
+            )
         else:
-            self._hotkey_key.addItems(["ctrl+alt+space", "win+shift+space", "f9", "f10", "scrolllock"])
-            self._double_tap_ms.setEnabled(False)
-        if current_text:
-            self._hotkey_key.setCurrentText(current_text)
+            self._hotkey_card.set_row_text(
+                self._hotkey_input,
+                "Key",
+                "Click and press any single key",
+            )
+
+    def _on_mode_changed(self) -> None:
+        if self._populating:
+            return
+        new_mode = normalize_hotkey_mode(str(self._hotkey_mode.currentData() or "double_tap"))
+        self._mode_keys[self._current_mode] = self._hotkey_input.value() or self._mode_keys.get(self._current_mode, "rctrl")
+        self._current_mode = new_mode
+        self._hotkey_input.set_mode(new_mode)
+        self._hotkey_input.set_value(self._mode_keys.get(new_mode, "rctrl"))
+        self._apply_mode_ui(new_mode)
 
     def _populate(self) -> None:
-        idx = self._hotkey_mode.findData(self._config.hotkey_mode)
-        self._hotkey_mode.setCurrentIndex(max(0, idx))
-        self._on_mode_changed()
-        self._hotkey_key.setCurrentText(self._config.hotkey_key)
-        self._double_tap_ms.setValue(self._config.double_tap_ms)
-        self._cleanup_enabled.setChecked(self._config.cleanup_enabled)
+        self._populating = True
+        try:
+            norm_mode = normalize_hotkey_mode(self._config.hotkey_mode)
+            self._current_mode = norm_mode
+            self._mode_keys[norm_mode] = self._config.hotkey_key or self._mode_keys.get(norm_mode, "rctrl")
+            idx = self._hotkey_mode.findData(norm_mode)
+            self._hotkey_mode.setCurrentIndex(max(0, idx))
+            self._hotkey_input.set_mode(norm_mode)
+            self._hotkey_input.set_value(self._mode_keys[norm_mode])
+            self._apply_mode_ui(norm_mode)
+            self._double_tap_ms.setValue(self._config.double_tap_ms)
+            self._cleanup_enabled.setChecked(self._config.cleanup_enabled)
+        finally:
+            self._populating = False
 
         self._mic_combo.clear()
         self._mic_combo.addItem("System Default Microphone", None)
@@ -658,8 +948,10 @@ class SettingsDialog(QDialog):
         self._start_with_windows.setChecked(self._config.start_with_windows)
 
     def _on_save(self) -> None:
-        self._config.hotkey_mode = str(self._hotkey_mode.currentData())
-        self._config.hotkey_key = self._hotkey_key.currentText().strip() or "rctrl"
+        self.capture_active_changed.emit(False)
+        mode = normalize_hotkey_mode(str(self._hotkey_mode.currentData() or "double_tap"))
+        self._config.hotkey_mode = mode
+        self._config.hotkey_key = self._hotkey_input.value() or "rctrl"
         self._config.double_tap_ms = int(self._double_tap_ms.value())
         self._config.cleanup_enabled = bool(self._cleanup_enabled.isChecked())
         self._config.input_device = self._mic_combo.currentData()
