@@ -485,6 +485,8 @@ class SettingsDialog(QDialog):
 
     config_saved = Signal(object)
     capture_active_changed = Signal(bool)
+    check_updates_requested = Signal()
+    restart_to_update_requested = Signal()
 
     def __init__(
         self,
@@ -504,6 +506,7 @@ class SettingsDialog(QDialog):
         }
         self._mode_keys[self._current_mode] = config.hotkey_key or self._mode_keys[self._current_mode]
         self._populating = False
+        self._update_ready_version: str | None = None
         self.setWindowTitle(f"P-Tater Settings v{__version__}")
         if icon_path and icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
@@ -720,6 +723,29 @@ class SettingsDialog(QDialog):
         self._start_with_windows = _ToggleSwitch(False, self._model_card)
         self._model_card.add_row("Launch at Sign-In", self._start_with_windows)
         bl.addWidget(self._model_card)
+
+        # 5. Updates
+        self._updates_card = _SectionCard("Updates", body)
+        self._auto_update = _ToggleSwitch(True, self._updates_card)
+        self._updates_card.add_row(
+            "Automatic Updates",
+            self._auto_update,
+            "Check and download updates quietly when idle",
+        )
+        self._check_updates_btn = _VectorPillButton(
+            "Check for Updates",
+            primary=False,
+            height=30,
+            font_pt=9.0,
+            parent=self._updates_card,
+        )
+        self._check_updates_btn.clicked.connect(self._on_check_updates_clicked)
+        self._updates_card.add_row(
+            "Software Updates",
+            self._check_updates_btn,
+            f"Current version v{__version__}",
+        )
+        bl.addWidget(self._updates_card)
         bl.addStretch(1)
 
         scroll.setWidget(body)
@@ -775,6 +801,34 @@ class SettingsDialog(QDialog):
         self._cleanup_card.set_row_enabled(self._gpu_context_cleanup, on)
         self._cleanup_card.set_row_enabled(self._pause_s, on)
         self._cleanup_card.set_row_enabled(self._long_pause_s, on)
+
+    def _on_check_updates_clicked(self) -> None:
+        if self._update_ready_version:
+            self.restart_to_update_requested.emit()
+        else:
+            self.check_updates_requested.emit()
+
+    def set_update_status(
+        self,
+        status_text: str,
+        *,
+        checking: bool = False,
+        ready_version: str | None = None,
+    ) -> None:
+        """Update the Settings Updates card button and status line."""
+        self._updates_card.set_row_text(self._check_updates_btn, "Software Updates", status_text)
+        if ready_version:
+            self._update_ready_version = ready_version
+            self._check_updates_btn.setText("Restart to Update")
+            self._check_updates_btn.setEnabled(True)
+        elif checking:
+            self._update_ready_version = None
+            self._check_updates_btn.setText("Checking...")
+            self._check_updates_btn.setEnabled(False)
+        else:
+            self._update_ready_version = None
+            self._check_updates_btn.setText("Check for Updates")
+            self._check_updates_btn.setEnabled(True)
 
     def _on_asr_engine_changed(self) -> None:
         if self._populating:
@@ -844,6 +898,7 @@ class SettingsDialog(QDialog):
         self._whisper_model.setText(self._config.whisper_model)
         self._preload_whisper.setChecked(self._config.preload_whisper)
         self._start_with_windows.setChecked(self._config.start_with_windows)
+        self._auto_update.setChecked(self._config.auto_update)
 
     def _on_save(self) -> None:
         self.capture_active_changed.emit(False)
@@ -867,6 +922,7 @@ class SettingsDialog(QDialog):
         self._config.whisper_model = self._whisper_model.text().strip() or "large-v3-turbo"
         self._config.preload_whisper = bool(self._preload_whisper.isChecked())
         self._config.start_with_windows = bool(self._start_with_windows.isChecked())
+        self._config.auto_update = bool(self._auto_update.isChecked())
 
         try:
             set_autostart(self._config.start_with_windows, self._project_root)

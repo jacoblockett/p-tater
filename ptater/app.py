@@ -48,6 +48,15 @@ from ptater.transcriber import StreamingSession, WhisperEngine, create_asr_engin
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
+from ptater.updater import (
+    StagedUpdate,
+    check_for_update,
+    load_staged_update,
+    mark_boot_healthy,
+    promote_staged_thin_update,
+    spawn_relaunch_process,
+    stage_update,
+)
 from ptater.vram_guard import VramPressureMonitor, query_nvidia_vram_mb
 
 _LOG = logging.getLogger("ptater")
@@ -88,7 +97,11 @@ def _assets_dir() -> Path:
     return _project_root() / "assets"
 
 
-def _make_tray_icon(base_png: Path, badge_color: str | None = None) -> QIcon:
+def _make_tray_icon(
+    base_png: Path,
+    badge_color: str | None = None,
+    badge_symbol: str | None = None,
+) -> QIcon:
     if base_png.is_file():
         pix = QPixmap(str(base_png)).scaled(
             64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
@@ -100,11 +113,21 @@ def _make_tray_icon(base_png: Path, badge_color: str | None = None) -> QIcon:
     if badge_color:
         painter = QPainter(pix)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(QColor("#0A0A0A"))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(40, 40, 22, 22)
-        painter.setBrush(QColor(badge_color))
-        painter.drawEllipse(43, 43, 16, 16)
+        if badge_symbol == "!":
+            painter.setBrush(QColor("#0A0A0A"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(36, 36, 26, 26)
+            painter.setBrush(QColor(badge_color))
+            painter.drawEllipse(39, 39, 20, 20)
+            painter.setBrush(QColor("#0A0A0A"))
+            painter.drawRoundedRect(47, 43, 4, 8, 2, 2)
+            painter.drawEllipse(47, 53, 4, 4)
+        else:
+            painter.setBrush(QColor("#0A0A0A"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(40, 40, 22, 22)
+            painter.setBrush(QColor(badge_color))
+            painter.drawEllipse(43, 43, 16, 16)
         painter.end()
 
     return QIcon(pix)
@@ -125,6 +148,7 @@ class PTaterApp(QObject):
     _sig_vram_pressure = Signal(str)
     _sig_delivery_done = Signal(str, int)
     _sig_unload_done = Signal(str)
+    _sig_update_state = Signal(str, bool, object)
 
     def __init__(self, app: QApplication) -> None:
         super().__init__()
@@ -153,7 +177,11 @@ class PTaterApp(QObject):
         self._session: StreamingSession | None = None
         self._start_target: TargetSnapshot | None = None
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
-        self._tray_icons: dict[str | None, QIcon] = {}
+        self._tray_icons: dict[tuple[str | None, str | None], QIcon] = {}
+        self._staged_update: StagedUpdate | None = None
+        self._update_check_in_flight = False
+        self._update_status_text = f"Current version v{__version__}"
+        self._pending_relaunch: StagedUpdate | None = None
 
         self._overlay = FloatingOverlay(
             icon_path=self._pill_logo_path,
@@ -166,6 +194,8 @@ class PTaterApp(QObject):
         self._tray_menu = QMenu()
         self._toggle_action = QAction("Start Dictation", self)
         self._retry_load_action = QAction("Retry Model Load", self)
+        self._update_action = QAction("Restart to Update", self)
+        self._update_action.setVisible(False)
         self._cleanup_action = QAction("Stage 2 Verbatim Cleanup", self)
         self._noise_actions: dict[str, QAction] = {}
         self._unload_action = QAction("AI Models Unloaded", self)
@@ -181,6 +211,10 @@ class PTaterApp(QObject):
         self._idle_timer = QTimer(self)
         self._idle_timer.setInterval(30_000)
         self._idle_timer.timeout.connect(self._check_idle_unload)
+
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(6 * 60 * 60 * 1000)
+        self._update_timer.timeout.connect(self._maybe_auto_check_updates)
 
         vram_info = query_nvidia_vram_mb()
         if vram_info is not None and vram_info[0] < 19500.0:
@@ -212,6 +246,7 @@ class PTaterApp(QObject):
         self._sig_vram_pressure.connect(self._on_vram_pressure_unload)
         self._sig_delivery_done.connect(self._on_delivery_done)
         self._sig_unload_done.connect(self._on_unload_done)
+        self._sig_update_state.connect(self._on_update_state)
 
         self._overlay.stop_requested.connect(self._stop_dictation)
         self._overlay.cancel_requested.connect(self._cancel_dictation)
@@ -233,6 +268,10 @@ class PTaterApp(QObject):
         self._retry_load_action.triggered.connect(self._start_preload)
         self._retry_load_action.setVisible(False)
         self._tray_menu.addAction(self._retry_load_action)
+
+        self._update_action.triggered.connect(self._restart_to_update)
+        self._update_action.setVisible(False)
+        self._tray_menu.addAction(self._update_action)
 
         self._cleanup_action.setCheckable(True)
         self._cleanup_action.setChecked(self._config.cleanup_enabled)
@@ -281,11 +320,12 @@ class PTaterApp(QObject):
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
 
-    def _get_tray_icon(self, badge_color: str | None) -> QIcon:
-        icon = self._tray_icons.get(badge_color)
+    def _get_tray_icon(self, badge_color: str | None, badge_symbol: str | None = None) -> QIcon:
+        key = (badge_color, badge_symbol)
+        icon = self._tray_icons.get(key)
         if icon is None:
-            icon = _make_tray_icon(self._tray_base_png, badge_color)
-            self._tray_icons[badge_color] = icon
+            icon = _make_tray_icon(self._tray_base_png, badge_color, badge_symbol)
+            self._tray_icons[key] = icon
         return icon
 
     def _update_tray_visuals(self) -> None:
@@ -311,11 +351,22 @@ class PTaterApp(QObject):
                 self._tray.setToolTip("P-Tater Model load failed")
                 self._toggle_action.setText("Retry Model Load")
                 self._retry_load_action.setVisible(True)
+            elif self._staged_update is not None:
+                self._tray.setIcon(self._get_tray_icon("#F59E0B", "!"))
+                self._tray.setToolTip(f"P-Tater Update Ready · v{self._staged_update.version}")
+                self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
+                self._retry_load_action.setVisible(False)
             else:
                 self._tray.setIcon(self._get_tray_icon(None))
                 self._tray.setToolTip(f"P-Tater Ready ({hotkey_label})")
                 self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
                 self._retry_load_action.setVisible(False)
+        if self._staged_update is not None:
+            self._update_action.setText(f"Restart to Update · v{self._staged_update.version}")
+            self._update_action.setVisible(True)
+            self._update_action.setEnabled(self._state == "idle")
+        else:
+            self._update_action.setVisible(False)
         self._refresh_unload_action()
 
     def _refresh_unload_action(self) -> None:
@@ -428,6 +479,86 @@ class PTaterApp(QObject):
         self._vram_monitor.start()
         self._start_preload()
 
+        existing = load_staged_update()
+        if existing is not None:
+            self._staged_update = existing
+            self._update_status_text = f"Update v{existing.version} ready"
+            self._update_tray_visuals()
+
+        self._update_timer.start()
+        QTimer.singleShot(5_000, mark_boot_healthy)
+        QTimer.singleShot(15_000, self._maybe_auto_check_updates)
+
+    def _maybe_auto_check_updates(self) -> None:
+        if (
+            not self._config.auto_update
+            or self._state != "idle"
+            or self._update_check_in_flight
+            or self._staged_update is not None
+        ):
+            return
+        self._run_update_check(manual=False)
+
+    def _run_update_check(self, manual: bool = False) -> None:
+        if self._update_check_in_flight:
+            return
+        if not manual and self._state != "idle":
+            return
+        self._update_check_in_flight = True
+        self._sig_update_state.emit("Checking for updates...", True, self._staged_update)
+
+        def _worker() -> None:
+            try:
+                candidate = check_for_update()
+                if candidate is None:
+                    self._sig_update_state.emit("You are up to date", False, self._staged_update)
+                    return
+                if not manual and self._state != "idle":
+                    self._sig_update_state.emit(
+                        f"Update v{candidate.version} available", False, self._staged_update
+                    )
+                    return
+                self._sig_update_state.emit(
+                    f"Downloading v{candidate.version}...", True, self._staged_update
+                )
+                staged = stage_update(candidate)
+                self._sig_update_state.emit(f"Update v{staged.version} ready", False, staged)
+            except Exception as exc:
+                _LOG.warning("Update check failed: %s", exc)
+                self._sig_update_state.emit(
+                    "Could not check for updates", False, self._staged_update
+                )
+
+        threading.Thread(target=_worker, name="PTaterUpdateCheck", daemon=True).start()
+
+    def _on_update_state(self, status_text: str, checking: bool, staged: object) -> None:
+        self._update_check_in_flight = bool(checking)
+        self._update_status_text = status_text
+        if isinstance(staged, StagedUpdate):
+            self._staged_update = staged
+        self._update_tray_visuals()
+        if self._settings_dialog is not None:
+            ready_ver = self._staged_update.version if self._staged_update is not None else None
+            self._settings_dialog.set_update_status(
+                status_text,
+                checking=bool(checking),
+                ready_version=ready_ver,
+            )
+
+    def _restart_to_update(self) -> None:
+        if self._state != "idle" or self._staged_update is None:
+            return
+        staged = self._staged_update
+        self._pending_relaunch = staged
+        if staged.kind == "thin" and getattr(sys, "frozen", False):
+            try:
+                promote_staged_thin_update(staged)
+            except Exception:
+                _LOG.exception("Failed to promote staged thin update")
+                self._pending_relaunch = None
+                return
+        self.shutdown()
+
     def _clear_pending_delivery(self) -> None:
         pending = self._pending_delivery
         self._pending_delivery = None
@@ -440,6 +571,7 @@ class PTaterApp(QObject):
         global _INSTANCE_LOCK_HANDLE
         self._vram_monitor.stop()
         self._idle_timer.stop()
+        self._update_timer.stop()
         self._hotkey.stop()
         if self._session is not None:
             try:
@@ -484,6 +616,13 @@ class PTaterApp(QObject):
                 except Exception:
                     pass
             _INSTANCE_LOCK_HANDLE = None
+        if self._pending_relaunch is not None:
+            relaunch = self._pending_relaunch
+            self._pending_relaunch = None
+            try:
+                spawn_relaunch_process(relaunch, project_root=self._project_root)
+            except Exception:
+                _LOG.exception("Failed to spawn relaunch process for update v%s", relaunch.version)
         self._qt_app.quit()
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -905,10 +1044,18 @@ class PTaterApp(QObject):
             dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
             dlg.capture_active_changed.connect(self._hotkey.set_suspended)
             dlg.config_saved.connect(self._on_config_saved)
+            dlg.check_updates_requested.connect(lambda: self._run_update_check(manual=True))
+            dlg.restart_to_update_requested.connect(self._restart_to_update)
             self._settings_dialog = dlg
         else:
             if not self._settings_dialog.isVisible():
                 self._settings_dialog.reload_from_config(self._config)
+        ready_ver = self._staged_update.version if self._staged_update is not None else None
+        self._settings_dialog.set_update_status(
+            self._update_status_text,
+            checking=self._update_check_in_flight,
+            ready_version=ready_ver,
+        )
         self._settings_dialog.show()
         self._settings_dialog.raise_()
         self._settings_dialog.activateWindow()
