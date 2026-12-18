@@ -236,6 +236,12 @@ def test_ptater_app_readiness_gate_and_retry_state() -> None:
 
             ctrl._on_hotkey_triggered()
             ctrl._start_dictation.assert_called_once()
+
+            from ptater import __version__
+
+            tray_actions = ctrl._tray_menu.actions()
+            assert tray_actions[-1].text() == f"v{__version__}"
+            assert tray_actions[-1].isEnabled() is False
         finally:
             ctrl._idle_timer.stop()
             ctrl._overlay.close()

@@ -171,6 +171,9 @@ def test_config_and_settings_dialog_asr_engine_and_custom_vocab(tmp_path: Path) 
     with patch("ptater.ui.settings_dialog.list_input_devices", return_value=[]):
         dlg = SettingsDialog(AppConfig(), tmp_path)
         try:
+            from ptater import __version__
+
+            assert dlg.windowTitle() == f"P-Tater Settings v{__version__}"
             assert dlg._asr_engine.currentData() == "parakeet"
             assert dlg._whisper_model.isHidden() is True
 
