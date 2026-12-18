@@ -44,7 +44,7 @@ Name: "{autodesktop}\P-Tater"; Filename: "{app}\P-Tater.exe"; Tasks: desktopicon
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "P-Tater"; ValueData: """{app}\P-Tater.exe"""; Tasks: autostart; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\P-Tater.exe"; Description: "Launch P-Tater"; Flags: nowait postinstall skipifsilent
+Filename: "{win}\explorer.exe"; Parameters: """{app}\P-Tater.exe"""; Description: "Launch P-Tater"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function IsPTaterRunning(): Boolean;

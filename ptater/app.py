@@ -104,6 +104,8 @@ class PTaterApp(QObject):
     _sig_audio_spectrum = Signal(object)
     _sig_partial_text = Signal(str, str)
     _sig_models_ready = Signal()
+    _sig_startup_status = Signal(str)
+    _sig_startup_error = Signal(str)
     _sig_finalize_done = Signal(str, str, float, str, str)
     _sig_finalize_error = Signal(str)
 
@@ -123,7 +125,10 @@ class PTaterApp(QObject):
         self._denoiser = NoiseSuppressor()
 
         self._state = "idle"
-        self._models_loading = False
+        self._startup_state = "loading"
+        self._startup_status = "Warming models..."
+        self._startup_error = ""
+        self._preload_in_flight = False
         self._recorder: AudioRecorder | None = None
         self._session: StreamingSession | None = None
         self._start_target: TargetSnapshot | None = None
@@ -136,6 +141,7 @@ class PTaterApp(QObject):
         self._tray = QSystemTrayIcon(self)
         self._tray_menu = QMenu()
         self._toggle_action = QAction("Start Dictation", self)
+        self._retry_load_action = QAction("Retry Model Load", self)
         self._cleanup_action = QAction("Stage 2 Verbatim Cleanup", self)
         self._noise_actions: dict[str, QAction] = {}
         self._unload_action = QAction("Unload GPU Memory Now", self)
@@ -160,6 +166,8 @@ class PTaterApp(QObject):
         self._sig_audio_spectrum.connect(self._overlay.update_live_spectrum)
         self._sig_partial_text.connect(self._overlay.update_live_transcript)
         self._sig_models_ready.connect(self._on_models_ready)
+        self._sig_startup_status.connect(self._on_startup_status)
+        self._sig_startup_error.connect(self._on_startup_error)
         self._sig_finalize_done.connect(self._on_finalize_done)
         self._sig_finalize_error.connect(self._on_finalize_error)
 
@@ -178,6 +186,10 @@ class PTaterApp(QObject):
 
         self._toggle_action.triggered.connect(self._on_hotkey_triggered)
         self._tray_menu.addAction(self._toggle_action)
+
+        self._retry_load_action.triggered.connect(lambda: self._start_preload(initial=False))
+        self._retry_load_action.setVisible(False)
+        self._tray_menu.addAction(self._retry_load_action)
 
         self._cleanup_action.setCheckable(True)
         self._cleanup_action.setChecked(self._config.cleanup_enabled)
@@ -223,24 +235,110 @@ class PTaterApp(QObject):
     def _update_tray_visuals(self) -> None:
         if self._state == "listening":
             self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#EF4444"))
-            self._tray.setToolTip("P-Tater - Listening")
+            self._tray.setToolTip("P-Tater Listening")
             self._toggle_action.setText("Stop Dictation")
+            self._retry_load_action.setVisible(False)
         elif self._state == "processing":
             self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#F59E0B"))
-            self._tray.setToolTip("P-Tater - Finalizing")
+            self._tray.setToolTip("P-Tater Finalizing")
             self._toggle_action.setText("Finalizing...")
+            self._retry_load_action.setVisible(False)
         else:
-            self._tray.setIcon(_make_tray_icon(self._tray_base_png, None))
             hotkey_label = format_hotkey_display(self._config.hotkey_mode, self._config.hotkey_key)
-            if self._models_loading:
-                self._tray.setToolTip("P-Tater Loading models...")
+            if self._startup_state == "loading":
+                self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#F59E0B"))
+                self._tray.setToolTip(f"P-Tater {self._startup_status}")
+                self._toggle_action.setText("Warming Models...")
+                self._retry_load_action.setVisible(False)
+            elif self._startup_state == "error":
+                self._tray.setIcon(_make_tray_icon(self._tray_base_png, "#EF4444"))
+                self._tray.setToolTip("P-Tater Model load failed")
+                self._toggle_action.setText("Retry Model Load")
+                self._retry_load_action.setVisible(True)
             else:
+                self._tray.setIcon(_make_tray_icon(self._tray_base_png, None))
                 self._tray.setToolTip(f"P-Tater Ready ({hotkey_label})")
-            self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
+                self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
+                self._retry_load_action.setVisible(False)
+
+    def _on_startup_status(self, message: str) -> None:
+        if self._startup_state != "loading":
+            return
+        self._startup_status = message
+        self._update_tray_visuals()
 
     def _on_models_ready(self) -> None:
-        self._models_loading = False
+        was_warming = self._startup_state != "ready"
+        self._preload_in_flight = False
+        self._startup_state = "ready"
+        self._startup_status = "Ready"
+        self._startup_error = ""
         self._update_tray_visuals()
+        if was_warming and self._state == "idle":
+            self._overlay.show_status_flash(
+                "P-Tater Ready",
+                duration_ms=1000,
+                monitor_rect=get_cursor_monitor_work_rect(),
+            )
+
+    def _on_startup_error(self, message: str) -> None:
+        self._preload_in_flight = False
+        self._startup_state = "error"
+        self._startup_status = "Model load failed"
+        self._startup_error = message
+        self._update_tray_visuals()
+        self._tray.showMessage(
+            "P-Tater Model Load Error",
+            f"{message}\nRight-click tray or press hotkey to retry.",
+            QSystemTrayIcon.MessageIcon.Warning,
+            6000,
+        )
+        if self._state == "idle":
+            self._overlay.show_status_flash(
+                "Model load failed",
+                duration_ms=2200,
+                monitor_rect=get_cursor_monitor_work_rect(),
+            )
+
+    def _start_preload(self, *, initial: bool = False) -> None:
+        del initial
+        if self._preload_in_flight:
+            return
+        self._preload_in_flight = True
+        self._startup_state = "loading"
+        self._startup_status = "Warming models..."
+        self._startup_error = ""
+        self._update_tray_visuals()
+
+        need_whisper = self._config.preload_whisper
+        need_denoiser = normalize_suppression_level(self._config.noise_suppression) != "off"
+        whisper_model_name = self._config.whisper_model
+
+        def preload_worker() -> None:
+            retry_delays = (1.5, 3.0)
+            last_exc: Exception | None = None
+            for attempt in range(1, 4):
+                try:
+                    self._cleaner.load()
+                    if need_denoiser:
+                        self._denoiser.load()
+                    if need_whisper:
+                        self._sig_startup_status.emit(f"Loading {whisper_model_name}...")
+                        try:
+                            self._whisper.load(on_status=self._sig_startup_status.emit)
+                        except TypeError:
+                            self._whisper.load()
+                    self._sig_models_ready.emit()
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    _LOG.exception("Model preload attempt %d/3 failed", attempt)
+                    if attempt < 3:
+                        self._sig_startup_status.emit(f"Retrying load ({attempt + 1}/3)...")
+                        time.sleep(retry_delays[attempt - 1])
+            self._sig_startup_error.emit(str(last_exc) if last_exc else "Model load failed")
+
+        threading.Thread(target=preload_worker, name="PTaterPreloadModels", daemon=True).start()
 
     def start(self) -> None:
         self._hotkey.start()
@@ -254,25 +352,7 @@ class PTaterApp(QObject):
                 7000,
             )
         self._idle_timer.start()
-        self._models_loading = True
-        self._update_tray_visuals()
-
-        need_whisper = self._config.preload_whisper
-        need_denoiser = normalize_suppression_level(self._config.noise_suppression) != "off"
-
-        def preload_worker() -> None:
-            try:
-                self._cleaner.load()
-                if need_denoiser:
-                    self._denoiser.load()
-                if need_whisper:
-                    self._whisper.load()
-            except Exception:
-                _LOG.exception("Model preload failed")
-            finally:
-                self._sig_models_ready.emit()
-
-        threading.Thread(target=preload_worker, name="PTaterPreloadModels", daemon=True).start()
+        self._start_preload(initial=True)
 
     def shutdown(self) -> None:
         self._idle_timer.stop()
@@ -291,6 +371,21 @@ class PTaterApp(QObject):
 
     def _on_hotkey_triggered(self) -> None:
         if self._state == "idle":
+            if self._startup_state == "loading":
+                self._overlay.show_status_flash(
+                    self._startup_status or "Warming models...",
+                    duration_ms=1100,
+                    monitor_rect=get_cursor_monitor_work_rect(),
+                )
+                return
+            if self._startup_state == "error":
+                self._overlay.show_status_flash(
+                    "Retrying model load...",
+                    duration_ms=1100,
+                    monitor_rect=get_cursor_monitor_work_rect(),
+                )
+                self._start_preload(initial=False)
+                return
             self._start_dictation()
         elif self._state == "listening":
             self._stop_dictation()
@@ -575,6 +670,8 @@ class PTaterApp(QObject):
         if self._whisper.model_name != self._config.whisper_model:
             self._whisper.unload()
             self._whisper = WhisperEngine(self._config.whisper_model)
+            if self._config.preload_whisper and self._state == "idle":
+                self._start_preload(initial=False)
         self._update_tray_visuals()
 
     def _unload_models_now(self) -> None:
