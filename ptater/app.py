@@ -15,8 +15,15 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixma
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater.audio import AudioRecorder
-from ptater.cleaner import PurposeBuiltCleaner
-from ptater.config import AppConfig, get_app_data_dir, get_runtime_dir, load_config, save_config
+from ptater.cleaner import PurposeBuiltCleaner, apply_custom_vocabulary
+from ptater.config import (
+    AppConfig,
+    get_app_data_dir,
+    get_runtime_dir,
+    load_config,
+    normalize_asr_engine,
+    save_config,
+)
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
 from ptater.storage import HistoryStore
@@ -32,7 +39,7 @@ from ptater.targeting import (
     refocus_target,
     write_clipboard_text,
 )
-from ptater.transcriber import StreamingSession, WhisperEngine
+from ptater.transcriber import StreamingSession, WhisperEngine, create_asr_engine
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
 from ptater.ui.settings_dialog import SettingsDialog
@@ -120,7 +127,7 @@ class PTaterApp(QObject):
 
         self._config: AppConfig = load_config()
         self._store = HistoryStore()
-        self._whisper = WhisperEngine(self._config.whisper_model)
+        self._whisper = create_asr_engine(self._config)
         self._cleaner = PurposeBuiltCleaner()
         self._denoiser = NoiseSuppressor()
 
@@ -144,7 +151,7 @@ class PTaterApp(QObject):
         self._retry_load_action = QAction("Retry Model Load", self)
         self._cleanup_action = QAction("Stage 2 Verbatim Cleanup", self)
         self._noise_actions: dict[str, QAction] = {}
-        self._unload_action = QAction("Unload GPU Memory Now", self)
+        self._unload_action = QAction("Unload Speech Memory Now", self)
 
         self._hotkey = GlobalHotkeyListener(
             self._config.hotkey_mode,
@@ -312,7 +319,7 @@ class PTaterApp(QObject):
 
         need_whisper = self._config.preload_whisper
         need_denoiser = normalize_suppression_level(self._config.noise_suppression) != "off"
-        whisper_model_name = self._config.whisper_model
+        asr_model_name = self._whisper.model_name
 
         def preload_worker() -> None:
             retry_delays = (1.5, 3.0)
@@ -323,7 +330,7 @@ class PTaterApp(QObject):
                     if need_denoiser:
                         self._denoiser.load()
                     if need_whisper:
-                        self._sig_startup_status.emit(f"Loading {whisper_model_name}...")
+                        self._sig_startup_status.emit(f"Loading {asr_model_name}...")
                         try:
                             self._whisper.load(on_status=self._sig_startup_status.emit)
                         except TypeError:
@@ -439,6 +446,7 @@ class PTaterApp(QObject):
         cleanup_enabled = self._config.cleanup_enabled
         pause_s = self._config.pause_threshold_s
         long_pause_s = self._config.long_pause_threshold_s
+        custom_vocab = list(self._config.custom_vocabulary)
 
         def worker() -> None:
             try:
@@ -453,15 +461,17 @@ class PTaterApp(QObject):
                         pause_s=pause_s,
                         long_pause_s=long_pause_s,
                     )
+                    out_text = apply_custom_vocabulary(clean_res.text, custom_vocab)
                     self._sig_finalize_done.emit(
                         raw_text,
-                        clean_res.text,
+                        out_text,
                         duration_s,
                         "cleaned",
                         clean_res.guardrail_notes,
                     )
                 else:
-                    self._sig_finalize_done.emit(raw_text, raw_text, duration_s, "raw", "")
+                    out_text = apply_custom_vocabulary(raw_text, custom_vocab)
+                    self._sig_finalize_done.emit(raw_text, out_text, duration_s, "raw", "")
             except Exception as exc:
                 _LOG.exception("Error finalizing dictation")
                 self._sig_finalize_error.emit(str(exc))
@@ -667,9 +677,12 @@ class PTaterApp(QObject):
             self._config.hotkey_key,
             self._config.double_tap_ms,
         )
-        if self._whisper.model_name != self._config.whisper_model:
+        want_whisper = normalize_asr_engine(self._config.asr_engine) == "whisper"
+        want_model = self._config.whisper_model if want_whisper else self._config.parakeet_model
+        current_is_whisper = isinstance(self._whisper, WhisperEngine)
+        if want_whisper != current_is_whisper or self._whisper.model_name != want_model:
             self._whisper.unload()
-            self._whisper = WhisperEngine(self._config.whisper_model)
+            self._whisper = create_asr_engine(self._config)
             if self._config.preload_whisper and self._state == "idle":
                 self._start_preload(initial=False)
         self._update_tray_visuals()
@@ -678,7 +691,7 @@ class PTaterApp(QObject):
         if self._state != "idle":
             return
         self._whisper.unload()
-        self._tray.showMessage("P-Tater", "Whisper GPU memory unloaded.", QSystemTrayIcon.MessageIcon.Information, 1800)
+        self._tray.showMessage("P-Tater", "Speech model memory unloaded.", QSystemTrayIcon.MessageIcon.Information, 1800)
 
     def _check_idle_unload(self) -> None:
         mins = self._config.idle_unload_minutes

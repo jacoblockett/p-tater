@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from ptater.audio import list_input_devices
-from ptater.config import AppConfig
+from ptater.config import AppConfig, normalize_asr_engine, normalize_custom_vocabulary
 from ptater.hotkey import (
     MAX_CHORD_KEYS,
     evdev_code_to_key_name,
@@ -941,7 +941,7 @@ class SettingsDialog(QDialog):
         title.setFont(_clean_font(13.5, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
         hl.addWidget(title)
-        sub = QLabel("Hotkey activation, local DeepFilterNet3 audio cleanup, timing, and Whisper lifecycle", header)
+        sub = QLabel("Hotkey activation, audio cleanup, speech engine, and startup behavior", header)
         sub.setFont(_clean_font(9.0))
         sub.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
         hl.addWidget(sub)
@@ -1012,30 +1012,50 @@ class SettingsDialog(QDialog):
 
         self._long_pause_s = _StepperControl(0.80, 6.00, 0.10, decimals=2, suffix=" s", parent=cleanup_card)
         cleanup_card.add_row("Long Pause Break", self._long_pause_s)
+
+        self._custom_vocab = QLineEdit(cleanup_card)
+        self._custom_vocab.setFixedHeight(34)
+        self._custom_vocab.setFont(_clean_font(9.5))
+        self._custom_vocab.setPlaceholderText("CachyOS, PySide6, spaCy, P-Tater")
+        cleanup_card.add_row(
+            "Custom Vocabulary",
+            self._custom_vocab,
+            "Comma-separated proper nouns and tech terms",
+        )
         bl.addWidget(cleanup_card)
 
         # 4. Model & Startup
-        model_card = _SectionCard("Model & Startup", body)
-        self._whisper_model = QLineEdit(model_card)
+        self._model_card = _SectionCard("Model & Startup", body)
+        self._asr_engine = _CleanComboBox(self._model_card)
+        self._asr_engine.addItem("Parakeet TDT 0.6B (Fast, English)", "parakeet")
+        self._asr_engine.addItem("Whisper (Multilingual)", "whisper")
+        self._asr_engine.currentIndexChanged.connect(self._on_asr_engine_changed)
+        self._model_card.add_row(
+            "Speech Engine",
+            self._asr_engine,
+            "Parakeet is recommended for fast English dictation",
+        )
+
+        self._whisper_model = QLineEdit(self._model_card)
         self._whisper_model.setFixedHeight(34)
         self._whisper_model.setFont(_clean_font(9.5))
-        model_card.add_row("Whisper Model", self._whisper_model)
+        self._model_card.add_row("Whisper Model", self._whisper_model)
 
         self._idle_unload_min = _StepperControl(
-            0, 120, 5, decimals=0, suffix=" min", zero_label="Keep loaded", parent=model_card
+            0, 120, 5, decimals=0, suffix=" min", zero_label="Keep loaded", parent=self._model_card
         )
-        model_card.add_row(
-            "Unload VRAM After Idle",
+        self._model_card.add_row(
+            "Unload Memory After Idle",
             self._idle_unload_min,
-            "Frees GPU memory when unused",
+            "Frees speech model memory when unused",
         )
 
-        self._preload_whisper = _ToggleSwitch(True, model_card)
-        model_card.add_row("Preload Whisper at Startup", self._preload_whisper)
+        self._preload_whisper = _ToggleSwitch(True, self._model_card)
+        self._model_card.add_row("Preload Model at Startup", self._preload_whisper)
 
-        self._start_with_windows = _ToggleSwitch(False, model_card)
-        model_card.add_row("Launch at Sign-In", self._start_with_windows)
-        bl.addWidget(model_card)
+        self._start_with_windows = _ToggleSwitch(False, self._model_card)
+        self._model_card.add_row("Launch at Sign-In", self._start_with_windows)
+        bl.addWidget(self._model_card)
         bl.addStretch(1)
 
         scroll.setWidget(body)
@@ -1082,6 +1102,16 @@ class SettingsDialog(QDialog):
                 "Click and press any single key",
             )
 
+    def _apply_engine_ui(self, engine: str) -> None:
+        is_whisper = normalize_asr_engine(engine) == "whisper"
+        self._model_card.set_row_visible(self._whisper_model, is_whisper)
+
+    def _on_asr_engine_changed(self) -> None:
+        if self._populating:
+            return
+        engine = normalize_asr_engine(self._asr_engine.currentData())
+        self._apply_engine_ui(engine)
+
     def _on_mode_changed(self) -> None:
         if self._populating:
             return
@@ -1122,6 +1152,11 @@ class SettingsDialog(QDialog):
 
         self._pause_s.setValue(self._config.pause_threshold_s)
         self._long_pause_s.setValue(self._config.long_pause_threshold_s)
+        self._custom_vocab.setText(", ".join(self._config.custom_vocabulary))
+        engine = normalize_asr_engine(self._config.asr_engine)
+        eng_idx = self._asr_engine.findData(engine)
+        self._asr_engine.setCurrentIndex(max(0, eng_idx))
+        self._apply_engine_ui(engine)
         self._idle_unload_min.setValue(self._config.idle_unload_minutes)
         self._whisper_model.setText(self._config.whisper_model)
         self._preload_whisper.setChecked(self._config.preload_whisper)
@@ -1138,6 +1173,8 @@ class SettingsDialog(QDialog):
         self._config.noise_suppression = str(self._noise_combo.currentData() or "medium")
         self._config.pause_threshold_s = float(self._pause_s.value())
         self._config.long_pause_threshold_s = float(self._long_pause_s.value())
+        self._config.custom_vocabulary = normalize_custom_vocabulary(self._custom_vocab.text())
+        self._config.asr_engine = normalize_asr_engine(self._asr_engine.currentData())
         self._config.idle_unload_minutes = int(self._idle_unload_min.value())
         self._config.whisper_model = self._whisper_model.text().strip() or "large-v3-turbo"
         self._config.preload_whisper = bool(self._preload_whisper.isChecked())
