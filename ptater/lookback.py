@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 import difflib
+import hashlib
+import http.client
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -19,11 +23,18 @@ from typing import Any, Callable
 import urllib.request
 import zipfile
 
+from ptater import __version__, win32_api
 from ptater.cleaner import CleanResult, PurposeBuiltCleaner
 from ptater.config import get_app_data_dir
 from ptater.vram_guard import has_sufficient_gpu_vram
 
 _LOG = logging.getLogger("ptater")
+_LLAMA_PROVISION_LOCK = threading.Lock()
+_GGUF_DOWNLOAD_LOCK = threading.Lock()
+_ACTIVE_SERVERS_LOCK = threading.Lock()
+_ACTIVE_SERVERS: set[_LlamaServerProcess] = set()
+_WIN_JOB_HANDLE: int | None = None
+_WIN_JOB_INIT = False
 
 S1_MINI_REPO = "superwhisper/s1-mini-GGUF"
 S1_MINI_GGUF = "s1-mini-q4_k_m.gguf"
@@ -163,7 +174,6 @@ _PROFANITY_ROOTS: frozenset[str] = frozenset(
 _HOMOPHONE_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"their", "there", "theyre"}),
     frozenset({"your", "youre"}),
-    frozenset({"its", "its"}),
     frozenset({"to", "too", "two"}),
     frozenset({"then", "than"}),
     frozenset({"affect", "effect"}),
@@ -242,6 +252,14 @@ def _is_homophone_pair(a: str, b: str) -> bool:
         if ca in grp and cb in grp:
             return True
     return False
+
+
+def _is_tech_style_term(replace: str) -> bool:
+    return (
+        any(c.isupper() for c in replace[1:])
+        or any(c.isdigit() or c in "-_" for c in replace)
+        or replace in {"kubectl", "pytest", "spaCy"}
+    )
 
 
 def _is_valid_surgical_edit(
@@ -331,7 +349,7 @@ def _is_valid_surgical_edit(
     # Contextual tech/CLI terms where spoken expansion differs slightly more (e.g. "cube control" -> "kubectl")
     f_alpha = re.sub(r"[^a-z]", "", find.lower())
     r_alpha = re.sub(r"[^a-z]", "", replace.lower())
-    is_tech_style = any(c.isupper() or c.isdigit() for c in replace) or replace in {"kubectl", "pytest", "spaCy"}
+    is_tech_style = _is_tech_style_term(replace)
     if is_tech_style and f_alpha and r_alpha:
         t_ph_f = _phonetic_skeleton(f_alpha)
         t_ph_r = _phonetic_skeleton(r_alpha)
@@ -374,6 +392,12 @@ def validate_and_apply_patches(
             rejected.append((find, replace, "match_count=0"))
             continue
 
+        if len(find.split()) == 1 and len(matches) > 1:
+            r_alnum = re.sub(r"[^a-z0-9%]", "", replace.lower())
+            if r_alnum not in vocab_compact and not _is_tech_style_term(replace):
+                rejected.append((find, replace, "ambiguous_multi_match"))
+                continue
+
         matched_any = False
         for m in matches:
             start, end = m.start(), m.end()
@@ -408,6 +432,23 @@ def validate_and_apply_patches(
     return "".join(out_parts), applied, rejected
 
 
+def _stream_download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": f"P-Tater/{__version__}"})
+    hasher = hashlib.sha256() if expected_sha256 else None
+    with urllib.request.urlopen(req, timeout=120.0) as resp, dest.open("wb") as out:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+            if hasher is not None:
+                hasher.update(chunk)
+    if hasher is not None and expected_sha256:
+        actual = hasher.hexdigest().lower()
+        if actual != expected_sha256.lower():
+            raise RuntimeError(f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
+
+
 def ensure_local_llama_server(
     *,
     on_status: Callable[[str], None] | None = None,
@@ -420,62 +461,77 @@ def ensure_local_llama_server(
         return exe_path
 
     if sys.platform != "win32":
-        return None
+        sys_exe = shutil.which("llama-server")
+        return Path(sys_exe) if sys_exe else None
 
-    try:
-        if on_status:
-            on_status("Downloading CUDA cleanup runtime...")
-        req = urllib.request.Request(
-            "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
-            headers={"User-Agent": "P-Tater"},
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            releases = json.loads(resp.read().decode("utf-8"))
+    with _LLAMA_PROVISION_LOCK:
+        if exe_path.is_file():
+            return exe_path
+        try:
+            if on_status:
+                on_status("Downloading CUDA cleanup runtime...")
+            req = urllib.request.Request(
+                "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
+                headers={"User-Agent": f"P-Tater/{__version__}"},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                releases = json.loads(resp.read().decode("utf-8"))
 
-        main_url = None
-        cudart_url = None
-        for rel in releases:
-            assets = rel.get("assets") or []
-            for a in assets:
-                name = str(a.get("name") or "").lower()
-                if name.endswith("-bin-win-cuda-12.4-x64.zip") and name.startswith("llama-"):
-                    main_url = a.get("browser_download_url")
-                elif name.startswith("cudart-llama-bin-win-cuda-12.4-x64"):
-                    cudart_url = a.get("browser_download_url")
-            if main_url:
-                break
+            main_asset: tuple[str, str | None] | None = None
+            cudart_asset: tuple[str, str | None] | None = None
+            for rel in releases:
+                assets = rel.get("assets") or []
+                cand_main: tuple[str, str | None] | None = None
+                cand_cudart: tuple[str, str | None] | None = None
+                for a in assets:
+                    name = str(a.get("name") or "").lower()
+                    url = a.get("browser_download_url")
+                    digest_raw = str(a.get("digest") or "")
+                    sha = digest_raw.split(":", 1)[1].strip().lower() if digest_raw.startswith("sha256:") else None
+                    if not url:
+                        continue
+                    if name.startswith("llama-") and "-bin-win-cuda-12." in name and name.endswith("-x64.zip"):
+                        if cand_main is None or "cuda-12.4-" in name:
+                            cand_main = (str(url), sha)
+                    elif name.startswith("cudart-llama-bin-win-cuda-12.") and name.endswith("-x64.zip"):
+                        if cand_cudart is None or "cuda-12.4-" in name:
+                            cand_cudart = (str(url), sha)
+                if cand_main is not None:
+                    main_asset = cand_main
+                    cudart_asset = cand_cudart
+                    break
 
-        if not main_url:
+            if main_asset is None:
+                return None
+
+            for url, expected_sha in [item for item in (main_asset, cudart_asset) if item is not None]:
+                with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+                    tmp_zip = Path(tmp.name)
+                try:
+                    _stream_download(url, tmp_zip, expected_sha256=expected_sha)
+                    with zipfile.ZipFile(tmp_zip, "r") as zf:
+                        for member in zf.infolist():
+                            if member.is_dir():
+                                continue
+                            bname = Path(member.filename).name
+                            low = bname.lower()
+                            if low.endswith(".dll") or low in _LLAMA_KEEP_EXES:
+                                tmp_out = bin_dir / f".tmp_{bname}"
+                                dst_out = bin_dir / bname
+                                with zf.open(member, "r") as src, tmp_out.open("wb") as dst:
+                                    while True:
+                                        chunk = src.read(1 << 20)
+                                        if not chunk:
+                                            break
+                                        dst.write(chunk)
+                                os.replace(tmp_out, dst_out)
+                finally:
+                    tmp_zip.unlink(missing_ok=True)
+
+            return exe_path if exe_path.is_file() else None
+        except Exception as exc:
+            _LOG.warning("Failed to provision llama-server: %s", exc)
             return None
-
-        for url in [u for u in (main_url, cudart_url) if u]:
-            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
-                tmp_zip = Path(tmp.name)
-            try:
-                urllib.request.urlretrieve(url, tmp_zip)
-                with zipfile.ZipFile(tmp_zip, "r") as zf:
-                    for member in zf.infolist():
-                        if member.is_dir():
-                            continue
-                        bname = Path(member.filename).name
-                        low = bname.lower()
-                        if low.endswith(".dll") or low in _LLAMA_KEEP_EXES:
-                            tmp_out = bin_dir / f".tmp_{bname}"
-                            dst_out = bin_dir / bname
-                            with zf.open(member, "r") as src, tmp_out.open("wb") as dst:
-                                while True:
-                                    chunk = src.read(1 << 20)
-                                    if not chunk:
-                                        break
-                                    dst.write(chunk)
-                            os.replace(tmp_out, dst_out)
-            finally:
-                tmp_zip.unlink(missing_ok=True)
-
-        return exe_path if exe_path.is_file() else None
-    except Exception as exc:
-        _LOG.warning("Failed to provision llama-server: %s", exc)
-        return None
 
 
 def ensure_local_gguf_model(
@@ -490,32 +546,35 @@ def ensure_local_gguf_model(
     if target.is_file() and not target.is_symlink() and target.stat().st_size > 100_000_000:
         return target
 
-    try:
-        if on_status:
-            on_status(f"Downloading {filename}...")
-        import huggingface_hub
+    with _GGUF_DOWNLOAD_LOCK:
+        if target.is_file() and not target.is_symlink() and target.stat().st_size > 100_000_000:
+            return target
+        try:
+            if on_status:
+                on_status(f"Downloading {filename}...")
+            import huggingface_hub
 
-        downloaded = huggingface_hub.hf_hub_download(
-            repo_id=repo_id,
-            filename=filename,
-            local_dir=str(models_dir),
-        )
-        dl_path = Path(downloaded)
-        if dl_path.is_symlink():
-            resolved = dl_path.resolve()
-            tmp_dst = models_dir / f".tmp_{filename}"
-            with resolved.open("rb") as fin, tmp_dst.open("wb") as fout:
-                while True:
-                    buf = fin.read(1 << 20)
-                    if not buf:
-                        break
-                    fout.write(buf)
-            dl_path.unlink(missing_ok=True)
-            os.replace(tmp_dst, target)
-        return target if target.is_file() else None
-    except Exception as exc:
-        _LOG.warning("Failed to download GGUF model %s/%s: %s", repo_id, filename, exc)
-        return None
+            downloaded = huggingface_hub.hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                local_dir=str(models_dir),
+            )
+            dl_path = Path(downloaded)
+            if dl_path.is_symlink():
+                resolved = dl_path.resolve()
+                tmp_dst = models_dir / f".tmp_{filename}"
+                with resolved.open("rb") as fin, tmp_dst.open("wb") as fout:
+                    while True:
+                        buf = fin.read(1 << 20)
+                        if not buf:
+                            break
+                        fout.write(buf)
+                dl_path.unlink(missing_ok=True)
+                os.replace(tmp_dst, target)
+            return target if target.is_file() else None
+        except Exception as exc:
+            _LOG.warning("Failed to download GGUF model %s/%s: %s", repo_id, filename, exc)
+            return None
 
 
 def _pick_free_local_port() -> int:
@@ -554,6 +613,29 @@ def chunk_text_for_s1(text: str, target_words: int = 55) -> list[str]:
     return chunks
 
 
+def _get_win_job_handle() -> int | None:
+    global _WIN_JOB_HANDLE, _WIN_JOB_INIT
+    if os.name != "nt":
+        return None
+    if not _WIN_JOB_INIT:
+        _WIN_JOB_INIT = True
+        _WIN_JOB_HANDLE = win32_api.create_kill_on_close_job()
+    return _WIN_JOB_HANDLE
+
+
+def _cleanup_all_llama_servers() -> None:
+    with _ACTIVE_SERVERS_LOCK:
+        servers = list(_ACTIVE_SERVERS)
+    for srv in servers:
+        try:
+            srv.unload()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all_llama_servers)
+
+
 class _LlamaServerProcess:
     """Shared lifecycle manager with cancellation generation guard for llama-server processes."""
 
@@ -573,6 +655,10 @@ class _LlamaServerProcess:
     def is_loaded(self) -> bool:
         with self._state_lock:
             return self.proc is not None and self.proc.poll() is None and self.port is not None
+
+    def current_port(self) -> int | None:
+        with self._state_lock:
+            return self.port
 
     def touch(self) -> None:
         self.last_used_ts = time.monotonic()
@@ -594,73 +680,85 @@ class _LlamaServerProcess:
                 self.last_error = f"{self.filename} download failed"
                 return False
 
-            with self._state_lock:
-                if my_gen != self._gen:
-                    self.last_error = "cancelled"
-                    return False
-
-            port = _pick_free_local_port()
-            cmd = [
-                str(exe),
-                "-m",
-                str(gguf),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "-ngl",
-                "99",
-                "-c",
-                str(self.ctx_size),
-                "-fa",
-                "on",
-                "--log-disable",
-            ]
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=flags,
-                )
-            except OSError as exc:
-                self.last_error = str(exc)
-                return False
-
-            deadline = time.monotonic() + 30.0
-            ready = False
-            while time.monotonic() < deadline:
+            for launch_try in range(3):
                 with self._state_lock:
                     if my_gen != self._gen:
-                        self._terminate_proc(proc)
                         self.last_error = "cancelled"
                         return False
-                if proc.poll() is not None:
-                    self.last_error = f"llama-server exited ({proc.returncode})"
-                    return False
+
+                port = _pick_free_local_port()
+                cmd = [
+                    str(exe),
+                    "-m",
+                    str(gguf),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "-ngl",
+                    "99",
+                    "-c",
+                    str(self.ctx_size),
+                    "-fa",
+                    "on",
+                    "--log-disable",
+                ]
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
-                        if resp.status == 200:
-                            ready = True
-                            break
-                except Exception:
-                    time.sleep(0.12)
-
-            if not ready:
-                self._terminate_proc(proc)
-                self.last_error = "llama-server startup timeout"
-                return False
-
-            with self._state_lock:
-                if my_gen != self._gen:
-                    self._terminate_proc(proc)
-                    self.last_error = "cancelled"
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=flags,
+                    )
+                except OSError as exc:
+                    self.last_error = str(exc)
                     return False
-                self.proc = proc
-                self.port = port
-                self.last_used_ts = time.monotonic()
-            return True
+
+                win32_api.assign_pid_to_job(_get_win_job_handle(), proc.pid)
+
+                deadline = time.monotonic() + 30.0
+                ready = False
+                exited_early = False
+                while time.monotonic() < deadline:
+                    with self._state_lock:
+                        if my_gen != self._gen:
+                            self._terminate_proc(proc)
+                            self.last_error = "cancelled"
+                            return False
+                    if proc.poll() is not None:
+                        self.last_error = f"llama-server exited ({proc.returncode})"
+                        exited_early = True
+                        break
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as resp:
+                            if resp.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        time.sleep(0.12)
+
+                if ready:
+                    with self._state_lock:
+                        if my_gen != self._gen:
+                            self._terminate_proc(proc)
+                            self.last_error = "cancelled"
+                            return False
+                        self.proc = proc
+                        self.port = port
+                        self.last_used_ts = time.monotonic()
+                    with _ACTIVE_SERVERS_LOCK:
+                        _ACTIVE_SERVERS.add(self)
+                    return True
+
+                self._terminate_proc(proc)
+                if exited_early and launch_try < 2:
+                    time.sleep(0.05)
+                    continue
+                if not exited_early:
+                    self.last_error = "llama-server startup timeout"
+                return False
+            return False
 
     def unload(self) -> None:
         with self._state_lock:
@@ -668,6 +766,8 @@ class _LlamaServerProcess:
             proc = self.proc
             self.proc = None
             self.port = None
+        with _ACTIVE_SERVERS_LOCK:
+            _ACTIVE_SERVERS.discard(self)
         if proc is not None:
             self._terminate_proc(proc)
 
@@ -685,19 +785,17 @@ class _LlamaServerProcess:
                 pass
 
 
-class S1MiniNormalizer:
-    """GPU Stage 2a transcript normalizer backed by "S1-mini" by "Superwhisper"."""
+class _LlamaBackedEngine:
+    """Base lifecycle wrapper for llama-server backed models."""
 
-    ATTRIBUTION = S1_MINI_ATTRIBUTION
-
-    def __init__(
-        self,
-        repo_id: str = S1_MINI_REPO,
-        filename: str = S1_MINI_GGUF,
-    ) -> None:
+    def __init__(self, repo_id: str, filename: str, *, ctx_size: int = 2048) -> None:
         self.repo_id = repo_id
         self.filename = filename
-        self._server = _LlamaServerProcess(repo_id, filename, ctx_size=2048)
+        self._server = _LlamaServerProcess(repo_id, filename, ctx_size=ctx_size)
+
+    @property
+    def _port(self) -> int | None:
+        return self._server.current_port()
 
     @property
     def is_loaded(self) -> bool:
@@ -716,6 +814,19 @@ class S1MiniNormalizer:
 
     def unload(self) -> None:
         self._server.unload()
+
+
+class S1MiniNormalizer(_LlamaBackedEngine):
+    """GPU Stage 2a transcript normalizer backed by "S1-mini" by "Superwhisper"."""
+
+    ATTRIBUTION = S1_MINI_ATTRIBUTION
+
+    def __init__(
+        self,
+        repo_id: str = S1_MINI_REPO,
+        filename: str = S1_MINI_GGUF,
+    ) -> None:
+        super().__init__(repo_id, filename, ctx_size=2048)
 
     def normalize(
         self,
@@ -732,50 +843,58 @@ class S1MiniNormalizer:
         if not self.is_loaded and not self.load():
             raise RuntimeError(self.last_error or "S1-mini unavailable")
 
+        port = self._server.current_port()
+        if not port:
+            raise RuntimeError(self.last_error or "S1-mini port unavailable")
+
         notes: list[str] = []
         out_chunks: list[str] = []
-        port = self._server.port
-        for ch in chunks:
-            user_msg = f"[Styling: {styling}] [Structure: prose] [Context: general]\n{ch}"
-            prompt = (
-                f"<|im_start|>system\n{S1_SYSTEM_PROMPT}<|im_end|>\n"
-                f"<|im_start|>user\n{user_msg}<|im_end|>\n"
-                f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
-            )
-            in_words = max(1, len(ch.split()))
-            payload = {
-                "prompt": prompt,
-                "temperature": 0.0,
-                "n_predict": max(48, int(in_words * 1.4) + 12),
-                "stop": ["<|im_end|>", "<|endoftext|>"],
-                "cache_prompt": True,
-            }
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/completion",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                out = str(data.get("content", "")).strip()
-                out_words = len(out.split())
-                if not out or out_words > int(in_words * 1.25) + 3 or out_words < int(in_words * 0.45):
-                    notes.append("s1_guardrail_fallback")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+        try:
+            for ch in chunks:
+                user_msg = f"[Styling: {styling}] [Structure: prose] [Context: general]\n{ch}"
+                prompt = (
+                    f"<|im_start|>system\n{S1_SYSTEM_PROMPT}<|im_end|>\n"
+                    f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+                    f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                )
+                in_words = max(1, len(ch.split()))
+                payload = json.dumps(
+                    {
+                        "prompt": prompt,
+                        "temperature": 0.0,
+                        "n_predict": max(48, int(in_words * 1.4) + 12),
+                        "stop": ["<|im_end|>", "<|endoftext|>"],
+                        "cache_prompt": True,
+                    }
+                ).encode("utf-8")
+                try:
+                    conn.request("POST", "/completion", body=payload, headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    raw_body = resp.read()
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    data = json.loads(raw_body.decode("utf-8"))
+                    out = str(data.get("content", "")).strip()
+                    out_words = len(out.split())
+                    if not out or out_words > int(in_words * 1.25) + 3 or out_words < int(in_words * 0.45):
+                        notes.append("s1_guardrail_fallback")
+                        out_chunks.append(fallback_fn(ch) if fallback_fn else ch)
+                    else:
+                        out_chunks.append(out)
+                    self._server.touch()
+                except Exception as exc:
+                    _LOG.warning("S1-mini inference fallback on chunk: %s", exc)
+                    notes.append("s1_error_fallback")
                     out_chunks.append(fallback_fn(ch) if fallback_fn else ch)
-                else:
-                    out_chunks.append(out)
-                self._server.touch()
-            except Exception as exc:
-                _LOG.warning("S1-mini inference fallback on chunk: %s", exc)
-                notes.append("s1_error_fallback")
-                out_chunks.append(fallback_fn(ch) if fallback_fn else ch)
+                    conn.close()
+        finally:
+            conn.close()
 
         return " ".join(part for part in out_chunks if part).strip(), notes
 
 
-class ContextLookbackEngine:
+class ContextLookbackEngine(_LlamaBackedEngine):
     """Warm local GPU patch-only lookback engine backed by llama-server and Qwen2.5-14B."""
 
     def __init__(
@@ -783,31 +902,57 @@ class ContextLookbackEngine:
         repo_id: str = DEFAULT_LOOKBACK_REPO,
         filename: str = DEFAULT_LOOKBACK_GGUF,
     ) -> None:
-        self.repo_id = repo_id
-        self.filename = filename
-        self._server = _LlamaServerProcess(repo_id, filename, ctx_size=2048)
+        super().__init__(repo_id, filename, ctx_size=2048)
 
-    @property
-    def _port(self) -> int | None:
-        return self._server.port
+    def _refine_single(
+        self,
+        text: str,
+        *,
+        port: int,
+        prior_context: str = "",
+        vocabulary: list[str] | tuple[str, ...] | None = None,
+        timeout_s: float = 6.0,
+    ) -> tuple[str, list[tuple[str, str]], list[tuple[str, str, str]], bool]:
+        vocab_line = ""
+        if vocabulary:
+            cleaned_v = [str(v).strip() for v in vocabulary if str(v).strip()]
+            if cleaned_v:
+                vocab_line = f"Custom vocabulary: {', '.join(cleaned_v[:40])}\n"
 
-    @property
-    def is_loaded(self) -> bool:
-        return self._server.is_loaded
+        ctx_line = f"Prior context (read-only reference): {prior_context[-280:]}\n" if prior_context else ""
+        user_msg = f"{vocab_line}{ctx_line}Transcript:\n{text}"
 
-    @property
-    def last_error(self) -> str | None:
-        return self._server.last_error
-
-    @property
-    def last_used_ts(self) -> float:
-        return self._server.last_used_ts
-
-    def load(self, on_status: Callable[[str], None] | None = None) -> bool:
-        return self._server.load(on_status=on_status)
-
-    def unload(self) -> None:
-        self._server.unload()
+        payload = {
+            "messages": [
+                {"role": "system", "content": PATCH_SYSTEM_PROMPT},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.0,
+            "max_tokens": 280,
+            "cache_prompt": True,
+            "response_format": {"type": "json_object", "schema": _PATCH_SCHEMA},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            self._server.touch()
+            content = str(data["choices"][0]["message"]["content"])
+            parsed = json.loads(content)
+            raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
+            if not isinstance(raw_edits, list):
+                raw_edits = []
+            patched, applied, rejected = validate_and_apply_patches(text, raw_edits, vocabulary=vocabulary)
+            return patched, applied, rejected, True
+        except Exception as exc:
+            _LOG.warning("Context lookback inference failed: %s", exc)
+            return text, [], [], False
 
     def refine(
         self,
@@ -830,51 +975,8 @@ class ContextLookbackEngine:
                 used_llm=False,
             )
 
-        vocab_line = ""
-        if vocabulary:
-            cleaned_v = [str(v).strip() for v in vocabulary if str(v).strip()]
-            if cleaned_v:
-                vocab_line = f"Custom vocabulary: {', '.join(cleaned_v[:40])}\n"
-
-        ctx_line = f"Prior context (read-only reference): {prior_context[-280:]}\n" if prior_context else ""
-        user_msg = f"{vocab_line}{ctx_line}Transcript:\n{text}"
-
-        payload = {
-            "messages": [
-                {"role": "system", "content": PATCH_SYSTEM_PROMPT},
-                {"role": "user", "content": user_msg},
-            ],
-            "temperature": 0.0,
-            "max_tokens": 280,
-            "cache_prompt": True,
-            "response_format": {"type": "json_object", "schema": _PATCH_SCHEMA},
-        }
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{self._server.port}/v1/chat/completions",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            self._server.touch()
-            content = str(data["choices"][0]["message"]["content"])
-            parsed = json.loads(content)
-            raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
-            if not isinstance(raw_edits, list):
-                raw_edits = []
-            patched, applied, rejected = validate_and_apply_patches(text, raw_edits, vocabulary=vocabulary)
-            return LookbackResult(
-                text=patched,
-                applied_edits=applied,
-                rejected_edits=rejected,
-                elapsed_s=time.monotonic() - t0,
-                used_llm=True,
-            )
-        except Exception as exc:
-            _LOG.warning("Context lookback inference failed: %s", exc)
+        port = self._server.current_port()
+        if not port:
             return LookbackResult(
                 text=text,
                 applied_edits=[],
@@ -882,6 +984,50 @@ class ContextLookbackEngine:
                 elapsed_s=time.monotonic() - t0,
                 used_llm=False,
             )
+
+        words = text.split()
+        if len(words) <= 650:
+            patched, applied, rejected, used = self._refine_single(
+                text,
+                port=port,
+                prior_context=prior_context,
+                vocabulary=vocabulary,
+                timeout_s=timeout_s,
+            )
+            return LookbackResult(
+                text=patched,
+                applied_edits=applied,
+                rejected_edits=rejected,
+                elapsed_s=time.monotonic() - t0,
+                used_llm=used,
+            )
+
+        chunks = chunk_text_for_s1(text, target_words=500)
+        out_chunks: list[str] = []
+        all_applied: list[tuple[str, str]] = []
+        all_rejected: list[tuple[str, str, str]] = []
+        any_used = False
+        rolling_ctx = prior_context
+        for ch in chunks:
+            patched_ch, app_ch, rej_ch, used_ch = self._refine_single(
+                ch,
+                port=port,
+                prior_context=rolling_ctx,
+                vocabulary=vocabulary,
+                timeout_s=timeout_s,
+            )
+            out_chunks.append(patched_ch)
+            all_applied.extend(app_ch)
+            all_rejected.extend(rej_ch)
+            any_used = any_used or used_ch
+            rolling_ctx = patched_ch[-280:]
+        return LookbackResult(
+            text=" ".join(out_chunks),
+            applied_edits=all_applied,
+            rejected_edits=all_rejected,
+            elapsed_s=time.monotonic() - t0,
+            used_llm=any_used,
+        )
 
 
 class TwoStageCleanupPipeline:
@@ -902,7 +1048,15 @@ class TwoStageCleanupPipeline:
         self._s1_thread: threading.Thread | None = None
         self._patch_thread: threading.Thread | None = None
         self._hw_eligible: bool | None = None
-        self.last_used_ts = 0.0
+        self._last_used_ts = 0.0
+
+    @property
+    def last_used_ts(self) -> float:
+        return max(
+            self._last_used_ts,
+            float(getattr(self._s1, "last_used_ts", 0.0) or 0.0),
+            float(getattr(self._patcher, "last_used_ts", 0.0) or 0.0),
+        )
 
     @property
     def is_loaded(self) -> bool:
@@ -916,7 +1070,7 @@ class TwoStageCleanupPipeline:
             return False
         if sys.platform != "win32":
             exe = get_llm_bin_dir() / "llama-server"
-            self._hw_eligible = exe.is_file()
+            self._hw_eligible = exe.is_file() or bool(shutil.which("llama-server"))
             return self._hw_eligible
         self._hw_eligible = True
         return True
@@ -993,9 +1147,11 @@ class TwoStageCleanupPipeline:
             s1_thread = self._s1_thread
             patch_thread = self._patch_thread
 
+        s1_timed_out = False
         if not self._s1.is_loaded and s1_thread is not None and s1_thread.is_alive():
             s1_thread.join(timeout=5.0)
-        if not self._s1.is_loaded and gen == self._gen:
+            s1_timed_out = s1_thread.is_alive()
+        if not s1_timed_out and not self._s1.is_loaded and gen == self._gen:
             self._s1.load()
 
         notes: list[str] = []
@@ -1023,7 +1179,7 @@ class TwoStageCleanupPipeline:
 
         if self.is_short_fast_path(raw_text) and not self._patcher.is_loaded:
             notes.append("short_fast_path")
-            self.last_used_ts = time.monotonic()
+            self._last_used_ts = time.monotonic()
             return CleanResult(
                 text=stage2a_text,
                 guardrail_intervened=guardrail_hit,
@@ -1031,10 +1187,12 @@ class TwoStageCleanupPipeline:
                 elapsed_s=time.monotonic() - t0,
             )
 
+        patch_timed_out = False
         if not self._patcher.is_loaded:
             if patch_thread is not None and patch_thread.is_alive():
                 patch_thread.join(timeout=12.0)
-            if not self._patcher.is_loaded and gen == self._gen:
+                patch_timed_out = patch_thread.is_alive()
+            if not patch_timed_out and not self._patcher.is_loaded and gen == self._gen:
                 self._patcher.load()
 
         final_text = stage2a_text
@@ -1049,7 +1207,7 @@ class TwoStageCleanupPipeline:
         else:
             notes.append("patcher_unavailable")
 
-        self.last_used_ts = time.monotonic()
+        self._last_used_ts = time.monotonic()
         return CleanResult(
             text=final_text,
             guardrail_intervened=guardrail_hit,

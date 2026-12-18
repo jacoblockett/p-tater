@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import difflib
 import json
 import re
 import statistics
@@ -13,42 +12,12 @@ import urllib.request
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.lookback import (
     _PATCH_SCHEMA,
+    PATCH_SYSTEM_PROMPT,
+    S1_SYSTEM_PROMPT,
     ContextLookbackEngine,
-    _is_valid_surgical_edit,
-    _phonetic_skeleton,
+    chunk_text_for_s1,
+    validate_and_apply_patches,
 )
-
-S1_SYSTEM_PROMPT = (
-    "You are a text normalizer for speech-to-text transcripts. "
-    "The input begins with a control line specifying the styling, structure, and context settings; "
-    "clean the transcript to match those settings and output only the cleaned text."
-)
-
-PATCH_SYSTEM_PROMPT = (
-    "You are a precision speech-to-text context lookback patcher.\n"
-    "Given a cleaned transcript, emit ONLY a JSON object listing minimal search-and-replace edits for genuine transcription errors inferred from surrounding context.\n"
-    "Strict rules:\n"
-    "1. NEVER rewrite sentences, NEVER summarize, NEVER swap normal words with synonyms, NEVER change phrasing style, and NEVER censor or soften profanity.\n"
-    "2. Fix ONLY genuine context-provable errors:\n"
-    "   - Misheard or phonetic spellings of software, OS, library, or CLI names inferred from context (such as Cashy OS -> CachyOS near Arch Linux, pie side six -> PySide6 near Qt/Python, spacey -> spaCy near NLP, pie test -> pytest, git hub -> GitHub, cube control -> kubectl near Kubernetes, postgress -> Postgres, Quin 3 -> Qwen3, parakit -> Parakeet, faster whisper -> faster-whisper).\n"
-    "   - Context-wrong homophones or look-alike slips (such as viscous -> vicious near anger/viciousness, their/there/they're, your/you're, its/it's, to/too, then/than, affect/effect, accept/except, whether/weather, hear/here).\n"
-    "   - Spoken quotes ONLY when 'quote unquote' or 'quote-unquote' wraps a concept: replace BOTH 'quote-unquote' (or 'quote unquote') AND the 1 to 2 quoted words immediately after it with '\"<term>\"' (never emit bare '\"', never remove standalone quotation marks unless fixing a quoted literal 'Quote unquote,').\n"
-    "   - Spoken decimals, percentages, or currency amounts not yet formatted (such as 2 point 2 percent -> 2.2%, forty five dollars and fifty cents -> $45.50).\n"
-    "3. Keep 'find' as an EXACT verbatim substring of the input (1 to 8 words, exact casing and punctuation). Include both 'quote-unquote' and the term inside 'find' when quoting.\n"
-    "4. Examples:\n"
-    '   Input: "When people say, \\"Quote unquote, they don\'t mean put quotes around it.\\" Meanwhile in Arch, Cashy OS used viscous personality near viciousness for his quote-unquote temporary workaround."\n'
-    '   Output: {"edits": [{"find": "\\"Quote unquote, they don\'t mean put quotes around it.\\"", "replace": "quote unquote they don\'t mean put quotes around it."}, {"find": "Cashy OS", "replace": "CachyOS"}, {"find": "viscous personality", "replace": "vicious personality"}, {"find": "quote-unquote temporary workaround", "replace": "\\"temporary workaround\\""}]}\n'
-    '   Input: "This shit is fucking annoying because it cuts off every damn time."\n'
-    '   Output: {"edits": []}'
-)
-
-_NUMBER_WORDS = {
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
-    "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
-    "eighty", "ninety", "hundred", "thousand", "million", "point", "percent", "dollars",
-    "dollar", "cents", "cent", "and",
-}
 
 
 @dataclass(frozen=True)
@@ -311,35 +280,6 @@ CASES: list[CaseSpec] = [
 ]
 
 
-def _chunk_text_for_s1(text: str, target_words: int = 55) -> list[str]:
-    sentences = [s.strip() for s in re.split(r"(?<=[.?!])\s+", text.strip()) if s.strip()]
-    if not sentences:
-        return []
-    chunks: list[str] = []
-    cur: list[str] = []
-    cur_words = 0
-    for sent in sentences:
-        sw = len(sent.split())
-        if sw > target_words + 15:
-            if cur:
-                chunks.append(" ".join(cur))
-                cur, cur_words = [], 0
-            words = sent.split()
-            for i in range(0, len(words), target_words):
-                chunks.append(" ".join(words[i : i + target_words]))
-            continue
-        if cur and (cur_words + sw > target_words):
-            chunks.append(" ".join(cur))
-            cur = [sent]
-            cur_words = sw
-        else:
-            cur.append(sent)
-            cur_words += sw
-    if cur:
-        chunks.append(" ".join(cur))
-    return chunks
-
-
 def _query_s1_chunk(port: int, styling: str, chunk: str) -> tuple[str, float]:
     user_msg = f"[Styling: {styling}] [Structure: prose] [Context: general]\n{chunk}"
     prompt = (
@@ -373,7 +313,7 @@ def _query_s1_chunk(port: int, styling: str, chunk: str) -> tuple[str, float]:
 
 
 def run_s1_stage2a(port: int, text: str, styling: str = "semi-formal") -> tuple[str, float, float]:
-    chunks = _chunk_text_for_s1(text, target_words=55)
+    chunks = chunk_text_for_s1(text, target_words=55)
     t_total_start = time.monotonic()
     out_chunks: list[str] = []
     last_chunk_dt = 0.0
@@ -381,75 +321,6 @@ def run_s1_stage2a(port: int, text: str, styling: str = "semi-formal") -> tuple[
         cleaned_ch, last_chunk_dt = _query_s1_chunk(port, styling, ch)
         out_chunks.append(cleaned_ch)
     return " ".join(out_chunks), time.monotonic() - t_total_start, last_chunk_dt
-
-
-def _is_valid_benchmark_patch(find: str, replace: str) -> tuple[bool, str]:
-    # Never allow stripping legitimate existing double quotes unless fixing a literal "Quote unquote..."
-    if '"' in find and '"' not in replace:
-        if "quote" in find.lower():
-            return True, "ok_unquote_restore"
-        return False, "blocked_quote_strip"
-
-    ok, reason = _is_valid_surgical_edit(find, replace)
-    if ok:
-        return True, reason
-
-    # Spoken numbers/currency ("forty five dollars and fifty cents" -> "$45.50", "2 point 2 percent" -> "2.2%")
-    f_words = [re.sub(r"[^a-z0-9.]", "", w.lower()) for w in find.split()]
-    if any(w in _NUMBER_WORDS or w.isdigit() for w in f_words) and re.search(r"[\d$%]", replace):
-        if "$" in find or "dollar" in find.lower() or "percent" in find.lower() or "point" in find.lower():
-            return True, "ok_spoken_number"
-
-    # Contextual tech proper noun / CLI abbreviation (e.g., "cube control" -> "kubectl")
-    f_alpha = re.sub(r"[^a-z]", "", find.lower())
-    r_alpha = re.sub(r"[^a-z]", "", replace.lower())
-    is_tech_style = any(c.isupper() or c.isdigit() for c in replace) or replace in {"kubectl", "pytest", "spaCy"}
-    if is_tech_style and f_alpha and r_alpha:
-        ph_f = _phonetic_skeleton(f_alpha)
-        ph_r = _phonetic_skeleton(r_alpha)
-        if ph_f and ph_r and difflib.SequenceMatcher(None, ph_f, ph_r).ratio() >= 0.48:
-            return True, "ok_tech_term"
-
-    return False, reason
-
-
-def apply_benchmark_patches(text: str, raw_edits: list[dict]) -> tuple[str, list, list]:
-    if not text or not raw_edits:
-        return text, [], []
-    accepted: list[tuple[int, int, str, str]] = []
-    rejected: list[tuple[str, str, str]] = []
-    for item in raw_edits[:14]:
-        if not isinstance(item, dict):
-            continue
-        find = str(item.get("find") or "")
-        replace = str(item.get("replace") or "")
-        ok, reason = _is_valid_benchmark_patch(find, replace)
-        if not ok:
-            rejected.append((find, replace, reason))
-            continue
-        matches = [m for m in re.finditer(re.escape(find), text)]
-        if not matches:
-            rejected.append((find, replace, "match_count=0"))
-            continue
-        # If exact match occurs multiple times (like in repeated 300w test), replace all non-overlapping
-        for m in matches:
-            s, e = m.start(), m.end()
-            if any(not (e <= as_ or s >= ae) for as_, ae, _, _ in accepted):
-                continue
-            accepted.append((s, e, find, replace))
-    if not accepted:
-        return text, [], rejected
-    accepted.sort(key=lambda x: x[0])
-    out: list[str] = []
-    cur = 0
-    applied: list[tuple[str, str]] = []
-    for s, e, f, r in accepted:
-        out.append(text[cur:s])
-        out.append(r)
-        cur = e
-        applied.append((f, r))
-    out.append(text[cur:])
-    return "".join(out), applied, rejected
 
 
 def query_patcher(port: int, text: str) -> tuple[str, list, list, float]:
@@ -475,7 +346,9 @@ def query_patcher(port: int, text: str) -> tuple[str, list, list, float]:
     content = str(data["choices"][0]["message"]["content"])
     parsed = json.loads(content)
     raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
-    patched, applied, rejected = apply_benchmark_patches(text, raw_edits if isinstance(raw_edits, list) else [])
+    patched, applied, rejected = validate_and_apply_patches(
+        text, raw_edits if isinstance(raw_edits, list) else []
+    )
     return patched, applied, rejected, time.monotonic() - t0
 
 
@@ -525,7 +398,6 @@ def run_stage2b_over_inputs(
         by_cat: dict[str, list[bool]] = {}
         lats_2b: list[float] = []
         lats_total: list[float] = []
-        tail_50w = 0.0
         long_full = 0.0
         long_tail = 0.0
 
@@ -534,8 +406,6 @@ def run_stage2b_over_inputs(
             patched, applied, rejected, dt_2b = query_patcher(eng._port, s2a_text)
             lats_2b.append(dt_2b)
             lats_total.append(dt_2a_full + dt_2b)
-            if spec.case_id == "latency_50w" or spec.case_id == "ctx_vicious_viscous":
-                pass
             if len(spec.raw_text.split()) >= 150:
                 long_full = dt_2a_full + dt_2b
                 long_tail = dt_2a_tail + dt_2b

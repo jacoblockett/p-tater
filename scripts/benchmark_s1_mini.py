@@ -3,18 +3,11 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import statistics
 import time
 import urllib.request
 
-from ptater.lookback import ContextLookbackEngine
-
-S1_SYSTEM_PROMPT = (
-    "You are a text normalizer for speech-to-text transcripts. "
-    "The input begins with a control line specifying the styling, structure, and context settings; "
-    "clean the transcript to match those settings and output only the cleaned text."
-)
+from ptater.lookback import ContextLookbackEngine, S1_SYSTEM_PROMPT
 
 # (name, raw_input, must_contain_any, must_not_contain)
 CASES: list[tuple[str, str, list[str], list[str]]] = [

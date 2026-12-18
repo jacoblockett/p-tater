@@ -292,31 +292,147 @@ def test_two_stage_pipeline_fast_path_guardrails_and_s1_bloat_fallback() -> None
 
 
 def test_s1_mini_anti_bloat_fallback_and_cancel_unload() -> None:
+    import json
+    from ptater.lookback import ContextLookbackEngine, ensure_local_llama_server
+
     norm = S1MiniNormalizer()
     norm._server.port = 1
-    # Force is_loaded to return True for mocked completion call
+    conn_inits = {"count": 0}
+    req_calls = {"count": 0}
+
     with patch.object(type(norm._server), "is_loaded", new=True):
         fake_resp = b'{"content": "' + b" ".join([b"loop"] * 80) + b'"}'
 
         class _FakeHTTPResp:
-            def __enter__(self):
-                return self
+            status = 200
 
-            def __exit__(self, *a):
-                return False
+            def __init__(self, body: bytes) -> None:
+                self._body = body
 
             def read(self):
-                return fake_resp
+                return self._body
 
-        with patch("urllib.request.urlopen", return_value=_FakeHTTPResp()):
+        class _FakeHTTPConn:
+            def __init__(self, *_a, **_kw) -> None:
+                conn_inits["count"] += 1
+
+            def request(self, *_a, **_kw) -> None:
+                req_calls["count"] += 1
+
+            def getresponse(self):
+                return _FakeHTTPResp(fake_resp)
+
+            def close(self) -> None:
+                pass
+
+        multi_chunk = ". ".join([f"Keep sentence {i} with several plain words intact" for i in range(18)]) + "."
+        with patch("http.client.HTTPConnection", _FakeHTTPConn):
             out, notes = norm.normalize(
-                "Keep this short sentence clean.",
+                multi_chunk,
                 fallback_fn=lambda s: "SPACY:" + s,
             )
-        assert out == "SPACY:Keep this short sentence clean."
+        assert out.startswith("SPACY:")
+        assert conn_inits["count"] == 1
+        assert req_calls["count"] >= 2
         assert "s1_guardrail_fallback" in notes
 
     # Generation counter increments safely on unload
     before = norm._server._gen
     norm.unload()
     assert norm._server._gen == before + 1
+
+    # TwoStageCleanupPipeline.last_used_ts reflects warm-loaded child engines even without clean_final
+    class _StubChild:
+        def __init__(self, ts: float) -> None:
+            self.is_loaded = True
+            self.last_used_ts = ts
+
+        def unload(self) -> None:
+            self.is_loaded = False
+
+    pipe_ts = TwoStageCleanupPipeline(PurposeBuiltCleaner(), s1=_StubChild(42.5), patcher=_StubChild(99.0))
+    assert pipe_ts.last_used_ts == 99.0
+
+    # Guardrail rejects Title Case synonym swaps and ambiguous multi-occurrence single-word edits
+    patched_title, _, rej_title = validate_and_apply_patches(
+        "Hello world.", [{"find": "Hello", "replace": "Greetings"}]
+    )
+    assert patched_title == "Hello world."
+    assert any("blocked_non_phonetic" in r[2] for r in rej_title)
+
+    patched_multi, _, rej_multi = validate_and_apply_patches(
+        "I went too fast and pushed it too main.", [{"find": "too", "replace": "to"}]
+    )
+    assert patched_multi == "I went too fast and pushed it too main."
+    assert any(r[2] == "ambiguous_multi_match" for r in rej_multi)
+
+    # ContextLookbackEngine chunks >650 word inputs without overflowing ctx_size
+    eng = ContextLookbackEngine()
+    eng._server.port = 1
+    chunk_calls: list[int] = []
+    long_input = " ".join([f"Word{i}." for i in range(720)])
+    with patch.object(type(eng._server), "is_loaded", new=True):
+        def fake_refine_single(text, **_kw):
+            chunk_calls.append(len(text.split()))
+            return text, [], [], True
+
+        with patch.object(eng, "_refine_single", side_effect=fake_refine_single):
+            res = eng.refine(long_input)
+    assert res.used_llm is True
+    assert len(chunk_calls) >= 2
+
+    # Concurrent ensure_local_llama_server calls are serialized and do not mix cudart across releases
+    import io
+    import sys
+    import tempfile
+    import zipfile
+    from pathlib import Path
+
+    if sys.platform == "win32":
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td) / "bin"
+            bin_dir.mkdir()
+            z_main = io.BytesIO()
+            with zipfile.ZipFile(z_main, "w") as zf:
+                zf.writestr("llama-server.exe", b"exe")
+            releases_json = json.dumps(
+                [
+                    {"assets": [{"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example.invalid/old-cudart.zip"}]},
+                    {"assets": [{"name": "llama-b1-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example.invalid/main.zip"}]},
+                ]
+            ).encode("utf-8")
+
+            class _FakeUrlResp:
+                def __init__(self, data: bytes) -> None:
+                    self._data = data
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self, *_a):
+                    d, self._data = self._data, b""
+                    return d
+
+            dl_urls: list[str] = []
+
+            def fake_stream(url: str, dest: Path, expected_sha256=None):
+                del expected_sha256
+                dl_urls.append(url)
+                dest.write_bytes(z_main.getvalue())
+
+            with (
+                patch("ptater.lookback.get_llm_bin_dir", return_value=bin_dir),
+                patch("urllib.request.urlopen", return_value=_FakeUrlResp(releases_json)),
+                patch("ptater.lookback._stream_download", side_effect=fake_stream),
+            ):
+                results: list[Path | None] = []
+                threads = [threading.Thread(target=lambda: results.append(ensure_local_llama_server())) for _ in range(3)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=2.0)
+            assert all(r == bin_dir / "llama-server.exe" for r in results)
+            assert dl_urls == ["https://example.invalid/main.zip"]
