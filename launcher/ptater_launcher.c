@@ -8,12 +8,13 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
+#include <string.h>
 #include <wchar.h>
 
 #ifdef PTATER_CONSOLE
-static const wchar_t *kPythonExe = L"C:\\Users\\jacob\\.conda\\envs\\p-tater\\python.exe";
+static const wchar_t *kPyTargetName = L"python.exe";
 #else
-static const wchar_t *kPythonExe = L"C:\\Users\\jacob\\.conda\\envs\\p-tater\\pythonw.exe";
+static const wchar_t *kPyTargetName = L"pythonw.exe";
 #endif
 static const wchar_t *kMutexName = L"Local\\PTaterDictationSingleInstance";
 
@@ -29,6 +30,160 @@ static void get_exe_dir(wchar_t *out, DWORD cap) {
             break;
         }
     }
+}
+
+static int file_exists_w(const wchar_t *path) {
+    if (!path || !path[0]) {
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static void adjust_python_variant(wchar_t *path, DWORD cap) {
+    size_t len = wcslen(path);
+#ifdef PTATER_CONSOLE
+    const wchar_t *from_suffix = L"pythonw.exe";
+    const wchar_t *to_suffix = L"python.exe";
+#else
+    const wchar_t *from_suffix = L"python.exe";
+    const wchar_t *to_suffix = L"pythonw.exe";
+#endif
+    size_t from_len = wcslen(from_suffix);
+    if (len > from_len && _wcsicmp(path + (len - from_len), from_suffix) == 0) {
+        wchar_t candidate[2048];
+        wcscpy_s(candidate, 2048, path);
+        wcscpy_s(candidate + (len - from_len), 2048 - (len - from_len), to_suffix);
+        if (file_exists_w(candidate)) {
+            wcscpy_s(path, cap, candidate);
+        }
+    }
+}
+
+static int try_candidate_path(const wchar_t *raw_path, wchar_t *out, DWORD cap) {
+    if (!raw_path || !raw_path[0]) {
+        return 0;
+    }
+    wchar_t candidate[2048];
+    wcscpy_s(candidate, 2048, raw_path);
+    adjust_python_variant(candidate, 2048);
+    if (file_exists_w(candidate)) {
+        wcscpy_s(out, cap, candidate);
+        return 1;
+    }
+    return 0;
+}
+
+static int read_python_path_file(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
+    wchar_t cfg_path[2048];
+    swprintf_s(cfg_path, 2048, L"%ls\\python_path.txt", exe_dir);
+    HANDLE fh = CreateFileW(cfg_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    char buf[2048];
+    DWORD read_bytes = 0;
+    BOOL ok = ReadFile(fh, buf, sizeof(buf) - 1, &read_bytes, NULL);
+    CloseHandle(fh);
+    if (!ok || read_bytes == 0) {
+        return 0;
+    }
+    buf[read_bytes] = '\0';
+
+    char *start = buf;
+    if ((unsigned char)start[0] == 0xEF && (unsigned char)start[1] == 0xBB && (unsigned char)start[2] == 0xBF) {
+        start += 3;
+    }
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') {
+        ++start;
+    }
+    char *end = start;
+    while (*end && *end != '\r' && *end != '\n') {
+        ++end;
+    }
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '"')) {
+        --end;
+    }
+    if (*start == '"') {
+        ++start;
+    }
+    *end = '\0';
+    if (!*start) {
+        return 0;
+    }
+
+    wchar_t wpath[2048];
+    int conv = MultiByteToWideChar(CP_UTF8, 0, start, -1, wpath, 2048);
+    if (conv <= 0) {
+        return 0;
+    }
+    return try_candidate_path(wpath, out, cap);
+}
+
+static int resolve_python_exe(const wchar_t *exe_dir, wchar_t *out, DWORD cap) {
+    wchar_t probe[2048];
+
+    // 1. Explicit environment override
+    DWORD env_len = GetEnvironmentVariableW(L"PTATER_PYTHON", probe, 2048);
+    if (env_len > 0 && env_len < 2048 && try_candidate_path(probe, out, cap)) {
+        return 1;
+    }
+
+    // 2. Installed python_path.txt next to P-Tater.exe
+    if (read_python_path_file(exe_dir, out, cap)) {
+        return 1;
+    }
+
+    // 3. Local .venv or venv next to P-Tater.exe
+    const wchar_t *venv_dirs[] = {L".venv", L"venv"};
+    for (int i = 0; i < 2; ++i) {
+        swprintf_s(probe, 2048, L"%ls\\%ls\\Scripts\\%ls", exe_dir, venv_dirs[i], kPyTargetName);
+        if (try_candidate_path(probe, out, cap)) {
+            return 1;
+        }
+        swprintf_s(probe, 2048, L"%ls\\%ls\\Scripts\\python.exe", exe_dir, venv_dirs[i]);
+        if (try_candidate_path(probe, out, cap)) {
+            return 1;
+        }
+    }
+
+    // 4. Active CONDA_PREFIX or standard p-tater Conda locations
+    env_len = GetEnvironmentVariableW(L"CONDA_PREFIX", probe, 1900);
+    if (env_len > 0 && env_len < 1900) {
+        wchar_t conda_py[2048];
+        swprintf_s(conda_py, 2048, L"%ls\\%ls", probe, kPyTargetName);
+        if (try_candidate_path(conda_py, out, cap)) {
+            return 1;
+        }
+    }
+
+    wchar_t user_profile[1024];
+    DWORD up_len = GetEnvironmentVariableW(L"USERPROFILE", user_profile, 1024);
+    if (up_len > 0 && up_len < 1024) {
+        const wchar_t *conda_subpaths[] = {
+            L".conda\\envs\\p-tater",
+            L"miniconda3\\envs\\p-tater",
+            L"anaconda3\\envs\\p-tater",
+        };
+        for (int i = 0; i < 3; ++i) {
+            swprintf_s(probe, 2048, L"%ls\\%ls\\%ls", user_profile, conda_subpaths[i], kPyTargetName);
+            if (try_candidate_path(probe, out, cap)) {
+                return 1;
+            }
+        }
+    }
+
+    // 5. System PATH lookup
+    if (SearchPathW(NULL, kPyTargetName, NULL, cap, out, NULL) > 0) {
+        return 1;
+    }
+    if (SearchPathW(NULL, L"python.exe", NULL, cap, out, NULL) > 0) {
+        adjust_python_variant(out, cap);
+        return 1;
+    }
+
+    return 0;
 }
 
 static void build_quoted_args(wchar_t *dst, size_t cap, int argc, wchar_t **argv) {
@@ -63,14 +218,27 @@ static int run_launcher(int argc, wchar_t **argv) {
     }
 #endif
 
-    wchar_t exe_dir[MAX_PATH];
-    get_exe_dir(exe_dir, MAX_PATH);
+    wchar_t exe_dir[1024];
+    get_exe_dir(exe_dir, 1024);
     SetCurrentDirectoryW(exe_dir);
+
+    wchar_t py_exe[2048];
+    if (!resolve_python_exe(exe_dir, py_exe, 2048)) {
+#ifdef PTATER_CONSOLE
+        fwprintf(stderr, L"Python environment for P-Tater was not found.\nRun install.bat or scripts\\install_windows.ps1 to set up P-Tater.\n");
+#else
+        MessageBoxW(
+            NULL,
+            L"Could not locate a Python environment for P-Tater.\n\nRun install.bat (or scripts\\install_windows.ps1) to set up P-Tater, or create python_path.txt next to P-Tater.exe.",
+            L"P-Tater Launch Error",
+            MB_OK | MB_ICONERROR
+        );
+#endif
+        return 1;
+    }
 
     wchar_t extra_args[4096];
     build_quoted_args(extra_args, 4096, argc, argv);
-
-    const wchar_t *py_exe = kPythonExe;
 
     wchar_t cmdline[8192];
     swprintf_s(cmdline, 8192, L"\"%ls\" -m ptater%ls", py_exe, extra_args);
@@ -99,8 +267,8 @@ static int run_launcher(int argc, wchar_t **argv) {
 #ifdef PTATER_CONSOLE
         fwprintf(stderr, L"Failed to start P-Tater (%lu). Python: %ls\n", err, py_exe);
 #else
-        wchar_t msg[512];
-        swprintf_s(msg, 512, L"Failed to start P-Tater (error %lu).\nExpected Python at:\n%ls", err, py_exe);
+        wchar_t msg[2560];
+        swprintf_s(msg, 2560, L"Failed to start P-Tater (error %lu).\nResolved Python:\n%ls", err, py_exe);
         MessageBoxW(NULL, msg, L"P-Tater Launch Error", MB_OK | MB_ICONERROR);
 #endif
         return 1;
