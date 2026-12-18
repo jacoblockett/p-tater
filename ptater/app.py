@@ -63,12 +63,12 @@ def _make_tray_icon(base_png: Path, badge_color: str | None = None) -> QIcon:
         )
     else:
         pix = QPixmap(64, 64)
-        pix.fill(QColor("#000000"))
+        pix.fill(QColor("#0A0A0A"))
 
     if badge_color:
         painter = QPainter(pix)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setBrush(QColor("#000000"))
+        painter.setBrush(QColor("#0A0A0A"))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawEllipse(40, 40, 22, 22)
         painter.setBrush(QColor(badge_color))
@@ -83,6 +83,7 @@ class PTaterApp(QObject):
 
     _sig_hotkey = Signal()
     _sig_audio_level = Signal(float, float)
+    _sig_audio_spectrum = Signal(object)
     _sig_partial_text = Signal(str, str)
     _sig_models_ready = Signal()
     _sig_finalize_done = Signal(str, str, float, str, str)
@@ -136,6 +137,7 @@ class PTaterApp(QObject):
     def _wire_signals(self) -> None:
         self._sig_hotkey.connect(self._on_hotkey_triggered)
         self._sig_audio_level.connect(self._overlay.update_live_audio)
+        self._sig_audio_spectrum.connect(self._overlay.update_live_spectrum)
         self._sig_partial_text.connect(self._overlay.update_live_transcript)
         self._sig_models_ready.connect(self._on_models_ready)
         self._sig_finalize_done.connect(self._on_finalize_done)
@@ -263,6 +265,7 @@ class PTaterApp(QObject):
             self._recorder = AudioRecorder(
                 device=self._config.input_device,
                 on_level=self._sig_audio_level.emit,
+                on_spectrum=self._sig_audio_spectrum.emit,
             )
             self._session = StreamingSession(
                 recorder=self._recorder,

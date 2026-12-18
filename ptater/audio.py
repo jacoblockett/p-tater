@@ -14,6 +14,33 @@ CHANNELS = 1
 BLOCK_SIZE = 512
 
 
+def extract_voice_bands(
+    mono: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    num_bands: int = 32,
+) -> list[float]:
+    """Compute num_bands log-spaced voice-frequency (85-4200 Hz) FFT magnitudes."""
+    if mono.size < 16 or num_bands <= 0:
+        return [0.0] * max(0, num_bands)
+
+    win = np.hanning(mono.size).astype(np.float32)
+    mag = np.abs(np.fft.rfft(mono * win)) / float(mono.size)
+    freqs = np.fft.rfftfreq(mono.size, d=1.0 / float(sample_rate))
+    hi_limit = min(4200.0, float(sample_rate) * 0.48)
+    edges = np.geomspace(85.0, max(90.0, hi_limit), num_bands + 1)
+
+    bands: list[float] = []
+    for i in range(num_bands):
+        mask = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        if np.any(mask):
+            bands.append(float(np.max(mag[mask])))
+        else:
+            center = 0.5 * (edges[i] + edges[i + 1])
+            nearest = int(np.argmin(np.abs(freqs - center)))
+            bands.append(float(mag[nearest]))
+    return bands
+
+
 def list_input_devices() -> list[tuple[int, str]]:
     """Return available audio input devices as (device_index, display_name)."""
     devices: list[tuple[int, str]] = []
@@ -34,9 +61,11 @@ class AudioRecorder:
         self,
         device: int | str | None = None,
         on_level: Callable[[float, float], None] | None = None,
+        on_spectrum: Callable[[list[float]], None] | None = None,
     ) -> None:
         self._device = device
         self._on_level = on_level
+        self._on_spectrum = on_spectrum
         self._lock = threading.Lock()
         self._frames: list[np.ndarray] = []
         self._total_samples = 0
@@ -86,6 +115,12 @@ class AudioRecorder:
             if self._on_level is not None:
                 try:
                     self._on_level(rms, self.elapsed_seconds)
+                except Exception:
+                    pass
+            if self._on_spectrum is not None:
+                try:
+                    bands = extract_voice_bands(mono, SAMPLE_RATE, 32)
+                    self._on_spectrum(bands)
                 except Exception:
                     pass
 
