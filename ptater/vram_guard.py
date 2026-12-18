@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import threading
 from typing import Callable
 
-_LOG = logging.getLogger("ptater")
+from ptater.win32_api import is_fullscreen_d3d_active
 
-QUNS_RUNNING_D3D_FULL_SCREEN = 3
+_LOG = logging.getLogger("ptater")
 
 _NVML_LOCK = threading.Lock()
 _NVML_LIB: ctypes.CDLL | None = None
@@ -51,20 +52,30 @@ def _load_nvml() -> ctypes.CDLL | None:
     return _NVML_LIB
 
 
+def _gpu_index_from_env() -> int:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if raw:
+        first = raw.split(",", 1)[0].strip()
+        if first.isdigit():
+            return int(first)
+    return 0
+
+
 def query_nvidia_vram_mb() -> tuple[float, float, float] | None:
-    """Return (total_mb, used_mb, free_mb) for GPU 0 via NVML, or None if unavailable."""
+    """Return (total_mb, used_mb, free_mb) for the active NVIDIA GPU via NVML, or None if unavailable."""
     global _NVML_INITIALIZED
+    gpu_idx = _gpu_index_from_env()
     with _NVML_LOCK:
         lib = _load_nvml()
         if lib is None:
             return None
         handle = ctypes.c_void_p()
-        rc = lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
+        rc = lib.nvmlDeviceGetHandleByIndex_v2(gpu_idx, ctypes.byref(handle))
         if rc == 1:  # NVML_ERROR_UNINITIALIZED
             _NVML_INITIALIZED = False
             if lib.nvmlInit_v2() == 0:
                 _NVML_INITIALIZED = True
-                rc = lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
+                rc = lib.nvmlDeviceGetHandleByIndex_v2(gpu_idx, ctypes.byref(handle))
         if rc != 0 or not handle.value:
             return None
         mem = _NvmlMemory()
@@ -82,17 +93,7 @@ def has_sufficient_gpu_vram(min_total_mb: float = 15500.0) -> bool:
 
 def is_fullscreen_gpu_app_active() -> bool:
     """Return True on Windows when an exclusive fullscreen D3D/GPU app is running."""
-    if sys.platform != "win32":
-        return False
-    try:
-        shell32 = ctypes.windll.shell32
-        shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
-        shell32.SHQueryUserNotificationState.restype = ctypes.c_long
-        state = ctypes.c_int(0)
-        hr = shell32.SHQueryUserNotificationState(ctypes.byref(state))
-        return hr == 0 and state.value == QUNS_RUNNING_D3D_FULL_SCREEN
-    except Exception:
-        return False
+    return is_fullscreen_d3d_active()
 
 
 class VramPressureMonitor:
@@ -122,6 +123,7 @@ class VramPressureMonitor:
         self._state_lock = threading.Lock()
         self._baseline_used_mb: float | None = None
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
 
     def mark_models_loaded(self) -> None:
@@ -133,6 +135,7 @@ class VramPressureMonitor:
             info = None
         with self._state_lock:
             self._baseline_used_mb = info[1] if info is not None else None
+        self._wake_event.set()
 
     def mark_models_unloaded(self) -> None:
         """Reset recorded post-load VRAM baseline."""
@@ -192,6 +195,7 @@ class VramPressureMonitor:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop_event.clear()
+            self._wake_event.set()
             self._thread = threading.Thread(
                 target=self._run_loop, name="PTaterVramGuard", daemon=True
             )
@@ -199,6 +203,7 @@ class VramPressureMonitor:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         with self._state_lock:
             thread = self._thread
             self._thread = None
@@ -207,11 +212,17 @@ class VramPressureMonitor:
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
-            remaining = self._poll_interval_s
-            while remaining > 0.0 and not self._stop_event.is_set():
-                step = min(0.25, remaining)
-                self._stop_event.wait(step)
-                remaining -= step
+            self._wake_event.clear()
             if self._stop_event.is_set():
+                break
+            loaded = False
+            try:
+                loaded = bool(self._is_loaded_fn())
+            except Exception:
+                loaded = False
+            if not loaded:
+                self._wake_event.wait()
+                continue
+            if self._stop_event.wait(self._poll_interval_s):
                 break
             self.check_once()

@@ -67,6 +67,36 @@ def test_vram_pressure_monitor_triggers_only_when_loaded_and_idle() -> None:
     assert events[-1] == "external_vram_spike"
 
 
+def test_vram_monitor_sleeps_with_zero_polling_until_loaded() -> None:
+    calls = {"vram": 0}
+    state = {"loaded": False, "idle": True}
+
+    def count_vram():
+        calls["vram"] += 1
+        return (24576.0, 8000.0, 16576.0)
+
+    mon = VramPressureMonitor(
+        is_loaded_fn=lambda: state["loaded"],
+        is_idle_fn=lambda: state["idle"],
+        on_pressure_unload=lambda _r: None,
+        vram_query_fn=count_vram,
+        fullscreen_check_fn=lambda: False,
+        poll_interval_s=0.2,
+    )
+    mon.start()
+    try:
+        time.sleep(0.35)
+        assert calls["vram"] == 0
+        state["loaded"] = True
+        mon.mark_models_loaded()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and calls["vram"] < 2:
+            time.sleep(0.03)
+        assert calls["vram"] >= 2
+    finally:
+        mon.stop()
+
+
 class _FakeLazyRecorder:
     def __init__(self) -> None:
         self._buf = np.zeros(0, dtype=np.float32)
