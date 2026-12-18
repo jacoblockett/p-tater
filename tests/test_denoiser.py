@@ -54,7 +54,7 @@ def test_deepfilternet_attenuates_fan_hum_across_levels():
 
 def test_noise_suppression_config_roundtrip_and_settings_ui(tmp_path):
     from PySide6.QtWidgets import QApplication
-    from ptater.ui.settings_dialog import SettingsDialog
+    from ptater.ui.settings_dialog import SettingsDialog, _StepperControl, _ToggleSwitch
 
     cfg_path = tmp_path / "config.json"
     cfg = AppConfig(noise_suppression="high")
@@ -69,11 +69,17 @@ def test_noise_suppression_config_roundtrip_and_settings_ui(tmp_path):
     del app
     dlg = SettingsDialog(reloaded, tmp_path)
     try:
+        assert isinstance(dlg._cleanup_enabled, _ToggleSwitch)
+        assert isinstance(dlg._double_tap_ms, _StepperControl)
         assert dlg._noise_combo.currentData() == "high"
         idx_low = dlg._noise_combo.findData("low")
         assert idx_low >= 0
         dlg._noise_combo.setCurrentIndex(idx_low)
+        dlg._cleanup_enabled.setChecked(False)
+        dlg._double_tap_ms.setValue(420)
         dlg._on_save()
         assert reloaded.noise_suppression == "low"
+        assert reloaded.cleanup_enabled is False
+        assert reloaded.double_tap_ms == 420
     finally:
         dlg.close()

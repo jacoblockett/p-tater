@@ -143,8 +143,8 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
         assert not hasattr(ov._stream, "_expand_btn")
         assert ov._orb._stop_btn.toolTip() == ""
         assert ov._orb._cancel_btn.toolTip() == ""
-        assert ov._orb._stop_btn.tooltip_text == "Stop Recording"
-        assert ov._orb._cancel_btn.tooltip_text == "Cancel Recording"
+        assert ov._orb._stop_btn.tooltip_text == "Stop"
+        assert ov._orb._cancel_btn.tooltip_text == "Cancel"
 
         ov._orb._position_satellites(1.0)
         cancel_cy = ov._orb._cancel_btn.y() + ov._orb._cancel_btn.height() // 2
@@ -154,12 +154,12 @@ def test_satellite_positions_exact_40px_parity_and_embedded_ui_tooltip():
 
         ov._orb._stop_btn.hover_changed.emit(True)
         app.processEvents()
-        assert ov._orb._tip_text == "Stop Recording"
+        assert ov._orb._tip_text == "Stop"
         assert ov._orb._tip_target is True
 
         ov._orb._cancel_btn.hover_changed.emit(True)
         app.processEvents()
-        assert ov._orb._tip_text == "Cancel Recording"
+        assert ov._orb._tip_text == "Cancel"
 
         ov._orb._cancel_btn.hover_changed.emit(False)
         app.processEvents()
