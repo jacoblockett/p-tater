@@ -1,0 +1,28 @@
+P-Tater Third-Party Notices and Model Attributions
+==================================================
+
+1. "S1-mini" by "Superwhisper"
+   Model: superwhisper/s1-mini-GGUF (s1-mini-q4_k_m.gguf)
+   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+   Notice: Includes quantized weights for "S1-mini" by "Superwhisper" for local
+   transcript formatting and disfluency cleanup.
+
+2. Qwen2.5-14B-Instruct
+   Source: Qwen/Qwen2.5-14B-Instruct via bartowski/Qwen2.5-14B-Instruct-GGUF
+   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+3. NVIDIA Parakeet TDT 0.6B v2
+   Model: nvidia/parakeet-tdt-0.6b-v2 via istupakov/parakeet-tdt-0.6b-v2-onnx
+   License: CC-BY-4.0 (https://creativecommons.org/licenses/by/4.0/)
+
+4. faster-whisper / OpenAI Whisper
+   Source: SYSTRAN/faster-whisper
+   License: MIT License
+
+5. DeepFilterNet3
+   Source: Rikorose/DeepFilterNet
+   License: Apache License 2.0 / MIT License
+
+6. llama.cpp
+   Source: ggml-org/llama.cpp
+   License: MIT License

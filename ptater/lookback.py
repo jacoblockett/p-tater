@@ -1,4 +1,4 @@
-"""Fast GPU-backed patch-only context lookback via official llama-server with GBNF JSON constraints."""
+"""Fast GPU-backed two-stage cleanup ("S1-mini" by "Superwhisper" + Qwen2.5-14B surgical patcher)."""
 
 from __future__ import annotations
 
@@ -16,11 +16,45 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
-import urllib.error
 import urllib.request
 import zipfile
 
+from ptater.cleaner import CleanResult, PurposeBuiltCleaner
 from ptater.config import get_app_data_dir
+from ptater.vram_guard import has_sufficient_gpu_vram
+
+_LOG = logging.getLogger("ptater")
+
+S1_MINI_REPO = "superwhisper/s1-mini-GGUF"
+S1_MINI_GGUF = "s1-mini-q4_k_m.gguf"
+S1_MINI_ATTRIBUTION = '"S1-mini" by "Superwhisper"'
+
+DEFAULT_LOOKBACK_REPO = "bartowski/Qwen2.5-14B-Instruct-GGUF"
+DEFAULT_LOOKBACK_GGUF = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+
+S1_SYSTEM_PROMPT = (
+    "You are a text normalizer for speech-to-text transcripts. "
+    "The input begins with a control line specifying the styling, structure, and context settings; "
+    "clean the transcript to match those settings and output only the cleaned text."
+)
+
+PATCH_SYSTEM_PROMPT = (
+    "You are a precision speech-to-text context lookback patcher.\n"
+    "Given a cleaned transcript, emit ONLY a JSON object listing minimal search-and-replace edits for genuine transcription errors inferred from surrounding context.\n"
+    "Strict rules:\n"
+    "1. NEVER rewrite sentences, NEVER summarize, NEVER swap normal words with synonyms, NEVER change phrasing style, and NEVER censor or soften profanity.\n"
+    "2. Fix ONLY genuine context-provable errors:\n"
+    "   - Misheard or phonetic spellings of software, OS, library, or CLI names inferred from context (such as Cashy OS -> CachyOS near Arch Linux, pie side six -> PySide6 near Qt/Python, spacey -> spaCy near NLP, pie test -> pytest, git hub -> GitHub, cube control -> kubectl near Kubernetes, postgress -> Postgres, Quin 3 -> Qwen3, parakit -> Parakeet, faster whisper -> faster-whisper).\n"
+    "   - Context-wrong homophones or look-alike slips (such as viscous -> vicious near anger/viciousness, their/there/they're, your/you're, its/it's, to/too, then/than, affect/effect, accept/except, whether/weather, hear/here).\n"
+    "   - Spoken quotes ONLY when 'quote unquote' or 'quote-unquote' wraps a concept: replace BOTH 'quote-unquote' (or 'quote unquote') AND the 1 to 2 quoted words immediately after it with '\"<term>\"' (never emit bare '\"', never remove standalone quotation marks unless fixing a quoted literal 'Quote unquote,').\n"
+    "   - Spoken decimals, percentages, or currency amounts not yet formatted (such as 2 point 2 percent -> 2.2%, forty five dollars and fifty cents -> $45.50).\n"
+    "3. Keep 'find' as an EXACT verbatim substring of the input (1 to 8 words, exact casing and punctuation). Include both 'quote-unquote' and the term inside 'find' when quoting.\n"
+    "4. Examples:\n"
+    '   Input: "When people say, \\"Quote unquote, they don\'t mean put quotes around it.\\" Meanwhile in Arch, Cashy OS used viscous personality near viciousness for his quote-unquote temporary workaround."\n'
+    '   Output: {"edits": [{"find": "\\"Quote unquote, they don\'t mean put quotes around it.\\"", "replace": "quote unquote they don\'t mean put quotes around it."}, {"find": "Cashy OS", "replace": "CachyOS"}, {"find": "viscous personality", "replace": "vicious personality"}, {"find": "quote-unquote temporary workaround", "replace": "\\"temporary workaround\\""}]}\n'
+    '   Input: "This shit is fucking annoying because it cuts off every damn time."\n'
+    '   Output: {"edits": []}'
+)
 
 _DIGIT_WORD_MAP: dict[str, str] = {
     "zero": "0",
@@ -34,6 +68,21 @@ _DIGIT_WORD_MAP: dict[str, str] = {
     "eight": "8",
     "nine": "9",
 }
+
+_NUMBER_WORDS: frozenset[str] = frozenset(
+    {
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+        "eighty", "ninety", "hundred", "thousand", "million", "point", "percent", "dollars",
+        "dollar", "cents", "cent", "and",
+    }
+)
+
+_FAST_PATH_CUE_RE = re.compile(
+    r"\b(?:quote|wait|actually|scratch|never\s+mind|sorry|make\s+that|no)\b",
+    re.IGNORECASE,
+)
 
 
 def _phonetic_skeleton(compact: str) -> str:
@@ -66,10 +115,6 @@ def _phonetic_skeleton(compact: str) -> str:
     tail = re.sub(r"[aeiouh]+", "", s[1:])
     return re.sub(r"(.)\1+", r"\1", head + tail)
 
-_LOG = logging.getLogger("ptater")
-
-DEFAULT_LOOKBACK_REPO = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
-DEFAULT_LOOKBACK_GGUF = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 
 _PATCH_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -131,26 +176,7 @@ _HOMOPHONE_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"write", "right"}),
 )
 
-_LLAMA_WIN_NEEDED_EXTS = (".exe", ".dll")
 _LLAMA_KEEP_EXES = {"llama-server.exe", "llama-server"}
-
-_SYSTEM_PROMPT = (
-    "You are a precision speech-to-text lookback patcher.\n"
-    "Given Custom vocabulary (if any) and Transcript, output ONLY JSON matching the schema with minimal surgical edits.\n"
-    "Rules:\n"
-    "1. NEVER rewrite sentences, NEVER summarize, NEVER swap normal words for synonyms, and NEVER censor profanity.\n"
-    "2. Emit an edit ONLY when context clearly shows a transcription slip:\n"
-    "   - Proper nouns, software names, or phonetic approximations (especially matching Custom vocabulary, including phonetic multi-word forms like cube control -> kubectl, pie side six -> PySide6, CashyOS -> CachyOS, Quin 3 -> Qwen3, spacey -> spaCy, pee tater -> P-Tater, parakit -> Parakeet, anti gravity -> Antigravity, faster whisper -> faster-whisper).\n"
-    "   - Context-wrong homophones or look-alike words (for example: viscous -> vicious when near anger/viciousness, their/there/they're, your/you're, its/it's, to/too, then/than, affect/effect, accept/except, whether/weather, hear/here, loose/lose, passed/past).\n"
-    "   - Spoken quote markers converted to ASCII double quotes: replace 'quote <phrase> unquote' or 'quote unquote <1-2 word term>' with '\"<phrase>\"' (include the quoted words in both find and replace, never replace with bare '\"'). For 'quote unquote <term> mode/tool', quote only <term> if mode/tool is generic. Ignore normal nouns like 'price quote' or 'stock quotes'.\n"
-    "   - Split decimals and percents (for example: 2 .2 percent -> 2.2%).\n"
-    "3. CRITICAL: 'find' MUST be an EXACT verbatim substring of the Transcript (1 to 6 words) with exact casing/punctuation. Preserve any adjacent trailing noun if quoting only the modifier before it.\n"
-    "4. Examples:\n"
-    '   Transcript: "I run CashyOS and his quote unquote fast mode on my viscous day."\n'
-    '   Output: {"edits": [{"find": "CashyOS", "replace": "CachyOS"}, {"find": "quote unquote fast", "replace": "\\"fast\\""}]}\n'
-    '   Transcript: "This shit fucking works like a charm."\n'
-    '   Output: {"edits": []}'
-)
 
 
 @dataclass(frozen=True)
@@ -200,12 +226,9 @@ def _profanity_tokens(s: str) -> list[str]:
 def _is_spoken_quote_edit(find: str, replace: str) -> bool:
     if '"' not in replace:
         return False
-    f_low = find.lower()
-    if "quote" not in f_low:
+    if "quote" not in find.lower():
         return False
-    f_core = [
-        t for t in _extract_word_tokens(find) if t not in {"quote", "unquote", "end"}
-    ]
+    f_core = [t for t in _extract_word_tokens(find) if t not in {"quote", "unquote", "end"}]
     r_core = _extract_word_tokens(replace)
     return bool(f_core) and f_core == r_core
 
@@ -244,9 +267,22 @@ def _is_valid_surgical_edit(
     if _profanity_tokens(find) != _profanity_tokens(replace):
         return False, "profanity_changed"
 
+    # Block stripping legitimate existing quotation marks unless fixing literal "Quote unquote..."
+    if '"' in find and '"' not in replace:
+        if "quote" in find.lower():
+            return True, "ok_unquote_restore"
+        return False, "blocked_quote_strip"
+
     # Spoken quote wrapping is always allowed if core words match verbatim
     if _is_spoken_quote_edit(find, replace):
         return True, "ok_quote"
+
+    # Spoken decimals, percentages, and currency formatting
+    f_word_norms = [re.sub(r"[^a-z0-9.]", "", w.lower()) for w in f_words]
+    if any(w in _NUMBER_WORDS or w.isdigit() for w in f_word_norms) and re.search(r"[\d$%]", replace):
+        f_low = find.lower()
+        if "$" in find or "dollar" in f_low or "percent" in f_low or "point" in f_low:
+            return True, "ok_spoken_number"
 
     if abs(len(f_words) - len(r_words)) > 2:
         return False, "word_count_delta"
@@ -277,11 +313,10 @@ def _is_valid_surgical_edit(
     if _is_homophone_pair(f_alnum, r_alnum):
         return True, "ok_homophone"
 
-    # Never fuzz-match pure numeric changes (e.g. "two" -> "2.2")
+    # Never fuzz-match unrelated pure numeric changes (e.g. "two" -> "2.2")
     if any(ch.isdigit() for ch in f_alnum + r_alnum) and not re.search(r"[a-z]{2,}", f_alnum + r_alnum):
         return False, "numeric_mismatch"
 
-    # Multi-token change where each changed word must stay similar/homophonic unless combining compounds
     ratio = difflib.SequenceMatcher(None, f_alnum, r_alnum).ratio()
     ph_f = _phonetic_skeleton(re.sub(r"[^a-z]", "", f_alnum))
     ph_r = _phonetic_skeleton(re.sub(r"[^a-z]", "", r_alnum))
@@ -292,6 +327,16 @@ def _is_valid_surgical_edit(
         return True, "ok_custom_vocab"
     if ph_f and ph_r and (ph_f == ph_r or difflib.SequenceMatcher(None, ph_f, ph_r).ratio() >= 0.72) and ratio >= 0.50:
         return True, "ok_phonetic"
+
+    # Contextual tech/CLI terms where spoken expansion differs slightly more (e.g. "cube control" -> "kubectl")
+    f_alpha = re.sub(r"[^a-z]", "", find.lower())
+    r_alpha = re.sub(r"[^a-z]", "", replace.lower())
+    is_tech_style = any(c.isupper() or c.isdigit() for c in replace) or replace in {"kubectl", "pytest", "spaCy"}
+    if is_tech_style and f_alpha and r_alpha:
+        t_ph_f = _phonetic_skeleton(f_alpha)
+        t_ph_r = _phonetic_skeleton(r_alpha)
+        if t_ph_f and t_ph_r and difflib.SequenceMatcher(None, t_ph_f, t_ph_r).ratio() >= 0.48:
+            return True, "ok_tech_term"
 
     return False, f"blocked_non_phonetic(ratio={ratio:.2f})"
 
@@ -325,24 +370,27 @@ def validate_and_apply_patches(
             continue
 
         matches = [m for m in re.finditer(re.escape(find), text)]
-        if len(matches) != 1:
-            rejected.append((find, replace, f"match_count={len(matches)}"))
+        if not matches:
+            rejected.append((find, replace, "match_count=0"))
             continue
 
-        m = matches[0]
-        start, end = m.start(), m.end()
-        if start > 0 and find[0].isalnum() and text[start - 1].isalnum():
-            rejected.append((find, replace, "mid_word_start"))
-            continue
-        if end < len(text) and find[-1].isalnum() and text[end].isalnum():
-            rejected.append((find, replace, "mid_word_end"))
-            continue
+        matched_any = False
+        for m in matches:
+            start, end = m.start(), m.end()
+            if start > 0 and find[0].isalnum() and text[start - 1].isalnum():
+                rejected.append((find, replace, "mid_word_start"))
+                continue
+            if end < len(text) and find[-1].isalnum() and text[end].isalnum():
+                rejected.append((find, replace, "mid_word_end"))
+                continue
+            if any(not (end <= s or start >= e) for s, e, _, _ in accepted_spans):
+                rejected.append((find, replace, "overlapping_span"))
+                continue
+            accepted_spans.append((start, end, find, replace))
+            matched_any = True
 
-        if any(not (end <= s or start >= e) for s, e, _, _ in accepted_spans):
-            rejected.append((find, replace, "overlapping_span"))
-            continue
-
-        accepted_spans.append((start, end, find, replace))
+        if not matched_any and not any(r[0] == find for r in rejected):
+            rejected.append((find, replace, "match_count=0"))
 
     if not accepted_spans:
         return text, [], rejected
@@ -376,7 +424,7 @@ def ensure_local_llama_server(
 
     try:
         if on_status:
-            on_status("Downloading CUDA lookback runtime...")
+            on_status("Downloading CUDA cleanup runtime...")
         req = urllib.request.Request(
             "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
             headers={"User-Agent": "P-Tater"},
@@ -436,7 +484,7 @@ def ensure_local_gguf_model(
     *,
     on_status: Callable[[str], None] | None = None,
 ) -> Path | None:
-    """Download quantized GGUF lookback model into non-symlinked %APPDATA%\\P-Tater\\models\\llm."""
+    """Download quantized GGUF model into non-symlinked %APPDATA%\\P-Tater\\models\\llm."""
     models_dir = get_llm_models_dir()
     target = models_dir / filename
     if target.is_file() and not target.is_symlink() and target.stat().st_size > 100_000_000:
@@ -444,7 +492,7 @@ def ensure_local_gguf_model(
 
     try:
         if on_status:
-            on_status("Downloading lookback language model...")
+            on_status(f"Downloading {filename}...")
         import huggingface_hub
 
         downloaded = huggingface_hub.hf_hub_download(
@@ -466,7 +514,7 @@ def ensure_local_gguf_model(
             os.replace(tmp_dst, target)
         return target if target.is_file() else None
     except Exception as exc:
-        _LOG.warning("Failed to download lookback GGUF: %s", exc)
+        _LOG.warning("Failed to download GGUF model %s/%s: %s", repo_id, filename, exc)
         return None
 
 
@@ -476,29 +524,66 @@ def _pick_free_local_port() -> int:
         return int(s.getsockname()[1])
 
 
-class ContextLookbackEngine:
-    """Warm local GPU patch-only lookback engine backed by llama-server."""
+def chunk_text_for_s1(text: str, target_words: int = 55) -> list[str]:
+    """Split text cleanly at sentence boundaries around target_words for stable normalization."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.?!])\s+", text.strip()) if s.strip()]
+    if not sentences:
+        return []
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_words = 0
+    for sent in sentences:
+        sw = len(sent.split())
+        if sw > target_words + 15:
+            if cur:
+                chunks.append(" ".join(cur))
+                cur, cur_words = [], 0
+            words = sent.split()
+            for i in range(0, len(words), target_words):
+                chunks.append(" ".join(words[i : i + target_words]))
+            continue
+        if cur and (cur_words + sw > target_words):
+            chunks.append(" ".join(cur))
+            cur = [sent]
+            cur_words = sw
+        else:
+            cur.append(sent)
+            cur_words += sw
+    if cur:
+        chunks.append(" ".join(cur))
+    return chunks
 
-    def __init__(
-        self,
-        repo_id: str = DEFAULT_LOOKBACK_REPO,
-        filename: str = DEFAULT_LOOKBACK_GGUF,
-    ) -> None:
+
+class _LlamaServerProcess:
+    """Shared lifecycle manager with cancellation generation guard for llama-server processes."""
+
+    def __init__(self, repo_id: str, filename: str, *, ctx_size: int = 2048) -> None:
         self.repo_id = repo_id
         self.filename = filename
-        self._proc: subprocess.Popen | None = None
-        self._port: int | None = None
-        self._lock = threading.Lock()
+        self.ctx_size = int(ctx_size)
+        self._load_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._gen = 0
+        self.proc: subprocess.Popen | None = None
+        self.port: int | None = None
         self.last_error: str | None = None
+        self.last_used_ts = 0.0
 
     @property
     def is_loaded(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None and self._port is not None
+        with self._state_lock:
+            return self.proc is not None and self.proc.poll() is None and self.port is not None
+
+    def touch(self) -> None:
+        self.last_used_ts = time.monotonic()
 
     def load(self, on_status: Callable[[str], None] | None = None) -> bool:
-        with self._lock:
-            if self.is_loaded:
-                return True
+        with self._load_lock:
+            with self._state_lock:
+                if self.proc is not None and self.proc.poll() is None and self.port is not None:
+                    return True
+                my_gen = self._gen
+
             self.last_error = None
             exe = ensure_local_llama_server(on_status=on_status)
             if exe is None:
@@ -506,8 +591,13 @@ class ContextLookbackEngine:
                 return False
             gguf = ensure_local_gguf_model(self.repo_id, self.filename, on_status=on_status)
             if gguf is None:
-                self.last_error = "lookback GGUF download failed"
+                self.last_error = f"{self.filename} download failed"
                 return False
+
+            with self._state_lock:
+                if my_gen != self._gen:
+                    self.last_error = "cancelled"
+                    return False
 
             port = _pick_free_local_port()
             cmd = [
@@ -521,7 +611,7 @@ class ContextLookbackEngine:
                 "-ngl",
                 "99",
                 "-c",
-                "2048",
+                str(self.ctx_size),
                 "-fa",
                 "on",
                 "--log-disable",
@@ -538,9 +628,14 @@ class ContextLookbackEngine:
                 self.last_error = str(exc)
                 return False
 
-            deadline = time.monotonic() + 25.0
+            deadline = time.monotonic() + 30.0
             ready = False
             while time.monotonic() < deadline:
+                with self._state_lock:
+                    if my_gen != self._gen:
+                        self._terminate_proc(proc)
+                        self.last_error = "cancelled"
+                        return False
                 if proc.poll() is not None:
                     self.last_error = f"llama-server exited ({proc.returncode})"
                     return False
@@ -550,34 +645,169 @@ class ContextLookbackEngine:
                             ready = True
                             break
                 except Exception:
-                    time.sleep(0.15)
+                    time.sleep(0.12)
 
             if not ready:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+                self._terminate_proc(proc)
                 self.last_error = "llama-server startup timeout"
                 return False
 
-            self._proc = proc
-            self._port = port
+            with self._state_lock:
+                if my_gen != self._gen:
+                    self._terminate_proc(proc)
+                    self.last_error = "cancelled"
+                    return False
+                self.proc = proc
+                self.port = port
+                self.last_used_ts = time.monotonic()
             return True
 
     def unload(self) -> None:
-        with self._lock:
-            proc = self._proc
-            self._proc = None
-            self._port = None
-        if proc is not None and proc.poll() is None:
+        with self._state_lock:
+            self._gen += 1
+            proc = self.proc
+            self.proc = None
+            self.port = None
+        if proc is not None:
+            self._terminate_proc(proc)
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+        except Exception:
             try:
-                proc.terminate()
-                proc.wait(timeout=3.0)
+                proc.kill()
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
+
+
+class S1MiniNormalizer:
+    """GPU Stage 2a transcript normalizer backed by "S1-mini" by "Superwhisper"."""
+
+    ATTRIBUTION = S1_MINI_ATTRIBUTION
+
+    def __init__(
+        self,
+        repo_id: str = S1_MINI_REPO,
+        filename: str = S1_MINI_GGUF,
+    ) -> None:
+        self.repo_id = repo_id
+        self.filename = filename
+        self._server = _LlamaServerProcess(repo_id, filename, ctx_size=2048)
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._server.is_loaded
+
+    @property
+    def last_error(self) -> str | None:
+        return self._server.last_error
+
+    @property
+    def last_used_ts(self) -> float:
+        return self._server.last_used_ts
+
+    def load(self, on_status: Callable[[str], None] | None = None) -> bool:
+        return self._server.load(on_status=on_status)
+
+    def unload(self) -> None:
+        self._server.unload()
+
+    def normalize(
+        self,
+        text: str,
+        *,
+        fallback_fn: Callable[[str], str] | None = None,
+        styling: str = "semi-formal",
+        timeout_s: float = 12.0,
+    ) -> tuple[str, list[str]]:
+        """Clean transcript chunks using "S1-mini" by "Superwhisper" with anti-bloat fallback."""
+        chunks = chunk_text_for_s1(text, target_words=55)
+        if not chunks:
+            return text.strip(), []
+        if not self.is_loaded and not self.load():
+            raise RuntimeError(self.last_error or "S1-mini unavailable")
+
+        notes: list[str] = []
+        out_chunks: list[str] = []
+        port = self._server.port
+        for ch in chunks:
+            user_msg = f"[Styling: {styling}] [Structure: prose] [Context: general]\n{ch}"
+            prompt = (
+                f"<|im_start|>system\n{S1_SYSTEM_PROMPT}<|im_end|>\n"
+                f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+                f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            )
+            in_words = max(1, len(ch.split()))
+            payload = {
+                "prompt": prompt,
+                "temperature": 0.0,
+                "n_predict": max(48, int(in_words * 1.4) + 12),
+                "stop": ["<|im_end|>", "<|endoftext|>"],
+                "cache_prompt": True,
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/completion",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                out = str(data.get("content", "")).strip()
+                out_words = len(out.split())
+                if not out or out_words > int(in_words * 1.25) + 3 or out_words < int(in_words * 0.45):
+                    notes.append("s1_guardrail_fallback")
+                    out_chunks.append(fallback_fn(ch) if fallback_fn else ch)
+                else:
+                    out_chunks.append(out)
+                self._server.touch()
+            except Exception as exc:
+                _LOG.warning("S1-mini inference fallback on chunk: %s", exc)
+                notes.append("s1_error_fallback")
+                out_chunks.append(fallback_fn(ch) if fallback_fn else ch)
+
+        return " ".join(part for part in out_chunks if part).strip(), notes
+
+
+class ContextLookbackEngine:
+    """Warm local GPU patch-only lookback engine backed by llama-server and Qwen2.5-14B."""
+
+    def __init__(
+        self,
+        repo_id: str = DEFAULT_LOOKBACK_REPO,
+        filename: str = DEFAULT_LOOKBACK_GGUF,
+    ) -> None:
+        self.repo_id = repo_id
+        self.filename = filename
+        self._server = _LlamaServerProcess(repo_id, filename, ctx_size=2048)
+
+    @property
+    def _port(self) -> int | None:
+        return self._server.port
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._server.is_loaded
+
+    @property
+    def last_error(self) -> str | None:
+        return self._server.last_error
+
+    @property
+    def last_used_ts(self) -> float:
+        return self._server.last_used_ts
+
+    def load(self, on_status: Callable[[str], None] | None = None) -> bool:
+        return self._server.load(on_status=on_status)
+
+    def unload(self) -> None:
+        self._server.unload()
 
     def refine(
         self,
@@ -585,7 +815,7 @@ class ContextLookbackEngine:
         *,
         prior_context: str = "",
         vocabulary: list[str] | tuple[str, ...] | None = None,
-        timeout_s: float = 2.0,
+        timeout_s: float = 6.0,
     ) -> LookbackResult:
         t0 = time.monotonic()
         if not text or not text.strip():
@@ -611,17 +841,17 @@ class ContextLookbackEngine:
 
         payload = {
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "system", "content": PATCH_SYSTEM_PROMPT},
                 {"role": "user", "content": user_msg},
             ],
             "temperature": 0.0,
-            "max_tokens": 260,
+            "max_tokens": 280,
             "cache_prompt": True,
             "response_format": {"type": "json_object", "schema": _PATCH_SCHEMA},
         }
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
-            f"http://127.0.0.1:{self._port}/v1/chat/completions",
+            f"http://127.0.0.1:{self._server.port}/v1/chat/completions",
             data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -629,6 +859,7 @@ class ContextLookbackEngine:
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            self._server.touch()
             content = str(data["choices"][0]["message"]["content"])
             parsed = json.loads(content)
             raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
@@ -653,50 +884,175 @@ class ContextLookbackEngine:
             )
 
 
-class IncrementalLookbackSession:
-    """Overlaps GPU context lookback work in the background while the user is still dictating."""
+class TwoStageCleanupPipeline:
+    """Lazy-loaded GPU pipeline: "S1-mini" by "Superwhisper" + Qwen2.5-14B patcher with spaCy fallback."""
 
     def __init__(
         self,
-        engine: ContextLookbackEngine,
-        vocabulary: list[str] | tuple[str, ...] | None = None,
+        spacy_cleaner: PurposeBuiltCleaner,
+        *,
+        s1: S1MiniNormalizer | None = None,
+        patcher: ContextLookbackEngine | None = None,
     ) -> None:
-        self._engine = engine
-        self._vocabulary = list(vocabulary or [])
+        self._spacy = spacy_cleaner
+        self._s1 = s1 or S1MiniNormalizer()
+        self._patcher = patcher or ContextLookbackEngine()
         self._lock = threading.Lock()
-        self._queue: list[str] = []
-        self._results: dict[str, str] = {}
-        self._prior_context: str = ""
-        self._stop = False
-        self._worker: threading.Thread | None = None
+        self._gen = 0
+        self._s1_thread: threading.Thread | None = None
+        self._patch_thread: threading.Thread | None = None
+        self._hw_eligible: bool | None = None
+        self.last_used_ts = 0.0
 
-    def submit_chunk(self, clean_chunk: str) -> None:
-        if not clean_chunk or not clean_chunk.strip():
-            return
+    @property
+    def is_loaded(self) -> bool:
+        return self._s1.is_loaded or self._patcher.is_loaded
+
+    def is_hardware_eligible(self) -> bool:
+        if self._hw_eligible is not None:
+            return self._hw_eligible
+        if not has_sufficient_gpu_vram(15500.0):
+            self._hw_eligible = False
+            return False
+        if sys.platform != "win32":
+            exe = get_llm_bin_dir() / "llama-server"
+            self._hw_eligible = exe.is_file()
+            return self._hw_eligible
+        self._hw_eligible = True
+        return True
+
+    def ensure_assets_on_disk(self, on_status: Callable[[str], None] | None = None) -> bool:
+        """Ensure llama-server and GGUF models exist locally without loading them into VRAM."""
+        exe = ensure_local_llama_server(on_status=on_status)
+        if exe is None:
+            return False
+        s1_gguf = ensure_local_gguf_model(self._s1.repo_id, self._s1.filename, on_status=on_status)
+        if s1_gguf is None:
+            return False
+        patch_gguf = ensure_local_gguf_model(self._patcher.repo_id, self._patcher.filename, on_status=on_status)
+        return patch_gguf is not None
+
+    @staticmethod
+    def is_short_fast_path(raw_text: str) -> bool:
+        """Return True for short replies (<= 6 words) lacking quote or self-correction cues."""
+        words = raw_text.strip().split()
+        if not words or len(words) > 6:
+            return False
+        return _FAST_PATH_CUE_RE.search(raw_text) is None
+
+    def warm_async(self) -> None:
+        """Start parallel background loads of S1-mini and Qwen2.5-14B without blocking hotkey start."""
         with self._lock:
-            if clean_chunk in self._results or clean_chunk in self._queue:
-                return
-            self._queue.append(clean_chunk)
-            if self._worker is None or not self._worker.is_alive():
-                self._worker = threading.Thread(target=self._run, name="PTaterLookbackWorker", daemon=True)
-                self._worker.start()
+            gen = self._gen
+            if not self._s1.is_loaded and (self._s1_thread is None or not self._s1_thread.is_alive()):
+                def load_s1() -> None:
+                    with self._lock:
+                        if gen != self._gen:
+                            return
+                    self._s1.load()
 
-    def _run(self) -> None:
-        while True:
-            with self._lock:
-                if self._stop or not self._queue:
-                    return
-                chunk = self._queue.pop(0)
-                ctx = self._prior_context
-            res = self._engine.refine(chunk, prior_context=ctx, vocabulary=self._vocabulary, timeout_s=1.8)
-            with self._lock:
-                self._results[chunk] = res.text
-                self._prior_context = (ctx + " " + res.text).strip()[-400:]
+                self._s1_thread = threading.Thread(target=load_s1, name="PTaterWarmS1Mini", daemon=True)
+                self._s1_thread.start()
 
-    def finalize_text(self, cleaned_full_text: str) -> LookbackResult:
+            if not self._patcher.is_loaded and (self._patch_thread is None or not self._patch_thread.is_alive()):
+                def load_patch() -> None:
+                    with self._lock:
+                        if gen != self._gen:
+                            return
+                    self._patcher.load()
+
+                self._patch_thread = threading.Thread(target=load_patch, name="PTaterWarmQwen14B", daemon=True)
+                self._patch_thread.start()
+
+    def unload(self) -> None:
         with self._lock:
-            self._stop = True
-            worker = self._worker
-        if worker and worker.is_alive():
-            worker.join(timeout=1.0)
-        return self._engine.refine(cleaned_full_text, vocabulary=self._vocabulary, timeout_s=2.5)
+            self._gen += 1
+            self._s1_thread = None
+            self._patch_thread = None
+        self._s1.unload()
+        self._patcher.unload()
+
+    def clean_final(
+        self,
+        raw_text: str,
+        *,
+        words: list[Any] | None = None,
+        pause_s: float = 0.85,
+        long_pause_s: float = 1.8,
+        use_gpu: bool = True,
+    ) -> CleanResult:
+        t0 = time.monotonic()
+        if not raw_text or not raw_text.strip():
+            return CleanResult(text="", guardrail_intervened=False, guardrail_notes="", elapsed_s=0.0)
+
+        if not use_gpu:
+            return self._spacy.clean(raw_text, words=words, pause_s=pause_s, long_pause_s=long_pause_s)
+
+        with self._lock:
+            gen = self._gen
+            s1_thread = self._s1_thread
+            patch_thread = self._patch_thread
+
+        if not self._s1.is_loaded and s1_thread is not None and s1_thread.is_alive():
+            s1_thread.join(timeout=5.0)
+        if not self._s1.is_loaded and gen == self._gen:
+            self._s1.load()
+
+        notes: list[str] = []
+        guardrail_hit = False
+
+        if self._s1.is_loaded:
+            try:
+                stage2a_text, s1_notes = self._s1.normalize(
+                    raw_text,
+                    fallback_fn=lambda ch: self._spacy.clean(ch, pause_s=pause_s, long_pause_s=long_pause_s).text,
+                )
+                notes.extend(s1_notes)
+                if s1_notes:
+                    guardrail_hit = True
+            except Exception as exc:
+                _LOG.warning("S1-mini failed, falling back to spaCy: %s", exc)
+                spacy_res = self._spacy.clean(raw_text, words=words, pause_s=pause_s, long_pause_s=long_pause_s)
+                stage2a_text = spacy_res.text
+                notes.append("s1_spacy_fallback")
+                guardrail_hit = True
+        else:
+            spacy_res = self._spacy.clean(raw_text, words=words, pause_s=pause_s, long_pause_s=long_pause_s)
+            stage2a_text = spacy_res.text
+            notes.append("s1_unavailable_spacy")
+
+        if self.is_short_fast_path(raw_text) and not self._patcher.is_loaded:
+            notes.append("short_fast_path")
+            self.last_used_ts = time.monotonic()
+            return CleanResult(
+                text=stage2a_text,
+                guardrail_intervened=guardrail_hit,
+                guardrail_notes=";".join(notes),
+                elapsed_s=time.monotonic() - t0,
+            )
+
+        if not self._patcher.is_loaded:
+            if patch_thread is not None and patch_thread.is_alive():
+                patch_thread.join(timeout=12.0)
+            if not self._patcher.is_loaded and gen == self._gen:
+                self._patcher.load()
+
+        final_text = stage2a_text
+        if self._patcher.is_loaded:
+            patch_res = self._patcher.refine(stage2a_text, timeout_s=8.0)
+            final_text = patch_res.text
+            if patch_res.rejected_edits:
+                guardrail_hit = True
+                notes.append(f"patch_rejected:{len(patch_res.rejected_edits)}")
+            if patch_res.applied_edits:
+                notes.append(f"patch_applied:{len(patch_res.applied_edits)}")
+        else:
+            notes.append("patcher_unavailable")
+
+        self.last_used_ts = time.monotonic()
+        return CleanResult(
+            text=final_text,
+            guardrail_intervened=guardrail_hit,
+            guardrail_notes=";".join(notes),
+            elapsed_s=time.monotonic() - t0,
+        )
