@@ -205,6 +205,54 @@ def _load_win_cublas_pair_from_dir(directory: Path) -> bool:
             return False
 
 
+def _has_cudnn_files(directory: Path) -> bool:
+    """Return True if a directory contains Windows cuDNN 9 shared libraries."""
+    return (directory / "cudnn64_9.dll").is_file()
+
+
+def _load_win_cudnn_from_dir(directory: Path) -> bool:
+    """Preload cuDNN 9 DLLs from one directory while suppressing Windows dialogs."""
+    cudnn = directory / "cudnn64_9.dll"
+    if not cudnn.is_file():
+        return False
+    with _win_suppress_error_mode():
+        try:
+            for fname in WIN_CUDNN_FILES:
+                fp = directory / fname
+                if fp.is_file():
+                    _DLL_HANDLES.append(ctypes.WinDLL(str(fp)))
+            return True
+        except OSError:
+            return False
+
+
+def is_cudnn_available() -> bool:
+    """Return True if cuDNN 9 can be loaded in the current process."""
+    configure_cuda_dlls()
+    if sys.platform == "win32":
+        for candidate_dir in _candidate_win_cuda_dirs():
+            if _load_win_cudnn_from_dir(candidate_dir):
+                return True
+        with _win_suppress_error_mode():
+            try:
+                _DLL_HANDLES.append(ctypes.WinDLL("cudnn64_9.dll"))
+                return True
+            except OSError:
+                return False
+    if sys.platform.startswith("linux"):
+        rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0x100)
+        for cand in (get_managed_cuda_dir() / "libcudnn.so.9", "libcudnn.so.9"):
+            if isinstance(cand, Path) and not cand.is_file():
+                continue
+            try:
+                ctypes.CDLL(str(cand), mode=rtld_global)
+                return True
+            except OSError:
+                continue
+        return False
+    return False
+
+
 def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
     """Register managed, frozen, and site-packages CUDA library directories."""
     global _CONFIGURED
@@ -219,7 +267,15 @@ def configure_cuda_dlls(*, force: bool = False) -> list[Path]:
 
     candidates = _candidate_win_cuda_dirs()
     matched_pair = next((d for d in candidates if _has_cublas_pair(d)), None)
-    selected = [matched_pair] if matched_pair is not None else candidates
+    if matched_pair is not None:
+        selected = [matched_pair]
+        if not _has_cudnn_files(matched_pair):
+            cudnn_dir = next((d for d in candidates if d != matched_pair and _has_cudnn_files(d)), None)
+            if cudnn_dir is not None:
+                _load_win_cublas_pair_from_dir(matched_pair)
+                selected.append(cudnn_dir)
+    else:
+        selected = candidates
 
     path_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     selected_lower = {str(d).lower() for d in selected}
@@ -423,6 +479,7 @@ def ensure_cuda_runtime(
         return False
 
     need_cublas = not is_cublas_available()
+    need_cudnn = bool(include_cudnn and not is_cudnn_available())
     managed_dir = get_managed_cuda_dir()
     if sys.platform == "win32":
         cublas_pkg, cublas_files = "nvidia-cublas-cu12", WIN_CUBLAS_FILES
@@ -433,7 +490,7 @@ def ensure_cuda_runtime(
     else:
         return False
 
-    if not need_cublas and not include_cudnn:
+    if not need_cublas and not need_cudnn:
         return True
 
     try:
@@ -443,7 +500,7 @@ def ensure_cuda_runtime(
             _LOG.info("Downloading %s runtime libraries to %s", cublas_pkg, managed_dir)
             download_and_extract_cuda_wheel(cublas_pkg, cublas_files, managed_dir)
 
-        if include_cudnn:
+        if need_cudnn:
             if on_status:
                 on_status("Downloading NVIDIA cuDNN runtime (one-time)...")
             _LOG.info("Downloading %s runtime libraries to %s", cudnn_pkg, managed_dir)

@@ -37,6 +37,14 @@ _PARAKEET_MODEL_FILES = (
     "config.json",
 )
 _PARAKEET_ALLOW_PATTERNS = ["*.json", "*.txt", "*int8*", "nemo128.onnx"]
+_PARAKEET_FP16_MODEL_FILES = (
+    "encoder-model.fp16.onnx",
+    "decoder_joint-model.fp16.onnx",
+    "nemo128.onnx",
+    "vocab.txt",
+    "config.json",
+)
+_PARAKEET_FP16_ALLOW_PATTERNS = ["*.json", "*.txt", "*fp16*", "nemo128.onnx"]
 
 
 @dataclass(frozen=True)
@@ -302,15 +310,27 @@ def ensure_local_whisper_model(
     raise RuntimeError(f"Failed to prepare Whisper model {model_name!r}: {last_exc}")
 
 
-def _is_valid_parakeet_model_dir(model_dir: Path, *, min_encoder_bytes: int = 50_000_000) -> bool:
+def _parakeet_required_files(quantization: str | None) -> tuple[tuple[str, ...], str, list[str]]:
+    if quantization == "fp16":
+        return _PARAKEET_FP16_MODEL_FILES, "encoder-model.fp16.onnx", _PARAKEET_FP16_ALLOW_PATTERNS
+    return _PARAKEET_MODEL_FILES, "encoder-model.int8.onnx", _PARAKEET_ALLOW_PATTERNS
+
+
+def _is_valid_parakeet_model_dir(
+    model_dir: Path,
+    *,
+    quantization: str | None = "int8",
+    min_encoder_bytes: int = 50_000_000,
+) -> bool:
     if not model_dir.is_dir():
         return False
-    for fname in _PARAKEET_MODEL_FILES:
+    required_files, enc_name, _ = _parakeet_required_files(quantization)
+    for fname in required_files:
         fpath = model_dir / fname
         if fpath.is_symlink() or not fpath.is_file():
             return False
         try:
-            if fname == "encoder-model.int8.onnx" and fpath.stat().st_size < min_encoder_bytes:
+            if fname == enc_name and fpath.stat().st_size < min_encoder_bytes:
                 return False
             with fpath.open("rb") as fh:
                 if not fh.read(1):
@@ -323,6 +343,7 @@ def _is_valid_parakeet_model_dir(model_dir: Path, *, min_encoder_bytes: int = 50
 def ensure_local_parakeet_model(
     model_name: str = "nemo-parakeet-tdt-0.6b-v2",
     *,
+    quantization: str | None = "int8",
     on_status: Callable[[str], None] | None = None,
     max_attempts: int = 3,
     retry_delays: tuple[float, ...] = (1.5, 3.0),
@@ -332,7 +353,9 @@ def ensure_local_parakeet_model(
 ) -> Path:
     """Ensure a self-contained non-symlinked Parakeet TDT ONNX model directory is ready."""
     direct_path = Path(model_name)
-    if direct_path.is_dir() and _is_valid_parakeet_model_dir(direct_path, min_encoder_bytes=min_encoder_bytes):
+    if direct_path.is_dir() and _is_valid_parakeet_model_dir(
+        direct_path, quantization=quantization, min_encoder_bytes=min_encoder_bytes
+    ):
         return direct_path
 
     folder_name = "parakeet-tdt-0.6b-v2"
@@ -340,9 +363,11 @@ def ensure_local_parakeet_model(
         folder_name = "parakeet-tdt-0.6b-v3"
     elif "/" in model_name:
         folder_name = re.sub(r"[^A-Za-z0-9._-]+", "_", model_name.strip()) or folder_name
+    if quantization == "fp16":
+        folder_name = f"{folder_name}-fp16"
 
     target_dir = (models_root or get_models_dir()) / folder_name
-    if _is_valid_parakeet_model_dir(target_dir, min_encoder_bytes=min_encoder_bytes):
+    if _is_valid_parakeet_model_dir(target_dir, quantization=quantization, min_encoder_bytes=min_encoder_bytes):
         return target_dir
 
     repo_id = (
@@ -350,6 +375,7 @@ def ensure_local_parakeet_model(
         if model_name == "nemo-parakeet-tdt-0.6b-v3"
         else "istupakov/parakeet-tdt-0.6b-v2-onnx"
     )
+    _, _, allow_patterns = _parakeet_required_files(quantization)
 
     def _default_download(r_id: str, dest: Path) -> None:
         import huggingface_hub
@@ -357,7 +383,7 @@ def ensure_local_parakeet_model(
         huggingface_hub.snapshot_download(
             r_id,
             local_dir=str(dest),
-            allow_patterns=_PARAKEET_ALLOW_PATTERNS,
+            allow_patterns=allow_patterns,
         )
 
     downloader = download_fn or _default_download
@@ -373,7 +399,9 @@ def ensure_local_parakeet_model(
             target_dir.mkdir(parents=True, exist_ok=True)
             downloader(repo_id, target_dir)
             _materialize_any_symlinks(target_dir)
-            if _is_valid_parakeet_model_dir(target_dir, min_encoder_bytes=min_encoder_bytes):
+            if _is_valid_parakeet_model_dir(
+                target_dir, quantization=quantization, min_encoder_bytes=min_encoder_bytes
+            ):
                 return target_dir
             raise RuntimeError(f"Downloaded Parakeet model failed integrity check: {target_dir}")
         except Exception as exc:
@@ -486,8 +514,24 @@ def stitch_overlapping_words(
     return kept_prev + kept_new
 
 
+def _session_uses_cuda(obj, depth: int = 0) -> bool:
+    if obj is None or depth > 4:
+        return False
+    get_provs = getattr(obj, "get_providers", None)
+    if callable(get_provs):
+        try:
+            return "CUDAExecutionProvider" in list(get_provs())
+        except Exception:
+            return False
+    for attr in ("_encoder", "encoder", "_model", "model", "asr"):
+        sub = getattr(obj, attr, None)
+        if sub is not None and sub is not obj and _session_uses_cuda(sub, depth + 1):
+            return True
+    return False
+
+
 class ParakeetEngine:
-    """Thread-safe local NVIDIA Parakeet TDT 0.6B ONNX ASR engine running on CPU without 30s cutoffs."""
+    """Thread-safe local NVIDIA Parakeet TDT 0.6B ONNX ASR engine preferring CUDA FP16 with CPU INT8 fallback."""
 
     def __init__(self, model_name: str = "nemo-parakeet-tdt-0.6b-v2") -> None:
         self.model_name = model_name or "nemo-parakeet-tdt-0.6b-v2"
@@ -508,14 +552,49 @@ class ParakeetEngine:
         with self._lock:
             if self._model is not None:
                 return
+            configure_cuda_dlls()
             import onnx_asr
+            import onnxruntime as ort
 
-            model_dir = ensure_local_parakeet_model(self.model_name, on_status=on_status)
+            onnx_id = (
+                "nemo-parakeet-tdt-0.6b-v3"
+                if self.model_name == "nemo-parakeet-tdt-0.6b-v3"
+                else "nemo-parakeet-tdt-0.6b-v2"
+            )
+            cuda_ready = (
+                "CUDAExecutionProvider" in ort.get_available_providers()
+                and ensure_cuda_runtime(include_cudnn=True, on_status=on_status)
+            )
+            if cuda_ready:
+                try:
+                    fp16_dir = ensure_local_parakeet_model(
+                        self.model_name, quantization="fp16", on_status=on_status
+                    )
+                    if on_status:
+                        on_status("Loading Parakeet TDT on GPU...")
+                    base = onnx_asr.load_model(
+                        onnx_id,
+                        path=str(fp16_dir),
+                        quantization="fp16",
+                        providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+                    )
+                    if _session_uses_cuda(base):
+                        self._model = base.with_timestamps()
+                        self._device = "cuda"
+                        self.last_used_ts = time.monotonic()
+                        return
+                    _LOG.warning("CUDAExecutionProvider did not bind for Parakeet FP16; falling back to CPU INT8.")
+                except Exception as exc:
+                    _LOG.warning("CUDA Parakeet load error; falling back to CPU INT8: %s", exc)
+
+            int8_dir = ensure_local_parakeet_model(
+                self.model_name, quantization="int8", on_status=on_status
+            )
             if on_status:
                 on_status("Loading Parakeet TDT model...")
             base = onnx_asr.load_model(
-                "nemo-parakeet-tdt-0.6b-v3" if self.model_name == "nemo-parakeet-tdt-0.6b-v3" else "nemo-parakeet-tdt-0.6b-v2",
-                path=str(model_dir),
+                onnx_id,
+                path=str(int8_dir),
                 quantization="int8",
                 providers=["CPUExecutionProvider"],
             )
