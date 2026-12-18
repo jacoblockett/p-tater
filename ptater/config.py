@@ -68,6 +68,7 @@ class AppConfig:
     idle_unload_minutes: int = 5
     preload_whisper: bool = False
     start_with_windows: bool = False
+    auto_update: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -128,6 +129,7 @@ def load_config(path: Path | None = None) -> AppConfig:
     filtered["hide_live_transcription"] = bool(filtered.get("hide_live_transcription", False))
     filtered["preload_whisper"] = bool(filtered.get("preload_whisper", False))
     filtered["start_with_windows"] = bool(filtered.get("start_with_windows", False))
+    filtered["auto_update"] = bool(filtered.get("auto_update", True))
     return AppConfig(**filtered)
 
 

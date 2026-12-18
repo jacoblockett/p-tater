@@ -37,6 +37,7 @@ hiddenimports: list[str] = [
     "ptater.ui.overlay",
     "ptater.ui.settings_dialog",
     "ptater.ui.theme",
+    "ptater.updater",
     "ptater.vram_guard",
     "ptater.win32_api",
     "deepfilter_stream",
