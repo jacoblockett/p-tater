@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import sys
 
-_BASE_RUNTIME_VERSION = "0.2.0"
+_BASE_RUNTIME_VERSION = "1.0.0"
 
 
 def _get_app_data_dir() -> Path | None:

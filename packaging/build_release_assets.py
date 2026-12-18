@@ -16,7 +16,7 @@ def _read_version_constants(init_path: Path) -> tuple[str, str]:
     text = init_path.read_text(encoding="utf-8")
     ver_m = re.search(r'__version__\s*=\s*"([^"]+)"', text)
     rt_m = re.search(r'__runtime_version__\s*=\s*"([^"]+)"', text)
-    version = ver_m.group(1) if ver_m else "0.2.0"
+    version = ver_m.group(1) if ver_m else "1.0.0"
     runtime_version = rt_m.group(1) if rt_m else version
     return version, runtime_version
 

@@ -1,7 +1,7 @@
 ; Inno Setup 6 installer script for P-Tater
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "1.0.0"
 #endif
 
 [Setup]
