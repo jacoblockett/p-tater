@@ -352,8 +352,14 @@ class PTaterApp(QObject):
                 monitor_rect=get_cursor_monitor_work_rect(),
             )
 
-    def _start_preload(self) -> None:
+    def _start_preload(self, *, unload_first: object | None = None) -> None:
         if self._preload_in_flight:
+            if unload_first is not None:
+                def _unload_prev() -> None:
+                    with self._unload_lock:
+                        unload_first.unload()
+
+                threading.Thread(target=_unload_prev, name="PTaterUnloadPrevASR", daemon=True).start()
             return
         self._preload_in_flight = True
         self._startup_state = "loading"
@@ -372,6 +378,12 @@ class PTaterApp(QObject):
         asr_model_name = self._whisper.model_name
 
         def preload_worker() -> None:
+            if unload_first is not None:
+                try:
+                    with self._unload_lock:
+                        unload_first.unload()
+                except Exception:
+                    _LOG.exception("Failed unloading previous ASR engine before preload")
             retry_delays = (1.5, 3.0)
             last_exc: Exception | None = None
             for attempt in range(1, 4):
@@ -912,10 +924,13 @@ class PTaterApp(QObject):
         old_engine = self._whisper
         self._whisper = create_asr_engine(self._config)
         if self._config.preload_whisper:
-            old_engine.unload()
-            self._start_preload()
+            self._start_preload(unload_first=old_engine)
         else:
-            threading.Thread(target=old_engine.unload, name="PTaterUnloadOldASR", daemon=True).start()
+            def _unload_old() -> None:
+                with self._unload_lock:
+                    old_engine.unload()
+
+            threading.Thread(target=_unload_old, name="PTaterUnloadOldASR", daemon=True).start()
 
     def _on_config_saved(self, new_cfg: AppConfig) -> None:
         self._config = new_cfg
@@ -942,8 +957,14 @@ class PTaterApp(QObject):
             if self._state == "idle":
                 self._apply_pending_asr_reload()
         if (not self._config.gpu_context_cleanup or not self._config.cleanup_enabled) and self._state == "idle":
-            self._two_stage.unload()
-            if not self._any_gpu_loaded():
+            if self._two_stage.is_loaded:
+                def _unload_two_stage() -> None:
+                    with self._unload_lock:
+                        self._two_stage.unload()
+                    self._sig_unload_done.emit("config_disabled")
+
+                threading.Thread(target=_unload_two_stage, name="PTaterUnloadLookback", daemon=True).start()
+            elif not self._any_gpu_loaded():
                 self._vram_monitor.mark_models_unloaded()
         self._update_tray_visuals()
 
