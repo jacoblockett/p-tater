@@ -8,6 +8,9 @@ import threading
 import time
 from typing import Callable
 
+HOTKEY_MODES = ("double_tap", "single_key", "chord")
+MAX_CHORD_KEYS = 3
+
 VK_CODE_MAP: dict[str, int] = {
     "rctrl": 0xA3,
     "lctrl": 0xA2,
@@ -22,13 +25,114 @@ VK_CODE_MAP: dict[str, int] = {
     "lwin": 0x5B,
     "rwin": 0x5C,
     "space": 0x20,
-    "f8": 0x77,
-    "f9": 0x78,
-    "f10": 0x79,
-    "f11": 0x7A,
-    "f12": 0x7B,
+    "tab": 0x09,
+    "capslock": 0x14,
+    "enter": 0x0D,
+    "backspace": 0x08,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "printscreen": 0x2C,
     "scrolllock": 0x91,
     "pause": 0x13,
+    "grave": 0xC0,
+    "minus": 0xBD,
+    "equal": 0xBB,
+    "lbracket": 0xDB,
+    "rbracket": 0xDD,
+    "backslash": 0xDC,
+    "semicolon": 0xBA,
+    "apostrophe": 0xDE,
+    "comma": 0xBC,
+    "period": 0xBE,
+    "slash": 0xBF,
+    **{f"f{i}": 0x6F + i for i in range(1, 25)},
+    **{f"num{i}": 0x60 + i for i in range(10)},
+}
+
+_VK_TO_NAME: dict[int, str] = {
+    0xA3: "rctrl",
+    0xA2: "lctrl",
+    0xA5: "ralt",
+    0xA4: "lalt",
+    0xA0: "lshift",
+    0xA1: "rshift",
+    0x11: "ctrl",
+    0x12: "alt",
+    0x10: "shift",
+    0x5B: "lwin",
+    0x5C: "rwin",
+    0x20: "space",
+    0x09: "tab",
+    0x14: "capslock",
+    0x0D: "enter",
+    0x08: "backspace",
+    0x2D: "insert",
+    0x2E: "delete",
+    0x24: "home",
+    0x23: "end",
+    0x21: "pageup",
+    0x22: "pagedown",
+    0x26: "up",
+    0x28: "down",
+    0x25: "left",
+    0x27: "right",
+    0x2C: "printscreen",
+    0x91: "scrolllock",
+    0x13: "pause",
+    0xC0: "grave",
+    0xBD: "minus",
+    0xBB: "equal",
+    0xDB: "lbracket",
+    0xDD: "rbracket",
+    0xDC: "backslash",
+    0xBA: "semicolon",
+    0xDE: "apostrophe",
+    0xBC: "comma",
+    0xBE: "period",
+    0xBF: "slash",
+    **{0x6F + i: f"f{i}" for i in range(1, 25)},
+    **{0x60 + i: f"num{i}" for i in range(10)},
+    **{ord(c): c.lower() for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+    **{ord(c): c for c in "0123456789"},
+}
+
+_CHIP_LABELS: dict[str, str] = {
+    "rctrl": "RCtrl",
+    "lctrl": "LCtrl",
+    "ctrl": "Ctrl",
+    "ralt": "RAlt",
+    "lalt": "LAlt",
+    "alt": "Alt",
+    "rshift": "RShift",
+    "lshift": "LShift",
+    "shift": "Shift",
+    "rwin": "RWin",
+    "lwin": "LWin",
+    "win": "Win",
+    "capslock": "CapsLock",
+    "printscreen": "PrtSc",
+    "scrolllock": "ScrollLock",
+    "pageup": "PgUp",
+    "pagedown": "PgDn",
+    "grave": "`",
+    "minus": "-",
+    "equal": "=",
+    "lbracket": "[",
+    "rbracket": "]",
+    "backslash": "\\",
+    "semicolon": ";",
+    "apostrophe": "'",
+    "comma": ",",
+    "period": ".",
+    "slash": "/",
 }
 
 MODIFIER_ALIAS_GROUPS: dict[str, tuple[int, ...]] = {
@@ -37,6 +141,57 @@ MODIFIER_ALIAS_GROUPS: dict[str, tuple[int, ...]] = {
     "shift": (0xA0, 0xA1, 0x10),
     "win": (0x5B, 0x5C),
 }
+
+
+def normalize_hotkey_mode(mode: str | None) -> str:
+    """Normalize activation mode string to double_tap, single_key, or chord."""
+    if not isinstance(mode, str):
+        return "double_tap"
+    cleaned = mode.strip().lower()
+    return cleaned if cleaned in HOTKEY_MODES else "double_tap"
+
+
+def split_hotkey_keys(spec: str) -> list[str]:
+    """Split a hotkey string such as 'lctrl+lalt+space' into normalized key names."""
+    return [part.strip().lower() for part in str(spec or "").split("+") if part.strip()]
+
+
+def join_hotkey_keys(keys: list[str]) -> str:
+    """Join canonical key names cleanly with '+' separators."""
+    return "+".join(k.strip().lower() for k in keys if k.strip())
+
+
+def vk_to_key_name(vk: int) -> str | None:
+    """Map a Win32 virtual key code back to P-Tater's canonical lowercase key name."""
+    return _VK_TO_NAME.get(int(vk))
+
+
+def format_key_chip(name: str) -> str:
+    """Return a clean human-readable keycap label for a canonical key name."""
+    key = name.strip().lower()
+    if not key:
+        return ""
+    if key in _CHIP_LABELS:
+        return _CHIP_LABELS[key]
+    if key.startswith("f") and key[1:].isdigit():
+        return key.upper()
+    if key.startswith("num") and key[3:].isdigit():
+        return f"Num {key[3:]}"
+    if len(key) == 1:
+        return key.upper()
+    return key.capitalize()
+
+
+def format_hotkey_display(hotkey_mode: str, hotkey_key: str) -> str:
+    """Format a user-friendly summary of the configured activation mode and keys."""
+    mode = normalize_hotkey_mode(hotkey_mode)
+    keys = split_hotkey_keys(hotkey_key)
+    if not keys:
+        keys = ["rctrl"]
+    if mode in ("double_tap", "single_key"):
+        chips = format_key_chip(keys[0])
+        return f"Double-tap {chips}" if mode == "double_tap" else chips
+    return " + ".join(format_key_chip(k) for k in keys[:MAX_CHORD_KEYS])
 
 
 def resolve_vk(name: str) -> int:
@@ -161,9 +316,13 @@ class ChordDetector:
 
 
 def build_detector(hotkey_mode: str, hotkey_key: str, double_tap_ms: int = 380):
-    if hotkey_mode == "double_tap":
-        return DoubleTapDetector(resolve_vk(hotkey_key), threshold_ms=double_tap_ms)
-    return ChordDetector(hotkey_key)
+    mode = normalize_hotkey_mode(hotkey_mode)
+    keys = split_hotkey_keys(hotkey_key) or ["rctrl"]
+    if mode == "double_tap":
+        return DoubleTapDetector(resolve_vk(keys[0]), threshold_ms=double_tap_ms)
+    if mode == "single_key":
+        return ChordDetector(keys[0])
+    return ChordDetector(join_hotkey_keys(keys[:MAX_CHORD_KEYS]))
 
 
 class GlobalHotkeyListener:
@@ -186,6 +345,7 @@ class GlobalHotkeyListener:
         self._detector = build_detector(hotkey_mode, hotkey_key, double_tap_ms)
         self._on_trigger = on_trigger
         self._lock = threading.Lock()
+        self._suspended = False
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
         self._hook_handle = None
@@ -195,6 +355,12 @@ class GlobalHotkeyListener:
     def reconfigure(self, hotkey_mode: str, hotkey_key: str, double_tap_ms: int) -> None:
         with self._lock:
             self._detector = build_detector(hotkey_mode, hotkey_key, double_tap_ms)
+
+    def set_suspended(self, suspended: bool) -> None:
+        """Pause or resume hook dispatch (used while capturing keybinds in Settings)."""
+        with self._lock:
+            self._suspended = bool(suspended)
+            self._detector.reset()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -248,7 +414,10 @@ class GlobalHotkeyListener:
                     is_down = w_param in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
                     now_s = time.monotonic()
                     with self._lock:
-                        triggered = self._detector.process_event(int(kb.vkCode), is_down, now_s)
+                        if self._suspended:
+                            triggered = False
+                        else:
+                            triggered = self._detector.process_event(int(kb.vkCode), is_down, now_s)
                     if triggered:
                         try:
                             self._on_trigger()

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ptater.denoiser import normalize_suppression_level
+from ptater.hotkey import normalize_hotkey_mode
 
 
 def get_app_data_dir() -> Path:
@@ -58,6 +59,8 @@ def load_config(path: Path | None = None) -> AppConfig:
 
     valid_keys = {f.name for f in fields(AppConfig)}
     filtered = {k: v for k, v in raw.items() if k in valid_keys}
+    if "hotkey_mode" in filtered:
+        filtered["hotkey_mode"] = normalize_hotkey_mode(filtered["hotkey_mode"])
     if "noise_suppression" in filtered:
         filtered["noise_suppression"] = normalize_suppression_level(filtered["noise_suppression"])
     return AppConfig(**filtered)
