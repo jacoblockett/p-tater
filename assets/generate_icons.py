@@ -42,7 +42,7 @@ def main() -> None:
         append_images=ico_frames[:-1],
     )
 
-    tray_png = render_svg_to_image(tray_svg, 64)
+    tray_png = render_svg_to_image(tray_svg, 128)
     tray_png.save(assets_dir / "potato_tray.png", format="PNG")
     print("Generated potato.png, potato.ico, and potato_tray.png")
 
