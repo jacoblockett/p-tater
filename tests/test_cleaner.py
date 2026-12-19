@@ -76,7 +76,8 @@ def test_pause_timestamps_pivot_and_single_stream_no_paragraph_breaks(cleaner: P
         WordSpan("let's", 5.5, 5.7), WordSpan("open", 5.7, 5.9), WordSpan("settings", 5.9, 6.2),
     ]
     res = cleaner.clean(" ".join(w.text for w in words), words=words)
-    assert "the—" in res.text
+    assert "—" not in res.text
+    assert "the," in res.text
     assert "\n" not in res.text
     assert "Let's open settings." in res.text
 

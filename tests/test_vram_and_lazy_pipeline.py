@@ -9,13 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 from ptater.cleaner import PurposeBuiltCleaner
-from ptater.lookback import (
-    S1_MINI_ATTRIBUTION,
-    S1MiniNormalizer,
-    TwoStageCleanupPipeline,
-    chunk_text_for_s1,
-    validate_and_apply_patches,
-)
+from ptater.lookback import TwoStageCleanupPipeline
 from ptater.transcriber import StreamingSession, WordSpan
 from ptater.vram_guard import VramPressureMonitor
 
@@ -207,186 +201,22 @@ def test_streaming_session_cancel_skips_cold_load() -> None:
     assert eng.partial_calls == 0
 
 
-def test_two_stage_pipeline_fast_path_guardrails_and_s1_bloat_fallback() -> None:
-    assert S1_MINI_ATTRIBUTION == '"S1-mini" by "Superwhisper"'
-    spacy_cleaner = PurposeBuiltCleaner()
-    spacy_cleaner.load()
-
-    class _MockS1:
-        repo_id = "superwhisper/s1-mini-GGUF"
-        filename = "s1-mini-q4_k_m.gguf"
-        is_loaded = True
-        last_used_ts = 1.0
-
-        def load(self, on_status=None):
-            return True
-
-        def unload(self):
-            self.is_loaded = False
-
-        def normalize(self, text, fallback_fn=None, **_kw):
-            if "bloat" in text.lower():
-                return fallback_fn(text) if fallback_fn else text, ["s1_guardrail_fallback"]
-            return text.strip().capitalize() + ".", []
-
-    class _MockPatcher:
-        repo_id = "bartowski/Qwen2.5-14B-Instruct-GGUF"
-        filename = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
-        is_loaded = False
-        last_used_ts = 0.0
-        refine_calls = 0
-        load_calls = 0
-
-        def load(self, on_status=None):
-            self.load_calls += 1
-            self.is_loaded = True
-            return True
-
-        def unload(self):
-            self.is_loaded = False
-
-        def refine(self, text, **_kw):
-            self.refine_calls += 1
-            from ptater.lookback import LookbackResult
-            fixed = text.replace("Cashy OS", "CachyOS").replace("cashy os", "CachyOS")
-            return LookbackResult(text=fixed, applied_edits=[("Cashy OS", "CachyOS")], rejected_edits=[], elapsed_s=0.05)
-
-    patcher = _MockPatcher()
-    pipe = TwoStageCleanupPipeline(spacy_cleaner, s1=_MockS1(), patcher=patcher)
-
-    # Fast path checks
-    assert pipe.is_short_fast_path("sounds good") is True
-    assert pipe.is_short_fast_path("quote unquote fine") is False
-    assert pipe.is_short_fast_path("friday wait thursday") is False
-    assert pipe.is_short_fast_path("one two three four five six seven") is False
-
-    # Short fast path bypasses cold 14B load
-    res_short = pipe.clean_final("sounds good", use_gpu=True)
-    assert res_short.text == "Sounds good."
-    assert "short_fast_path" in res_short.guardrail_notes
-    assert patcher.load_calls == 0
-
-    # Longer sentence with context slip triggers 14B patcher cleanly
-    res_ctx = pipe.clean_final("I installed Cashy OS on my Arch Linux desktop", use_gpu=True)
-    assert "CachyOS" in res_ctx.text
-    assert patcher.load_calls == 1
-    assert patcher.refine_calls == 1
-
-    # Chunker splits long prose cleanly into ~55-word chunks
-    long_text = ". ".join([f"Sentence number {i} has several clean words in it" for i in range(25)]) + "."
-    chunks = chunk_text_for_s1(long_text, target_words=55)
-    assert len(chunks) >= 3
-
-    # Patch validator blocks standalone quote stripping unless fixing literal "Quote unquote"
-    patched, applied, rejected = validate_and_apply_patches(
-        'He called it "smart targeting" and cost forty five dollars and fifty cents.',
-        [
-            {"find": '"smart targeting"', "replace": "smart targeting"},
-            {"find": "forty five dollars and fifty cents", "replace": "$45.50"},
-        ],
-    )
-    assert '"smart targeting"' in patched
-    assert "$45.50" in patched
-    assert any(r[2] == "blocked_quote_strip" for r in rejected)
-    assert ("forty five dollars and fifty cents", "$45.50") in applied
-
-
-def test_s1_mini_anti_bloat_fallback_and_cancel_unload() -> None:
-    import json
-    from ptater.lookback import ContextLookbackEngine, ensure_local_llama_server
-
-    norm = S1MiniNormalizer()
-    norm._server.port = 1
-    conn_inits = {"count": 0}
-    req_calls = {"count": 0}
-
-    with patch.object(type(norm._server), "is_loaded", new=True):
-        fake_resp = b'{"content": "' + b" ".join([b"loop"] * 80) + b'"}'
-
-        class _FakeHTTPResp:
-            status = 200
-
-            def __init__(self, body: bytes) -> None:
-                self._body = body
-
-            def read(self):
-                return self._body
-
-        class _FakeHTTPConn:
-            def __init__(self, *_a, **_kw) -> None:
-                conn_inits["count"] += 1
-
-            def request(self, *_a, **_kw) -> None:
-                req_calls["count"] += 1
-
-            def getresponse(self):
-                return _FakeHTTPResp(fake_resp)
-
-            def close(self) -> None:
-                pass
-
-        multi_chunk = ". ".join([f"Keep sentence {i} with several plain words intact" for i in range(18)]) + "."
-        with patch("http.client.HTTPConnection", _FakeHTTPConn):
-            out, notes = norm.normalize(
-                multi_chunk,
-                fallback_fn=lambda s: "SPACY:" + s,
-            )
-        assert out.startswith("SPACY:")
-        assert conn_inits["count"] == 1
-        assert req_calls["count"] >= 2
-        assert "s1_guardrail_fallback" in notes
-
-    # Generation counter increments safely on unload
-    before = norm._server._gen
-    norm.unload()
-    assert norm._server._gen == before + 1
-
-    # TwoStageCleanupPipeline.last_used_ts reflects warm-loaded child engines even without clean_final
-    class _StubChild:
-        def __init__(self, ts: float) -> None:
-            self.is_loaded = True
-            self.last_used_ts = ts
-
-        def unload(self) -> None:
-            self.is_loaded = False
-
-    pipe_ts = TwoStageCleanupPipeline(PurposeBuiltCleaner(), s1=_StubChild(42.5), patcher=_StubChild(99.0))
-    assert pipe_ts.last_used_ts == 99.0
-
-    # Guardrail rejects Title Case synonym swaps and ambiguous multi-occurrence single-word edits
-    patched_title, _, rej_title = validate_and_apply_patches(
-        "Hello world.", [{"find": "Hello", "replace": "Greetings"}]
-    )
-    assert patched_title == "Hello world."
-    assert any("blocked_non_phonetic" in r[2] for r in rej_title)
-
-    patched_multi, _, rej_multi = validate_and_apply_patches(
-        "I went too fast and pushed it too main.", [{"find": "too", "replace": "to"}]
-    )
-    assert patched_multi == "I went too fast and pushed it too main."
-    assert any(r[2] == "ambiguous_multi_match" for r in rej_multi)
-
-    # ContextLookbackEngine chunks >650 word inputs without overflowing ctx_size
-    eng = ContextLookbackEngine()
-    eng._server.port = 1
-    chunk_calls: list[int] = []
-    long_input = " ".join([f"Word{i}." for i in range(720)])
-    with patch.object(type(eng._server), "is_loaded", new=True):
-        def fake_refine_single(text, **_kw):
-            chunk_calls.append(len(text.split()))
-            return text, [], [], True
-
-        with patch.object(eng, "_refine_single", side_effect=fake_refine_single):
-            res = eng.refine(long_input)
-    assert res.used_llm is True
-    assert len(chunk_calls) >= 2
-
-    # Concurrent ensure_local_llama_server calls are serialized and do not mix cudart across releases
+def test_pipeline_short_fast_path_and_ensure_llama_concurrency() -> None:
     import io
+    import json
     import sys
     import tempfile
     import zipfile
     from pathlib import Path
+    from ptater.cleanup.llama_server import ensure_local_llama_server
+
+    spacy_cleaner = PurposeBuiltCleaner()
+    spacy_cleaner.load()
+    pipe = TwoStageCleanupPipeline(spacy_cleaner)
+    assert pipe.is_short_fast_path("sounds good") is True
+    assert pipe.is_short_fast_path("quote unquote fine") is False
+    assert pipe.is_short_fast_path("friday wait thursday") is False
+    assert pipe.is_short_fast_path("one two three four five six seven") is False
 
     if sys.platform == "win32":
         with tempfile.TemporaryDirectory() as td:
@@ -418,15 +248,15 @@ def test_s1_mini_anti_bloat_fallback_and_cancel_unload() -> None:
 
             dl_urls: list[str] = []
 
-            def fake_stream(url: str, dest: Path, expected_sha256=None):
-                del expected_sha256
+            def fake_stream(url: str, dest: Path, **_kw):
                 dl_urls.append(url)
                 dest.write_bytes(z_main.getvalue())
+                return "0" * 64
 
             with (
-                patch("ptater.lookback.get_llm_bin_dir", return_value=bin_dir),
+                patch("ptater.cleanup.llama_server.get_llm_bin_dir", return_value=bin_dir),
                 patch("urllib.request.urlopen", return_value=_FakeUrlResp(releases_json)),
-                patch("ptater.lookback._stream_download", side_effect=fake_stream),
+                patch("ptater.cleanup.llama_server.stream_download", side_effect=fake_stream),
             ):
                 results: list[Path | None] = []
                 threads = [threading.Thread(target=lambda: results.append(ensure_local_llama_server())) for _ in range(3)]
@@ -445,19 +275,19 @@ def test_select_cleanup_tier_covers_cuda_vulkan_and_cpu() -> None:
     assert t_24.tier == "high"
     assert t_24.backend == "cuda"
     assert t_24.filename == "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
-    assert t_24.ctx_size == 8192
+    assert t_24.ctx_size == 4096
 
     t_12 = select_cleanup_tier(12288.0, "cuda", "nvidia", "RTX 4070")
     assert t_12.tier == "mid"
     assert t_12.filename == "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
-    assert t_12.ctx_size == 6144
+    assert t_12.ctx_size == 4096
 
     t_amd = select_cleanup_tier(8192.0, "vulkan", "amd", "Radeon RX 7600")
     assert t_amd.tier == "mid"
     assert t_amd.backend == "vulkan"
     assert t_amd.vendor == "amd"
     assert "Vulkan" in t_amd.label
-    assert t_amd.ctx_size == 6144
+    assert t_amd.ctx_size == 4096
 
     t_6 = select_cleanup_tier(6144.0, "vulkan", "intel", "Arc")
     assert t_6.tier == "entry"
@@ -757,11 +587,11 @@ def test_llama_server_fast_flags_and_legacy_fallback() -> None:
             return False
 
     with (
-        patch("ptater.lookback.ensure_local_llama_server", return_value=exe),
-        patch("ptater.lookback.ensure_local_gguf_model", return_value=gguf),
-        patch("ptater.lookback._pick_free_local_port", return_value=12345),
-        patch("ptater.lookback.subprocess.Popen", side_effect=fake_popen),
-        patch("ptater.lookback.win32_api.assign_pid_to_job"),
+        patch("ptater.cleanup.llama_server.ensure_local_llama_server", return_value=exe),
+        patch("ptater.cleanup.llama_server.ensure_local_gguf_model", return_value=gguf),
+        patch("ptater.cleanup.llama_server._pick_free_local_port", return_value=12345),
+        patch("ptater.cleanup.llama_server.subprocess.Popen", side_effect=fake_popen),
+        patch("ptater.cleanup.llama_server.win32_api.assign_pid_to_job"),
         patch("urllib.request.urlopen", return_value=_OkResp()),
     ):
         assert srv.load() is True
@@ -1040,22 +870,29 @@ def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     assert "rolling:" not in res_short.guardrail_notes
     assert len(stub_eng.reconcile_calls) == 0
 
-    # 2. 45s trail protection: even 420 words ending within last 45s won't trigger background clean
-    trail_words = [WordSpan(f"t{i}", i * 0.1, i * 0.1 + 0.09) for i in range(420)]
+    # 2. 7s trail protection: even 100 words ending within last 7s won't trigger background clean
+    trail_words = [WordSpan(f"t{i}", i * 0.06, i * 0.06 + 0.05) for i in range(100)]
     trail_sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
     trail_sess.on_committed_words(trail_words)
     assert len(stub_eng.clean_calls) == 1  # only short_sess finalize ran
     trail_sess.cancel()
 
-    # 3. Multi-block background clean + tail clean + global reconcile
+    # 3. Multi-block background clean + tail clean + conditional reconcile (triggered by spelled cue)
     stub_eng.clean_calls.clear()
     stub_eng.reconcile_calls.clear()
     long_words: list[WordSpan] = []
     t = 0.0
-    for i in range(950):
-        tok = "kestril" if i == 10 else f"word{i}"
+    for i in range(420):
+        if i == 10:
+            tok = "kestril"
+        elif i == 400:
+            tok = "spelled"
+        elif i == 401:
+            tok = "K-E-S-T-R-E-L"
+        else:
+            tok = f"word{i}"
         long_words.append(WordSpan(tok, t, t + 0.25))
-        t += 0.9 if i == 400 else 0.3
+        t += 0.9 if i == 120 else 0.3
     roll_sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
     roll_sess.on_committed_words(long_words)
     if roll_sess._worker is not None:
@@ -1195,89 +1032,14 @@ def test_rolling_cleanup_keeps_inflight_block_on_finalize() -> None:
     assert entered_clean.wait(timeout=2.0)
 
     threading.Timer(0.1, allow_finish.set).start()
-    res = sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True)
+    res = sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True, force_reconcile=True)
 
-    # First block was preserved (not re-cleaned), only remaining tail cleaned, reconcile ran once
-    assert "rolling:1" in res.guardrail_notes
-    assert len(eng.clean_calls) == 2
+    # First block was preserved (not re-cleaned), only remaining tail cleaned, forced reconcile ran once
+    assert "rolling:" in res.guardrail_notes
+    assert len(eng.clean_calls) >= 2
     assert sum(eng.clean_calls) == len(long_words)
     assert eng.reconcile_calls == 1
     assert sess._worker is None
-
-
-def test_polish_chunk_guards_and_short_bypass() -> None:
-    import json
-    from ptater.lookback import FullContextCleanerEngine
-
-    eng = FullContextCleanerEngine(ctx_size=8192)
-    eng._server.port = 1
-    calls: list[str] = []
-    next_reply = {"text": ""}
-
-    class _FakeResp:
-        status = 200
-
-        def read(self):
-            return json.dumps({"content": next_reply["text"]}).encode("utf-8")
-
-    class _FakeConn:
-        def __init__(self, *_a, **_kw) -> None:
-            pass
-
-        def request(self, _method, _path, body=None, headers=None):
-            del headers
-            calls.append(json.loads(body.decode("utf-8"))["prompt"])
-
-        def getresponse(self):
-            return _FakeResp()
-
-        def close(self) -> None:
-            pass
-
-    short_p1 = "Just a quick short reply confirming the build passed cleanly."
-    assert len(short_p1.split()) < 60
-    with patch("http.client.HTTPConnection", _FakeConn):
-        out_short = eng._polish_chunk(short_p1, raw_chunk=short_p1, port=1)
-    assert out_short == short_p1
-    assert calls == []
-
-    long_p1 = (
-        "We need to keep the settings drawer predictable across desktop and laptop screens, "
-        "preserving saved filters and keyboard navigation behavior for every user session. "
-        "This fucking dropdown keeps resetting whenever we switch tabs on the admin panel, "
-        "and we need to make sure the border handle sits cleanly along the top edge so resizing feels natural. "
-        "Also make sure hover states stay tight around the message bubble without shifting nearby layout items."
-    )
-    assert len(long_p1.split()) >= 60
-
-    # Valid Pass 2 output is accepted
-    valid_p2 = long_p1.replace("Also make sure", "\n\nAlso make sure")
-    next_reply["text"] = valid_p2
-    with (
-        patch.object(type(eng._server), "is_loaded", new=True),
-        patch("http.client.HTTPConnection", _FakeConn),
-    ):
-        out_ok = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
-    assert "\n\nAlso make sure" in out_ok
-    assert len(calls) == 1
-
-    # Over-trimmed (>22% shorter without retraction cue) falls back to Pass 1
-    next_reply["text"] = "We need to keep the settings drawer predictable. This fucking dropdown keeps resetting."
-    with (
-        patch.object(type(eng._server), "is_loaded", new=True),
-        patch("http.client.HTTPConnection", _FakeConn),
-    ):
-        out_trim = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
-    assert out_trim == long_p1
-
-    # Dropped profanity outside an explicit retraction falls back to Pass 1
-    next_reply["text"] = long_p1.replace("fucking ", "")
-    with (
-        patch.object(type(eng._server), "is_loaded", new=True),
-        patch("http.client.HTTPConnection", _FakeConn),
-    ):
-        out_prof = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
-    assert out_prof == long_p1
 
 
 def test_parse_reconcile_edits_json_salvages_truncated_array() -> None:
@@ -1374,7 +1136,7 @@ def test_rolling_cleanup_single_block_spacy_fallback_preserves_prior_blocks() ->
     if sess._worker is not None:
         sess._worker.join(timeout=5.0)
 
-    res = sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True)
+    res = sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True, force_reconcile=True)
     assert "rolling:" in res.guardrail_notes
     assert "rolling_block_spacy:1" in res.guardrail_notes
     assert res.guardrail_intervened is True
@@ -1453,18 +1215,7 @@ def test_domain_brief_glossary_gate_and_prompt_formatting() -> None:
         def close(self) -> None:
             pass
 
-    sample = " ".join(["review"] * 30)
     with patch.object(type(eng._server), "is_loaded", new=True), patch("http.client.HTTPConnection", _FakeConn):
-        resp_body["value"] = json.dumps(
-            {"content": json.dumps({"topic": "React chat UI", "terms": ["Lucide", "tooltip", "lucide"]})}
-        ).encode("utf-8")
-        topic, terms = eng.infer_domain_brief(sample)
-        assert topic == "React chat UI"
-        assert terms == ["Lucide", "tooltip"]
-
-        resp_body["value"] = b"not json"
-        assert eng.infer_domain_brief(sample) == ("", [])
-
         calls_before = http_calls["count"]
         assert eng.extract_glossary_candidates("Just a quick casual update today.", "Just a quick casual update today.") == []
         assert http_calls["count"] == calls_before

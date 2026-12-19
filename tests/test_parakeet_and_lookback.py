@@ -9,7 +9,6 @@ import pytest
 
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.config import AppConfig, load_config, save_config
-from ptater.lookback import validate_and_apply_patches
 from ptater.transcriber import (
     _PARAKEET_MODEL_FILES,
     WordSpan,
@@ -122,33 +121,6 @@ def test_cleaner_long_pause_dangling_words_and_decimals() -> None:
     dec_res = cleaner.clean("We spent 2 .2 % and saw quote unable to open file unquote.")
     assert "2.2%" in dec_res.text
     assert "quote unable to open file unquote" in dec_res.text
-
-
-def test_validate_and_apply_patches_guardrails() -> None:
-    text = (
-        "This shit is fucking broken in CashyOS with cube control and my viscous personality "
-        "which caused quote unable to open file unquote."
-    )
-    candidate_edits = [
-        {"find": "CashyOS", "replace": "CachyOS"},
-        {"find": "cube control", "replace": "kubectl"},
-        {"find": "viscous personality", "replace": "vicious personality"},
-        {"find": "quote unable to open file unquote", "replace": '"unable to open file"'},
-        {"find": "fucking broken", "replace": "very broken"},  # blocked profanity
-        {"find": "broken in", "replace": "damaged inside"},  # blocked synonym
-        {"find": "two", "replace": "2.2"},  # blocked non-matching
-    ]
-    out, applied, rejected = validate_and_apply_patches(
-        text, candidate_edits, vocabulary=["CachyOS", "kubectl"]
-    )
-    assert "fucking broken" in out
-    assert "CachyOS" in out
-    assert "kubectl" in out
-    assert "vicious personality" in out
-    assert '"unable to open file"' in out
-    assert ("CashyOS", "CachyOS") in applied
-    assert any(r[0] == "fucking broken" and r[2] == "profanity_changed" for r in rejected)
-    assert any(r[0] == "broken in" for r in rejected)
 
 
 def test_config_and_settings_dialog_asr_engine_and_custom_vocab(tmp_path: Path) -> None:

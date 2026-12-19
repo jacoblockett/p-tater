@@ -1,0 +1,204 @@
+"""Unit tests for metrics persistence, llama-server keep-alive/diagnostics, rolling geometry, and bug fixes."""
+
+from __future__ import annotations
+
+import http.client
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from ptater.app import _is_whisper_engine
+from ptater.asr_worker import SubprocessASREngine, SubprocessParakeetEngine
+from ptater.cleanup.llama_server import LlamaServerProcess
+from ptater.cleanup.pipeline import _join_cleaned_blocks, _reconcile_reason
+from ptater.cleanup.verifier import verify_cleaned_transcript
+from ptater.metrics import DictationMetrics, MetricsStore, format_metrics_log_line
+from ptater.phonetic import PhoneticCandidate
+from ptater.transcriber import StreamingSession, WhisperEngine, WordSpan
+
+
+def test_metrics_store_writes_jsonl_and_rotates(tmp_path: Path) -> None:
+    path = tmp_path / "metrics.jsonl"
+    store = MetricsStore(path, max_bytes=1024)
+    m = DictationMetrics(
+        duration_s=150.2,
+        raw_words=320,
+        clean_words=285,
+        mode="cleaned",
+        asr_engine="parakeet",
+        asr_model="nemo-parakeet-tdt-0.6b-v2",
+        asr_device="cuda",
+        cleanup_tier="high",
+        cleanup_model="Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+        llama_fast_flags=True,
+        rolling_blocks=2,
+        tail_words=28,
+        reconcile_ran=False,
+        llama_tok_per_s=62.5,
+        total_stop_to_paste_ms=640.0,
+    )
+    line = format_metrics_log_line(m)
+    assert "reconcile=skip" in line
+    assert "tok/s=62.5" in line
+
+    for _ in range(5):
+        store.record(m)
+    assert path.is_file()
+    backup = tmp_path / "metrics.jsonl.1"
+    assert backup.is_file()
+    parsed = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    assert parsed["raw_words"] == 320
+    assert parsed["llama_fast_flags"] is True
+    assert parsed["ts"]
+
+
+def test_llama_server_single_slot_and_keep_alive_reconnect() -> None:
+    srv = LlamaServerProcess("repo/m", "Qwen2.5-14B-Instruct-Q4_K_M.gguf", ctx_size=4096)
+    cmd = srv._build_launch_cmd(Path("llama-server.exe"), Path("m.gguf"), 9999, use_fast_flags=True)
+    assert "-np" in cmd and cmd[cmd.index("-np") + 1] == "1"
+    assert "-c" in cmd and cmd[cmd.index("-c") + 1] == "4096"
+    assert "-ctk" in cmd and "q8_0" in cmd
+    assert "--spec-type" in cmd and "ngram-simple" in cmd
+
+    srv.port = 9999
+    attempts = {"count": 0}
+    conns_created = {"count": 0}
+
+    class _Resp:
+        status = 200
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {
+                    "content": "Clean text.",
+                    "timings": {
+                        "prompt_n": 100,
+                        "cache_n": 400,
+                        "predicted_n": 12,
+                        "prompt_ms": 20.0,
+                        "predicted_ms": 200.0,
+                        "predicted_per_second": 60.0,
+                    },
+                }
+            ).encode("utf-8")
+
+    class _FakeConn:
+        def __init__(self, *_a, **_kw) -> None:
+            conns_created["count"] += 1
+
+        def request(self, *_a, **_kw) -> None:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise http.client.RemoteDisconnected("stale keep-alive")
+
+        def getresponse(self) -> _Resp:
+            return _Resp()
+
+        def close(self) -> None:
+            pass
+
+    with patch("http.client.HTTPConnection", _FakeConn):
+        r1 = srv.post_completion({"prompt": "hi"})
+        r2 = srv.post_completion({"prompt": "hi2"})
+    assert r1.content == "Clean text."
+    assert r1.stats.cache_n == 400
+    assert r1.stats.tok_per_s == 60.0
+    assert r2.content == "Clean text."
+    # First conn disconnected and was replaced; second call reused the replacement conn.
+    assert conns_created["count"] == 2
+    assert attempts["count"] == 3
+
+
+def test_join_cleaned_blocks_and_conditional_reconcile_gate() -> None:
+    assert _join_cleaned_blocks(["We checked the drawer.", "drawer and fixed the margin."]) == (
+        "We checked the drawer. And fixed the margin."
+    )
+    assert _join_cleaned_blocks(["We checked the", "the drawer."]) == "We checked the drawer."
+
+    # Normal multi-block recording with no spelling/retraction/term cues skips reconcile
+    assert _reconcile_reason(
+        "we updated the layout spacing and checked the dark theme colors",
+        ["We updated the layout spacing.", "And checked the dark theme colors."],
+        [],
+        [],
+    ) == ""
+
+    # Spelled-out clarification triggers reconcile
+    assert _reconcile_reason(
+        "the vendor is spelled B-L-Y-X and it arrived",
+        ["The vendor is Blyx."],
+        [],
+        [],
+    ) == "spelling_cue"
+
+    # Retraction near start of block 2 triggers reconcile
+    assert _reconcile_reason(
+        "normal text",
+        ["Paint the legs blue.", "Never mind, forget I said that. Keep the oak."],
+        [],
+        [],
+    ) == "cross_block_retraction"
+
+    # Phonetic candidate matching an earlier block triggers reconcile
+    cand = PhoneticCandidate(span="spell kit", term="SvelteKit", hint="web framework", score=0.9, source="glossary")
+    assert _reconcile_reason(
+        "plain text",
+        ["We use spell kit for the frontend.", "Now let us check backend routes."],
+        [cand],
+        [],
+    ) == "cross_block_term"
+
+
+def test_streaming_finalize_keeps_committed_prefix_under_65s() -> None:
+    class _Rec:
+        def stop(self) -> np.ndarray:
+            return np.full(16000 * 30, 0.05, dtype=np.float32)
+
+    class _Eng:
+        is_loaded = True
+        full_called = False
+        seg_calls = 0
+
+        def transcribe_full_audio(self, _audio: np.ndarray):
+            self.full_called = True
+            return [WordSpan("FULL", 0.0, 1.0)]
+
+        def transcribe_segment(self, _audio: np.ndarray, time_offset_s: float = 0.0, **_kw):
+            self.seg_calls += 1
+            return [WordSpan("tail", time_offset_s, time_offset_s + 1.0)]
+
+    eng = _Eng()
+    sess = StreamingSession(_Rec(), eng, live_preview_enabled=False)
+    sess._committed_words = [WordSpan("prefix", 0.0, 15.0)]
+    sess._active_start_sample = 16000 * 15
+
+    raw, words, dur = sess.finalize()
+    assert eng.full_called is False
+    assert eng.seg_calls == 1
+    assert raw == "prefix tail"
+    assert len(words) == 2
+    assert dur == 30.0
+    assert sess.last_finalize_stats["used_full_audio"] is False
+
+
+def test_is_whisper_engine_handles_subprocess_wrappers() -> None:
+    assert _is_whisper_engine(SubprocessASREngine("whisper", "large-v3-turbo")) is True
+    assert _is_whisper_engine(SubprocessParakeetEngine("nemo-parakeet-tdt-0.6b-v2")) is False
+    assert _is_whisper_engine(WhisperEngine("large-v3-turbo")) is True
+
+
+def test_verifier_allows_retracted_profanity_but_blocks_censorship() -> None:
+    retracted = verify_cleaned_transcript(
+        "The crash was two days ago, I don't know, fuck it, whatever. We fixed the memory leak cleanly today.",
+        "The crash was two days ago. We fixed the memory leak cleanly today.",
+    )
+    assert retracted.ok is True
+
+    censored = verify_cleaned_transcript(
+        "What in the ever-living fuck are they actually doing to make this work properly?",
+        "What are they actually doing to make this work properly?",
+    )
+    assert censored.ok is False
+    assert "profanity_censored" in censored.notes
