@@ -996,8 +996,10 @@ class StreamingSession:
     SEAL_AFTER_SILENCE_S = 10.0
     MAX_ACTIVE_CHUNK_S = 24.0
     CHUNK_OVERLAP_S = 3.5
-    HIDDEN_BG_CHUNK_S = 45.0
-    HIDDEN_BG_OVERLAP_S = 4.5
+    HIDDEN_BG_CHUNK_S = 18.0
+    HIDDEN_BG_OVERLAP_S = 3.5
+    HIDDEN_PAUSE_COMMIT_MIN_S = 10.0
+    HIDDEN_PAUSE_SILENCE_S = 1.1
     PAUSE_IDLE_AFTER_S = 1.2
     PARTIAL_INTERVAL_S = 0.55
 
@@ -1029,6 +1031,7 @@ class StreamingSession:
         self._last_speech_sample = 0
         self._final_pause_partial_emitted = False
         self._last_partial_ts = 0.0
+        self.last_finalize_stats: dict[str, object] = {}
 
     def is_live_preview_enabled(self) -> bool:
         with self._live_lock:
@@ -1187,13 +1190,17 @@ class StreamingSession:
 
             if not live_on:
                 if hasattr(self._engine, "transcribe_full_audio"):
-                    if speech_active and active_s >= self.HIDDEN_BG_CHUNK_S:
+                    if speech_active and (
+                        active_s >= self.HIDDEN_BG_CHUNK_S
+                        or (active_s >= self.HIDDEN_PAUSE_COMMIT_MIN_S and silence_s >= self.HIDDEN_PAUSE_SILENCE_S)
+                    ):
                         if self._stop_event.is_set():
                             break
+                        hit_pause = active_s < self.HIDDEN_BG_CHUNK_S
                         self._commit_slice(
                             total,
                             overlap_tail=True,
-                            keep_speech_active=True,
+                            keep_speech_active=not hit_pause,
                             overlap_s=self.HIDDEN_BG_OVERLAP_S,
                         )
                     continue
@@ -1283,9 +1290,12 @@ class StreamingSession:
 
     def finalize(self) -> tuple[str, list[WordSpan], float]:
         """Stop recording stream, wait for any in-flight engine load, and return raw words."""
+        t_start = time.monotonic()
         self._stop_event.set()
+        t_join = time.monotonic()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=8.0)
+        join_ms = (time.monotonic() - t_join) * 1000.0
 
         full_audio = self._recorder.stop()
         total_samples = int(full_audio.shape[0])
@@ -1298,13 +1308,23 @@ class StreamingSession:
             active_start = self._active_start_sample
             committed_snapshot = list(self._committed_words)
 
+        tail_ms = 0.0
+        used_full_audio = False
+        tail_samples = max(0, total_samples - active_start)
+
         if hasattr(self._engine, "transcribe_full_audio") and duration_s >= 0.12:
-            if (
-                duration_s <= 65.0
-                or not committed_snapshot
-                or (total_samples - active_start) > int(SAMPLE_RATE * 65.0)
-            ):
+            if not committed_snapshot or tail_samples > int(SAMPLE_RATE * 65.0):
+                used_full_audio = True
+                t_tail = time.monotonic()
                 final_words = self._engine.transcribe_full_audio(full_audio)
+                tail_ms = (time.monotonic() - t_tail) * 1000.0
+                self.last_finalize_stats = {
+                    "join_ms": round(join_ms, 2),
+                    "tail_ms": round(tail_ms, 2),
+                    "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+                    "used_full_audio": True,
+                    "tail_samples": total_samples,
+                }
                 raw_text = words_to_plain_text(final_words)
                 return raw_text, final_words, duration_s
 
@@ -1312,12 +1332,14 @@ class StreamingSession:
             tail = full_audio[active_start:total_samples]
             if tail.size >= int(SAMPLE_RATE * 0.12):
                 offset_s = active_start / float(SAMPLE_RATE)
+                t_tail = time.monotonic()
                 tail_words = self._engine.transcribe_segment(
                     tail,
                     time_offset_s=offset_s,
                     initial_prompt=" ".join(w.text for w in committed_snapshot[-32:]) if committed_snapshot else None,
                     fast_partial=False,
                 )
+                tail_ms = (time.monotonic() - t_tail) * 1000.0
                 if committed_snapshot and offset_s < committed_snapshot[-1].end_s:
                     committed_snapshot = stitch_overlapping_words(
                         committed_snapshot, tail_words, offset_s
@@ -1325,6 +1347,13 @@ class StreamingSession:
                 else:
                     committed_snapshot.extend(tail_words)
 
+        self.last_finalize_stats = {
+            "join_ms": round(join_ms, 2),
+            "tail_ms": round(tail_ms, 2),
+            "total_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+            "used_full_audio": used_full_audio,
+            "tail_samples": tail_samples,
+        }
         raw_text = words_to_plain_text(committed_snapshot)
         return raw_text, committed_snapshot, duration_s
 
