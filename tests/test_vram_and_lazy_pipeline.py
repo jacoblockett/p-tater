@@ -563,6 +563,10 @@ def test_build_annotated_transcript_neutralizes_breaks_and_adds_pause_cues() -> 
     no_tags = re.sub(r"\[pause [^\]]+\]", "", out)
     assert "." not in no_tags.replace("19.99", "").replace("2.2", "")
 
+    quoted = build_annotated_transcript('Keep "unlimited" and \'cause intact.')
+    assert '"unlimited"' in quoted
+    assert "'cause" in quoted
+
 
 def test_verify_cleaned_transcript_adversarial_accept_and_reject() -> None:
     from ptater.lookback import verify_cleaned_transcript
@@ -597,6 +601,10 @@ def test_verify_cleaned_transcript_adversarial_accept_and_reject() -> None:
 
     # MUST REJECT: chatbot preamble
     assert not verify_cleaned_transcript("hello world", "Here is the cleaned transcript: Hello world.").ok
+
+    # MUST PASS: legitimate leading "Okay" or "Sure" after stripping a filler
+    assert verify_cleaned_transcript("Um, okay, looks good.", "Okay, looks good.").ok is True
+    assert verify_cleaned_transcript("Uh, sure, let's do that.", "Sure, let's do that.").ok is True
 
     # MUST REJECT: leaked Active Context
     assert not verify_cleaned_transcript("hello", "[Active Context] App: Antigravity\nHello.").ok

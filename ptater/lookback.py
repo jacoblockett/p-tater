@@ -1082,7 +1082,7 @@ _ABBREV_LOW: frozenset[str] = frozenset(
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _LEAKED_PAUSE_RE = re.compile(r"\s*\[pause(?:\s+[\d.]+s)?\]\s*", re.IGNORECASE)
 _META_PREAMBLE_RE = re.compile(
-    r"^(?:sure[,!]?\s+|okay[,!]?\s+|here(?:'s| is)\s+(?:the\s+)?cleaned\b|cleaned\s+transcript\s*:|transcript\s*:|as an ai\b|i cannot\b|i can't fulfill\b)",
+    r"^(?:(?:sure|okay|certainly)[,!]?\s+)?(?:here(?:'s| is)\s+(?:the\s+)?cleaned\b|cleaned\s+transcript\s*:|transcript\s*:|as an ai\b|i cannot\b|i can't fulfill\b)",
     re.IGNORECASE,
 )
 _EUPHEMISM_MAP: dict[str, frozenset[str]] = {
@@ -1166,8 +1166,8 @@ def _strip_edge_punct(token: str) -> tuple[str, str]:
     t = token.strip()
     if not t:
         return "", ""
-    # Strip leading quotes/opening punctuation only
-    while t and t[0] in ",;:!?.…()[]{}\"'":
+    # Strip leading sentence/clause punctuation only; keep quotes, parens, and contractions intact
+    while t and t[0] in ",;:!?.…":
         t = t[1:]
     trailing = ""
     while t and t[-1] in ",;:!?.…":
@@ -1623,7 +1623,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         if not port:
             raise RuntimeError(self.last_error or "Cleanup LLM port unavailable")
 
-        chunks = chunk_text_for_full_context(annotated_text, target_words=650)
+        target_words = 500 if self._server.ctx_size <= 3072 else 650
+        chunks = chunk_text_for_full_context(annotated_text, target_words=target_words)
         if not chunks:
             return ""
         out_parts: list[str] = []
