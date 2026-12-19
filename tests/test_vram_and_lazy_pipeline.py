@@ -567,6 +567,11 @@ def test_build_annotated_transcript_neutralizes_breaks_and_adds_pause_cues() -> 
     assert '"unlimited"' in quoted
     assert "'cause" in quoted
 
+    q_keep = build_annotated_transcript("Wait, why did Canny hike prices? And what about UserJot.")
+    assert "prices?" in q_keep
+    assert "Wait," not in q_keep
+    assert "UserJot." not in q_keep
+
 
 def test_verify_cleaned_transcript_adversarial_accept_and_reject() -> None:
     from ptater.lookback import verify_cleaned_transcript
@@ -639,6 +644,17 @@ def test_verify_cleaned_transcript_adversarial_accept_and_reject() -> None:
         "Let's ship the dashboard page tomorrow morning after testing and deploy Kubernetes Prometheus Grafana alerting pipelines.",
     )
     assert res_drift.ok is False
+
+    # MUST PASS: append terminal period on non-terminal outputs, skip in terminals
+    assert verify_cleaned_transcript("Mm-hmm.", "Mm-hmm").text == "Mm-hmm."
+    term_ctx = DictationContext(app_name="Windows Terminal", is_terminal=True)
+    assert verify_cleaned_transcript("git status", "git status", context=term_ctx).text == "git status"
+
+    # MUST REJECT: punctuation collapse on long unpunctuated output
+    wall = " ".join(["word"] * 45)
+    res_punct = verify_cleaned_transcript(wall, wall)
+    assert res_punct.ok is False
+    assert "punctuation_collapse" in res_punct.notes
 
 
 def test_unified_pipeline_runs_full_context_and_falls_back_on_verifier_reject() -> None:
