@@ -444,12 +444,12 @@ def test_select_cleanup_tier_covers_cuda_vulkan_and_cpu() -> None:
     t_24 = select_cleanup_tier(24564.0, "cuda", "nvidia", "RTX 3090 Ti")
     assert t_24.tier == "high"
     assert t_24.backend == "cuda"
-    assert t_24.filename == "Qwen3-14B-Q4_K_M.gguf"
+    assert t_24.filename == "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
     assert t_24.ctx_size == 8192
 
     t_12 = select_cleanup_tier(12288.0, "cuda", "nvidia", "RTX 4070")
     assert t_12.tier == "mid"
-    assert t_12.filename == "Qwen3-8B-Q4_K_M.gguf"
+    assert t_12.filename == "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
     assert t_12.ctx_size == 6144
 
     t_amd = select_cleanup_tier(8192.0, "vulkan", "amd", "Radeon RX 7600")
@@ -461,7 +461,7 @@ def test_select_cleanup_tier_covers_cuda_vulkan_and_cpu() -> None:
 
     t_6 = select_cleanup_tier(6144.0, "vulkan", "intel", "Arc")
     assert t_6.tier == "entry"
-    assert t_6.filename == "Qwen3-4B-Q4_K_M.gguf"
+    assert t_6.filename == "Qwen2.5-3B-Instruct-Q4_K_M.gguf"
     assert t_6.ctx_size == 4096
 
     t_low = select_cleanup_tier(2048.0, "vulkan", "intel", "iGPU")
@@ -959,6 +959,20 @@ def test_validate_and_apply_reconcile_patches_guardrails() -> None:
     assert "the subject line of the initial open request" in p_df
     assert len(app_df) == 1 and not rej_df
 
+    # Duplicate (find, replace) entries are deduplicated instead of logged as overlapping_span rejects
+    p_dup, app_dup, rej_dup = validate_and_apply_reconcile_patches(
+        "At the start of the project we tested Kes Trail early in staging and checked Kes Trail again in production before spelling K-E-S-T-R-E-L, Kestrel.",
+        [
+            {"find": "Kes Trail", "replace": "Kestrel"},
+            {"find": "Kes Trail", "replace": "Kestrel"},
+            {"find": "Kes Trail", "replace": "Kestrel"},
+        ],
+    )
+    assert "Kes Trail" not in p_dup
+    assert p_dup.count("Kestrel") == 3
+    assert len(app_dup) == 2
+    assert rej_dup == []
+
 
 def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     import json
@@ -1189,3 +1203,78 @@ def test_rolling_cleanup_keeps_inflight_block_on_finalize() -> None:
     assert sum(eng.clean_calls) == len(long_words)
     assert eng.reconcile_calls == 1
     assert sess._worker is None
+
+
+def test_polish_chunk_guards_and_short_bypass() -> None:
+    import json
+    from ptater.lookback import FullContextCleanerEngine
+
+    eng = FullContextCleanerEngine(ctx_size=8192)
+    eng._server.port = 1
+    calls: list[str] = []
+    next_reply = {"text": ""}
+
+    class _FakeResp:
+        status = 200
+
+        def read(self):
+            return json.dumps({"content": next_reply["text"]}).encode("utf-8")
+
+    class _FakeConn:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, _method, _path, body=None, headers=None):
+            del headers
+            calls.append(json.loads(body.decode("utf-8"))["prompt"])
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    short_p1 = "Just a quick short reply confirming the build passed cleanly."
+    assert len(short_p1.split()) < 60
+    with patch("http.client.HTTPConnection", _FakeConn):
+        out_short = eng._polish_chunk(short_p1, raw_chunk=short_p1, port=1)
+    assert out_short == short_p1
+    assert calls == []
+
+    long_p1 = (
+        "We need to keep the settings drawer predictable across desktop and laptop screens, "
+        "preserving saved filters and keyboard navigation behavior for every user session. "
+        "This fucking dropdown keeps resetting whenever we switch tabs on the admin panel, "
+        "and we need to make sure the border handle sits cleanly along the top edge so resizing feels natural. "
+        "Also make sure hover states stay tight around the message bubble without shifting nearby layout items."
+    )
+    assert len(long_p1.split()) >= 60
+
+    # Valid Pass 2 output is accepted
+    valid_p2 = long_p1.replace("Also make sure", "\n\nAlso make sure")
+    next_reply["text"] = valid_p2
+    with (
+        patch.object(type(eng._server), "is_loaded", new=True),
+        patch("http.client.HTTPConnection", _FakeConn),
+    ):
+        out_ok = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
+    assert "\n\nAlso make sure" in out_ok
+    assert len(calls) == 1
+
+    # Over-trimmed (>22% shorter without retraction cue) falls back to Pass 1
+    next_reply["text"] = "We need to keep the settings drawer predictable. This fucking dropdown keeps resetting."
+    with (
+        patch.object(type(eng._server), "is_loaded", new=True),
+        patch("http.client.HTTPConnection", _FakeConn),
+    ):
+        out_trim = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
+    assert out_trim == long_p1
+
+    # Dropped profanity outside an explicit retraction falls back to Pass 1
+    next_reply["text"] = long_p1.replace("fucking ", "")
+    with (
+        patch.object(type(eng._server), "is_loaded", new=True),
+        patch("http.client.HTTPConnection", _FakeConn),
+    ):
+        out_prof = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
+    assert out_prof == long_p1

@@ -7,8 +7,8 @@ P-Tater Third-Party Notices and Model Attributions
    Notice: Includes quantized weights for "S1-mini" by "Superwhisper" for local
    transcript formatting and disfluency cleanup.
 
-2. Qwen3 (4B / 8B / 14B) & Qwen2.5-14B-Instruct
-   Source: Qwen/Qwen3-4B-GGUF, Qwen/Qwen3-8B-GGUF, Qwen/Qwen3-14B-GGUF, and bartowski/Qwen2.5-14B-Instruct-GGUF
+2. Qwen2.5-Instruct (3B / 7B / 14B) & Qwen3 (4B / 8B / 14B)
+   Source: bartowski/Qwen2.5-3B-Instruct-GGUF, bartowski/Qwen2.5-7B-Instruct-GGUF, bartowski/Qwen2.5-14B-Instruct-GGUF, Qwen/Qwen3-4B-GGUF, Qwen/Qwen3-8B-GGUF, and Qwen/Qwen3-14B-GGUF
    License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
 3. NVIDIA Parakeet TDT 0.6B v2

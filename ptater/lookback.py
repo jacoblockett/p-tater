@@ -40,8 +40,8 @@ S1_MINI_REPO = "superwhisper/s1-mini-GGUF"
 S1_MINI_GGUF = "s1-mini-q4_k_m.gguf"
 S1_MINI_ATTRIBUTION = '"S1-mini" by "Superwhisper"'
 
-DEFAULT_LOOKBACK_REPO = "Qwen/Qwen3-14B-GGUF"
-DEFAULT_LOOKBACK_GGUF = "Qwen3-14B-Q4_K_M.gguf"
+DEFAULT_LOOKBACK_REPO = "bartowski/Qwen2.5-14B-Instruct-GGUF"
+DEFAULT_LOOKBACK_GGUF = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
 
 CLEANUP_SYSTEM_PROMPT = (
     "You are an expert speech-to-text transcript editor.\n"
@@ -54,7 +54,7 @@ CLEANUP_SYSTEM_PROMPT = (
     "5. Strip EVERY hesitation (um, uh, er, erm, hmm, while preserving affirmative 'Mm-hmm.') and remove spoken filler padding ('you know', 'I mean', filler 'like') aggressively whenever the sentence reads more cleanly without it, keeping only meaningful uses.\n"
     "6. Collapse ALL immediate stutters, repeated words/phrases, and abandoned false starts, keeping ONLY the speaker's final intended phrasing. When the speaker backtracks ('not X, Y', 'actually wait no, ...') or explicitly retracts a throwaway remark ('never mind, forget that', 'scratch that', 'ignore what I just said'), DELETE BOTH the retracted remark AND the retraction phrase completely.\n"
     "7. Fix clear phonetic ASR mishears and context-wrong homophones proven by surrounding sentences or read-only Active Context (software, library, and CLI names, UI terms, homophones). Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
-    "8. Use blank lines (\\n\\n) to break multi-topic dictations into clean, scannable paragraphs roughly every 80 to 160 words whenever the speaker shifts to a new feature, UI section, or point. Keep short single-topic dictations as one paragraph. Never use em dashes (use commas, colons, or periods instead).\n"
+    "8. Separate paragraphs with an actual blank line to break multi-topic dictations into clean, scannable paragraphs roughly every 80 to 160 words whenever the speaker shifts to a new feature, UI section, or point. Keep short single-topic dictations as one paragraph. Never use em dashes (use commas, colons, or periods instead).\n"
     "\nExamples:\n"
     "Input:\nTranscript:\n"
     "I want to make sure that [pause 2.4s] you know the database updates cleanly without locking the main thread [pause 1.8s] and like there is no way it should drop fucking frames on a normal desktop\n"
@@ -76,6 +76,16 @@ CLEANUP_SYSTEM_PROMPT = (
     "in cashy OS when cube control hits 2.2% in anti-gravity and user jot with UI in UX we don't want to rugpool this quote-unquote unlimited feature and public members can at mention people\n"
     "Output:\n"
     'In CachyOS, when kubectl hits 2.2% in Antigravity and UserJot with UI and UX, we don\'t want to rug pull this "unlimited" feature, and public members can @mention people.'
+)
+
+COPYEDIT_SYSTEM_PROMPT = (
+    "You are a focused copy editor polishing an already-punctuated speech-to-text transcript excerpt.\n"
+    "Strict rules:\n"
+    "1. Output ONLY the polished text. Zero preamble, zero explanation, zero markdown fences. Never summarize, formalize, paraphrase, drop any distinct point or complaint, swap ordinary words for synonyms, or censor/soften profanity outside an explicit retraction. Never use em dashes.\n"
+    "2. Delete every remaining hesitation filler such as um, uh, er, or erm, every spoken filler such as you know, I mean, or non-meaningful like, every repeated word stutter, and every abandoned false start while keeping the speaker's final intended phrasing.\n"
+    "3. If the speaker explicitly retracts an immediately preceding throwaway remark using phrases like never mind, forget what I said, or scratch that, delete ONLY the retracted remark BEFORE the retraction phrase and the retraction phrase itself; NEVER delete sentences AFTER the retraction phrase.\n"
+    "4. Fix clear context-provable misheard words, homophones, and broken mid-phrase periods. Never leave a period inside a noun phrase or right before a subordinate clause such as that, which, or because.\n"
+    "5. Separate paragraphs with an actual blank line whenever the speaker shifts to a new distinct topic, feature, or UI area, roughly every 80 to 160 words when topics change."
 )
 
 S1_SYSTEM_PROMPT = (
@@ -185,24 +195,38 @@ _PATCH_SCHEMA: dict[str, Any] = {
 
 RECONCILE_SYSTEM_PROMPT = (
     "You are a precision global transcript reconciler reviewing a full cleaned transcript assembled from sequential blocks.\n"
-    "Emit ONLY a JSON object listing minimal exact search-and-replace edits needed for document-wide accuracy and consistency.\n"
-    "Fix ONLY:\n"
-    "1. Retroactive spelling or proper-name clarifications where the speaker spells or clarifies a term later in the transcript.\n"
-    "2. Context-provable ASR homophones, wrong-word slips, and software, UI, or library name mishears proven by surrounding sentences or Active Context.\n"
+    "Emit ONLY a JSON object with minimal exact search-and-replace edits for:\n"
+    "1. Retroactive spelling or proper-name clarifications where the speaker spells or clarifies a term later.\n"
+    "2. Cross-block context-provable ASR homophones, wrong-word slips, and software, UI, or library name mishears proven by surrounding sentences or Active Context.\n"
     "3. Broken mid-phrase periods, mis-split clause boundaries, block-boundary seam glitches, and duplicated words across a seam.\n"
-    "4. Leftover standalone hesitation fillers, discourse fillers ('you know'), or immediate word stutters.\n"
-    "5. Missed explicit retractions where the speaker tells you to forget or disregard an immediately preceding remark (replace the retracted remark and retraction phrase together with \"\").\n"
+    "4. Leftover standalone hesitation fillers, discourse fillers such as you know, or immediate word stutters.\n"
+    "5. Missed explicit retractions where the speaker tells you to forget or disregard an immediately preceding remark, replacing both the retracted remark and retraction phrase with an empty string.\n"
     "Strict rules:\n"
-    "- CRITICAL: Every 'find' MUST appear verbatim in the Transcript below and MUST differ from 'replace'. Keep 'find' short (1 to 8 words, except explicit retraction deletions). Output {\"edits\": []} if no genuine errors exist.\n"
-    "- NEVER paraphrase, rewrite style, summarize, swap ordinary words for synonyms, or censor/soften profanity.\n"
-    "- Use \"\" as 'replace' ONLY to delete standalone hesitation fillers or explicit retractions.\n"
-    "- Never use em dashes.\n"
-    "Examples:\n"
-    'Input: "We ordered cedar from blix before checking the bench. Um, the saw hit a metal. Bracket near the vise. Wait, maybe paint the legs blue. Never mind, forget I said that. Later I confirmed the vendor is spelled B-L-Y-X, Blyx, and the flour bouquet arrived."\n'
-    'Output: {"edits": [{"find": "blix", "replace": "Blyx"}, {"find": "Um, the", "replace": "The"}, {"find": "metal. Bracket", "replace": "metal bracket"}, {"find": "Wait, maybe paint the legs blue. Never mind, forget I said that. ", "replace": ""}, {"find": "flour bouquet", "replace": "flower bouquet"}]}\n'
-    'Input: "This fucking build script still breaks every time we run it."\n'
-    'Output: {"edits": []}'
+    "- Keep 'find' SHORT (1 to 8 words, except explicit retraction deletions; NEVER rewrite whole sentences).\n"
+    "- Every 'find' MUST appear verbatim in the user's final Transcript and MUST differ from 'replace'.\n"
+    "- Never invent strings not present in the Transcript. Never censor profanity. Never use em dashes.\n"
+    '- Output {"edits": []} if no genuine errors exist.'
 )
+
+_RECONCILE_FEWSHOT_U1 = (
+    "Transcript:\n"
+    "We ordered cedar from blix before checking the bench. Um, the saw hit a metal. "
+    "Bracket near the vise. Wait, maybe paint the legs blue. Never mind, forget I said that. "
+    "Later I confirmed the vendor is spelled B-L-Y-X, Blyx, and the flour bouquet arrived."
+)
+_RECONCILE_FEWSHOT_A1 = json.dumps(
+    {
+        "edits": [
+            {"find": "blix", "replace": "Blyx"},
+            {"find": "Um, the", "replace": "The"},
+            {"find": "metal. Bracket", "replace": "metal bracket"},
+            {"find": "Wait, maybe paint the legs blue. Never mind, forget I said that. ", "replace": ""},
+            {"find": "flour bouquet", "replace": "flower bouquet"},
+        ]
+    }
+)
+_RECONCILE_FEWSHOT_U2 = "Transcript:\nThis fucking build script still breaks every time we run it."
+_RECONCILE_FEWSHOT_A2 = json.dumps({"edits": []})
 
 _RECONCILE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -718,6 +742,7 @@ def validate_and_apply_reconcile_patches(
 
     accepted_spans: list[tuple[int, int, str, str]] = []
     rejected: list[tuple[str, str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
     cum_deleted_words = 0
     cum_deleted_chars = 0
 
@@ -726,6 +751,10 @@ def validate_and_apply_reconcile_patches(
             continue
         find = str(item.get("find") or "")
         replace = str(item.get("replace") or "")
+        pair = (find, replace)
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
         if find and find != replace:
             per_del_w = max(0, len(find.split()) - len(replace.split()))
             per_del_c = max(0, len(find) - len(replace))
@@ -2032,9 +2061,79 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
         return (
             f"<|im_start|>system\n{RECONCILE_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{_RECONCILE_FEWSHOT_U1}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}{_RECONCILE_FEWSHOT_A1}<|im_end|>\n"
+            f"<|im_start|>user\n{_RECONCILE_FEWSHOT_U2}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}{_RECONCILE_FEWSHOT_A2}<|im_end|>\n"
             f"<|im_start|>user\n{user_msg}<|im_end|>\n"
             f"<|im_start|>assistant\n{assistant_prefix}"
         )
+
+    def _polish_chunk(
+        self,
+        p1_text: str,
+        *,
+        raw_chunk: str,
+        port: int,
+        context: Any | None = None,
+        prior_context: str = "",
+        vocabulary: list[str] | tuple[str, ...] | None = None,
+        timeout_s: float = 25.0,
+    ) -> str:
+        """Run a focused Pass 2 copy-edit on punctuated >=60w blocks with over-trim and profanity guards."""
+        p1_words = p1_text.split()
+        if len(p1_words) < 60:
+            return p1_text
+        user_msg = format_cleanup_user_message(
+            p1_text,
+            context=context,
+            prior_context=prior_context,
+            vocabulary=vocabulary,
+        )
+        is_qwen3 = "qwen3" in (self.filename or "").lower()
+        assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
+        prompt = (
+            f"<|im_start|>system\n{COPYEDIT_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}"
+        )
+        payload = json.dumps(
+            {
+                "prompt": prompt,
+                "temperature": 0.0,
+                "n_predict": min(2200, max(96, int(len(p1_words) * 1.45) + 48)),
+                "stop": ["<|im_end|>", "<|endoftext|>"],
+                "cache_prompt": True,
+            }
+        ).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+        try:
+            conn.request("POST", "/completion", body=payload, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            raw_body = resp.read()
+            if resp.status != 200:
+                return p1_text
+            data = json.loads(raw_body.decode("utf-8"))
+            self._server.touch()
+            p2_out = _THINK_BLOCK_RE.sub("", str(data.get("content", "") or "")).strip()
+        except Exception as exc:
+            _LOG.warning("Pass 2 copy-edit failed, keeping Pass 1 output: %s", exc)
+            return p1_text
+        finally:
+            conn.close()
+
+        if not p2_out:
+            return p1_text
+        ver2 = verify_cleaned_transcript(raw_chunk, p2_out, context=context, vocabulary=vocabulary)
+        if not ver2.ok:
+            return p1_text
+        has_retract = bool(_RETRACTION_CUE_RE.search(p1_text))
+        min_ratio = 0.65 if has_retract else 0.78
+        if len(ver2.text.split()) < int(len(p1_words) * min_ratio):
+            return p1_text
+        if not has_retract and len(_profanity_tokens(ver2.text)) < len(_profanity_tokens(p1_text)):
+            return p1_text
+        return ver2.text
 
     def reconcile(
         self,
@@ -2171,8 +2270,17 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
                 timeout_s=timeout_s,
             )
             if cleaned_ch:
-                out_parts.append(cleaned_ch)
-                prior_ctx = cleaned_ch[-250:]
+                polished_ch = self._polish_chunk(
+                    cleaned_ch,
+                    raw_chunk=_LEAKED_PAUSE_RE.sub(" ", ch),
+                    port=port,
+                    context=context,
+                    prior_context=prior_ctx,
+                    vocabulary=vocabulary,
+                    timeout_s=timeout_s,
+                )
+                out_parts.append(polished_ch)
+                prior_ctx = polished_ch[-250:]
         return " ".join(out_parts).strip()
 
 

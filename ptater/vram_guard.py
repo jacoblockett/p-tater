@@ -47,7 +47,7 @@ def select_cleanup_tier(
     vendor: str = "",
     device_name: str = "",
 ) -> GpuCleanupTier:
-    """Map GPU VRAM capacity and backend into an appropriate Qwen3 cleanup tier or CPU fallback."""
+    """Map GPU VRAM capacity and backend into an appropriate Qwen2.5-Instruct cleanup tier or CPU fallback."""
     norm_backend = str(backend or "cpu").strip().lower()
     norm_vendor = str(vendor or ("cpu" if norm_backend == "cpu" else "other")).strip().lower()
     vram = max(0.0, float(total_vram_mb))
@@ -64,9 +64,9 @@ def select_cleanup_tier(
                 device_name=dev_name,
                 total_vram_mb=vram,
                 tier="high",
-                repo_id="Qwen/Qwen3-14B-GGUF",
-                filename="Qwen3-14B-Q4_K_M.gguf",
-                label=f"Qwen3-14B ({be_label})",
+                repo_id="bartowski/Qwen2.5-14B-Instruct-GGUF",
+                filename="Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+                label=f"Qwen2.5-14B ({be_label})",
                 ctx_size=8192,
             )
         if vram >= 7500.0:
@@ -76,9 +76,9 @@ def select_cleanup_tier(
                 device_name=dev_name,
                 total_vram_mb=vram,
                 tier="mid",
-                repo_id="Qwen/Qwen3-8B-GGUF",
-                filename="Qwen3-8B-Q4_K_M.gguf",
-                label=f"Qwen3-8B ({be_label})",
+                repo_id="bartowski/Qwen2.5-7B-Instruct-GGUF",
+                filename="Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+                label=f"Qwen2.5-7B ({be_label})",
                 ctx_size=6144,
             )
         if vram >= 4500.0:
@@ -88,9 +88,9 @@ def select_cleanup_tier(
                 device_name=dev_name,
                 total_vram_mb=vram,
                 tier="entry",
-                repo_id="Qwen/Qwen3-4B-GGUF",
-                filename="Qwen3-4B-Q4_K_M.gguf",
-                label=f"Qwen3-4B ({be_label})",
+                repo_id="bartowski/Qwen2.5-3B-Instruct-GGUF",
+                filename="Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+                label=f"Qwen2.5-3B ({be_label})",
                 ctx_size=4096,
             )
 
