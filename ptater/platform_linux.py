@@ -615,6 +615,11 @@ def read_char_before_caret(snapshot=None) -> str:
     return ""
 
 
+def read_text_before_caret(snapshot=None, max_chars: int = 220) -> str:
+    del snapshot, max_chars
+    return ""
+
+
 def is_target_alive(snapshot) -> bool:
     if snapshot is None or not snapshot.hwnd:
         return False

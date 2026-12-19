@@ -97,6 +97,48 @@ class TargetSnapshot:
         return app
 
 
+@dataclass(frozen=True)
+class DictationContext:
+    """Sanitized read-only snapshot of the active app, window, and caret context."""
+
+    app_name: str = ""
+    window_title: str = ""
+    control_name: str = ""
+    is_terminal: bool = False
+    text_before_caret: str = ""
+
+
+def _sanitize_context_field(value: str, max_len: int, *, keep_tail: bool = False) -> str:
+    if not value:
+        return ""
+    cleaned = "".join(" " if (ord(ch) < 32 or ch in "\r\n\t") else ch for ch in str(value))
+    for zw in ("\u200b", "\u200c", "\u200d", "\ufeff"):
+        cleaned = cleaned.replace(zw, "")
+    cleaned = " ".join(cleaned.split()).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[-max_len:].lstrip() if keep_tail else cleaned[:max_len].rstrip()
+
+
+def build_dictation_context(
+    snapshot: TargetSnapshot | None,
+    text_before_caret: str = "",
+) -> DictationContext:
+    """Construct a bounded, sanitized DictationContext from a TargetSnapshot."""
+    if snapshot is None:
+        return DictationContext(
+            text_before_caret=_sanitize_context_field(text_before_caret, 220, keep_tail=True)
+        )
+    proc_lower = (snapshot.process_name or "").lower()
+    return DictationContext(
+        app_name=_sanitize_context_field(snapshot.app_name, 60),
+        window_title=_sanitize_context_field(snapshot.window_title, 120),
+        control_name=_sanitize_context_field(snapshot.control_name, 60),
+        is_terminal=proc_lower in TERMINAL_PROCESSES,
+        text_before_caret=_sanitize_context_field(text_before_caret, 220, keep_tail=True),
+    )
+
+
 def is_same_target(a: TargetSnapshot | None, b: TargetSnapshot | None) -> bool:
     """Return True if two snapshots refer to the same window and focused input element."""
     if a is None or b is None:
@@ -671,6 +713,69 @@ def read_char_before_caret(snapshot: TargetSnapshot | None = None) -> str:
         return ""
 
     res = _UIA_WORKER.call(_query_char, timeout_s=0.14)
+    return str(res or "")
+
+
+def read_text_before_caret(snapshot: TargetSnapshot | None = None, max_chars: int = 220) -> str:
+    """Return up to max_chars of text immediately before the focused caret via bounded UIA TextPattern."""
+    cap = max(1, min(1000, int(max_chars)))
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.read_text_before_caret(snapshot, max_chars=cap)
+    if os.name != "nt":
+        return ""
+    _zw_chars = "\u200b\u200c\u200d\ufeff"
+
+    def _query_text(uia) -> str:
+        uia_mod = _UIA_WORKER._uia_mod
+        if uia_mod is None:
+            return ""
+        elem = snapshot.uia_element if (snapshot and snapshot.uia_element is not None) else None
+        if elem is None and uia is not None:
+            elem = uia.GetFocusedElement()
+        if elem is None:
+            return ""
+        try:
+            # Guard empty ValuePattern boxes so we never leak placeholders or adjacent DOM text.
+            try:
+                val_unk = elem.GetCurrentPattern(10002)
+                if val_unk is not None:
+                    val_pat = val_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
+                    val_text = str(val_pat.CurrentValue or "").strip(_zw_chars)
+                    if val_text == "":
+                        return ""
+            except Exception:
+                pass
+
+            pat_unk = elem.GetCurrentPattern(10014)
+            if pat_unk is None:
+                return ""
+            text_pat = pat_unk.QueryInterface(uia_mod.IUIAutomationTextPattern)
+            doc_rng = text_pat.DocumentRange
+            if doc_rng is not None:
+                doc_prefix = str(doc_rng.GetText(4) or "").strip(_zw_chars)
+                if doc_prefix == "":
+                    return ""
+
+            sel = text_pat.GetSelection()
+            if sel is None or int(sel.Length) <= 0:
+                return ""
+            first = sel.GetElement(0)
+            if doc_rng is not None and int(first.CompareEndpoints(0, doc_rng, 0)) <= 0:
+                return ""
+
+            rng = first.Clone()
+            rng.MoveEndpointByRange(1, first, 0)
+            moved = int(rng.MoveEndpointByUnit(0, 0, -cap))
+            if moved < 0:
+                raw = str(rng.GetText(cap) or "")
+                return _sanitize_context_field(raw, cap, keep_tail=True)
+        except Exception:
+            pass
+        return ""
+
+    res = _UIA_WORKER.call(_query_text, timeout_s=0.14)
     return str(res or "")
 
 
