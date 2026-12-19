@@ -233,12 +233,12 @@ _RECONCILE_SCHEMA: dict[str, Any] = {
     "properties": {
         "edits": {
             "type": "array",
-            "maxItems": 30,
+            "maxItems": 12,
             "items": {
                 "type": "object",
                 "properties": {
-                    "find": {"type": "string", "minLength": 1},
-                    "replace": {"type": "string", "minLength": 0},
+                    "find": {"type": "string", "minLength": 1, "maxLength": 240},
+                    "replace": {"type": "string", "minLength": 0, "maxLength": 240},
                 },
                 "required": ["find", "replace"],
                 "additionalProperties": False,
@@ -248,6 +248,37 @@ _RECONCILE_SCHEMA: dict[str, Any] = {
     "required": ["edits"],
     "additionalProperties": False,
 }
+
+
+def _parse_reconcile_edits_json(content: str) -> list[dict[str, Any]]:
+    """Parse JSON edits array, salvaging complete items if truncated mid-stream."""
+    try:
+        parsed = json.loads(content)
+        raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
+        return raw_edits if isinstance(raw_edits, list) else []
+    except json.JSONDecodeError:
+        key_idx = content.find('"edits"')
+        if key_idx < 0:
+            return []
+        arr_idx = content.find("[", key_idx)
+        if arr_idx < 0:
+            return []
+        decoder = json.JSONDecoder()
+        pos = arr_idx + 1
+        salvaged: list[dict[str, Any]] = []
+        n = len(content)
+        while pos < n:
+            brace_idx = content.find("{", pos)
+            if brace_idx < 0:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(content, brace_idx)
+            except json.JSONDecodeError:
+                break
+            if isinstance(obj, dict) and isinstance(obj.get("find"), str) and isinstance(obj.get("replace"), str):
+                salvaged.append(obj)
+            pos = end_idx
+        return salvaged
 
 _FILLER_TOKENS: frozenset[str] = frozenset({"um", "uh", "er", "erm", "hmm"})
 _DISCOURSE_FILLER_SEQUENCES: frozenset[tuple[str, ...]] = frozenset(
@@ -746,7 +777,7 @@ def validate_and_apply_reconcile_patches(
     cum_deleted_words = 0
     cum_deleted_chars = 0
 
-    for item in raw_edits[:30]:
+    for item in raw_edits[:12]:
         if not isinstance(item, dict):
             continue
         find = str(item.get("find") or "")
@@ -2191,7 +2222,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             {
                 "prompt": prompt,
                 "temperature": 0.0,
-                "n_predict": 500,
+                "repeat_penalty": 1.12,
+                "n_predict": 600,
                 "stop": ["<|im_end|>", "<|endoftext|>"],
                 "cache_prompt": True,
                 "json_schema": _RECONCILE_SCHEMA,
@@ -2207,10 +2239,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             data = json.loads(raw_body.decode("utf-8"))
             self._server.touch()
             content = _THINK_BLOCK_RE.sub("", str(data.get("content", "") or "")).strip()
-            parsed = json.loads(content)
-            raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
-            if not isinstance(raw_edits, list):
-                raw_edits = []
+            raw_edits = _parse_reconcile_edits_json(content)
             patched, applied, rejected = validate_and_apply_reconcile_patches(
                 assembled_text,
                 raw_edits,
@@ -2244,8 +2273,9 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         prior_context: str = "",
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 25.0,
+        allow_polish: bool = True,
     ) -> str:
-        """Clean a full pause-annotated transcript, chunking only above ~650 words."""
+        """Clean a full pause-annotated transcript, chunking only above ~280 words."""
         if not annotated_text or not annotated_text.strip():
             return ""
         if not self.is_loaded and not self.load():
@@ -2270,14 +2300,18 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
                 timeout_s=timeout_s,
             )
             if cleaned_ch:
-                polished_ch = self._polish_chunk(
-                    cleaned_ch,
-                    raw_chunk=_LEAKED_PAUSE_RE.sub(" ", ch),
-                    port=port,
-                    context=context,
-                    prior_context=prior_ctx,
-                    vocabulary=vocabulary,
-                    timeout_s=timeout_s,
+                polished_ch = (
+                    self._polish_chunk(
+                        cleaned_ch,
+                        raw_chunk=_LEAKED_PAUSE_RE.sub(" ", ch),
+                        port=port,
+                        context=context,
+                        prior_context=prior_ctx,
+                        vocabulary=vocabulary,
+                        timeout_s=timeout_s,
+                    )
+                    if allow_polish
+                    else cleaned_ch
                 )
                 out_parts.append(polished_ch)
                 prior_ctx = polished_ch[-250:]
@@ -2712,6 +2746,7 @@ class RollingCleanupSession:
         self._latest_words: list[Any] = []
         self._cleaned_prefix_tokens: list[str] = []
         self._cleaned_chunks: list[str] = []
+        self._spacy_block_fallbacks = 0
         self._aborted = False
         self._finalized = False
         self._worker: threading.Thread | None = None
@@ -2804,6 +2839,33 @@ class RollingCleanupSession:
                 ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
             except Exception as exc:
                 _LOG.warning("Rolling punctuation retry failed: %s", exc)
+        elif not ver.ok:
+            retry_input = (
+                "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation.\n"
+                + annotated
+            )
+            try:
+                retry_out = engine.clean(
+                    retry_input,
+                    context=context,
+                    prior_context=prior_context,
+                    vocabulary=vocabulary,
+                    allow_polish=False,
+                )
+                ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+            except TypeError:
+                try:
+                    retry_out = engine.clean(
+                        retry_input,
+                        context=context,
+                        prior_context=prior_context,
+                        vocabulary=vocabulary,
+                    )
+                    ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+                except Exception as exc:
+                    _LOG.warning("Rolling faithfulness retry failed: %s", exc)
+            except Exception as exc:
+                _LOG.warning("Rolling faithfulness retry failed: %s", exc)
         return ver
 
     def _worker_loop(self) -> None:
@@ -2847,21 +2909,32 @@ class RollingCleanupSession:
                 )
                 if self._cancel_event.is_set():
                     return
-                if ver is None or not ver.ok:
-                    _LOG.info(
-                        "Aborting rolling cleanup after block failure (%s); finalize will run clean_final",
-                        ";".join(ver.notes) if ver is not None else "error",
-                    )
+                if ver is None:
+                    _LOG.info("Aborting rolling cleanup after block error; finalize will run clean_final")
                     with self._lock:
                         self._aborted = True
                     return
+
+                block_text = ver.text.strip()
+                used_spacy_fallback = False
+                if not ver.ok:
+                    _LOG.warning(
+                        "Rolling block verifier rejected (%s); using spaCy for this block only",
+                        ";".join(ver.notes),
+                    )
+                    raw_slice = _words_to_plain_local(slice_words)
+                    spacy_blk = self._pipeline._spacy.clean(raw_slice, words=slice_words)
+                    block_text = spacy_blk.text.strip()
+                    used_spacy_fallback = True
 
                 with self._lock:
                     if self._cancel_event.is_set() or self._aborted:
                         return
                     self._cleaned_prefix_tokens.extend(slice_tokens)
-                    if ver.text.strip():
-                        self._cleaned_chunks.append(ver.text.strip())
+                    if block_text:
+                        self._cleaned_chunks.append(block_text)
+                    if used_spacy_fallback:
+                        self._spacy_block_fallbacks += 1
                     self._pipeline._last_used_ts = time.monotonic()
         finally:
             with self._lock:
@@ -2899,6 +2972,7 @@ class RollingCleanupSession:
             aborted = self._aborted
             prefix_tokens = list(self._cleaned_prefix_tokens)
             cleaned_chunks = list(self._cleaned_chunks)
+            spacy_block_fallbacks = self._spacy_block_fallbacks
 
         engine = self._pipeline._engine
         can_use_rolling = (
@@ -2930,6 +3004,8 @@ class RollingCleanupSession:
             )
 
         notes: list[str] = [f"tier:{self._pipeline.tier_info.tier}", f"rolling:{len(cleaned_chunks)}"]
+        if spacy_block_fallbacks > 0:
+            notes.append(f"rolling_block_spacy:{spacy_block_fallbacks}")
         tail_words = words[len(prefix_tokens) :]
         if tail_words:
             prior_ctx = cleaned_chunks[-1][-250:] if cleaned_chunks else ""
@@ -2959,7 +3035,7 @@ class RollingCleanupSession:
         )
         if reconcile_res.applied_edits:
             notes.append(f"reconcile:{len(reconcile_res.applied_edits)}")
-        guardrail_hit = bool(reconcile_res.rejected_edits)
+        guardrail_hit = bool(reconcile_res.rejected_edits) or (spacy_block_fallbacks > 0)
         if reconcile_res.rejected_edits:
             notes.append(f"reconcile_rejected:{len(reconcile_res.rejected_edits)}")
         if "rolling_tail_spacy" in notes:

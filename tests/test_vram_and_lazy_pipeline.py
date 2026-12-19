@@ -1278,3 +1278,105 @@ def test_polish_chunk_guards_and_short_bypass() -> None:
     ):
         out_prof = eng._polish_chunk(long_p1, raw_chunk=long_p1, port=1)
     assert out_prof == long_p1
+
+
+def test_parse_reconcile_edits_json_salvages_truncated_array() -> None:
+    from ptater.lookback import _parse_reconcile_edits_json
+
+    valid = '{"edits": [{"find": "blix", "replace": "Blyx"}, {"find": "Um, ", "replace": ""}]}'
+    assert _parse_reconcile_edits_json(valid) == [
+        {"find": "blix", "replace": "Blyx"},
+        {"find": "Um, ", "replace": ""},
+    ]
+
+    truncated = (
+        '{"edits": [{"find": "kestril", "replace": "Kestrel"}, '
+        '{"find": "kes trail", "replace": "Kestrel"}, '
+        '{"find": "unfinished item that got cut off mid-str'
+    )
+    assert _parse_reconcile_edits_json(truncated) == [
+        {"find": "kestril", "replace": "Kestrel"},
+        {"find": "kes trail", "replace": "Kestrel"},
+    ]
+    assert _parse_reconcile_edits_json("not json at all") == []
+
+
+def test_rolling_cleanup_single_block_spacy_fallback_preserves_prior_blocks() -> None:
+    from ptater.lookback import ContextCleanupPipeline, LookbackResult, RollingCleanupSession
+    from ptater.targeting import DictationContext
+    from ptater.vram_guard import select_cleanup_tier
+
+    spacy_cleaner = PurposeBuiltCleaner()
+    spacy_cleaner.load()
+
+    class _Block2FailEngine:
+        repo_id = "bartowski/Qwen2.5-14B-Instruct-GGUF"
+        filename = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+        is_loaded = True
+        last_used_ts = 1.0
+
+        def __init__(self) -> None:
+            self.reconcile_calls = 0
+
+        def load(self, on_status=None):
+            del on_status
+            return True
+
+        def unload(self):
+            self.is_loaded = False
+
+        def clean(self, annotated_text, context=None, prior_context="", vocabulary=None, timeout_s=25.0, allow_polish=True):
+            import re
+            del context, prior_context, vocabulary, timeout_s, allow_polish
+            if "censor_blk2" in annotated_text:
+                return "This stuff is freaking broken right now."
+            cleaned_in = re.sub(r"\[pause [^\]]+\]", " ", annotated_text)
+            words = cleaned_in.split()
+            return " ".join(
+                w + ("." if (i + 1) % 12 == 0 or i == len(words) - 1 else "")
+                for i, w in enumerate(words)
+            )
+
+        def reconcile(self, assembled_text, context=None, vocabulary=None, timeout_s=15.0):
+            del context, vocabulary, timeout_s
+            self.reconcile_calls += 1
+            return LookbackResult(
+                text=assembled_text,
+                applied_edits=[],
+                rejected_edits=[],
+                elapsed_s=0.01,
+                used_llm=True,
+            )
+
+    tier = select_cleanup_tier(24564.0, "cuda", "nvidia", "RTX 3090 Ti")
+    eng = _Block2FailEngine()
+    pipe = ContextCleanupPipeline(spacy_cleaner, engine=eng, tier=tier)
+
+    # 3 blocks settled behind 45s trail (900 words * 0.3s = 270s total)
+    long_words: list[WordSpan] = []
+    t = 0.0
+    for i in range(900):
+        if i == 320:
+            tok = "censor_blk2"
+        elif i == 321:
+            tok = "shit"
+        elif i == 322:
+            tok = "fucking"
+        elif i == 323:
+            tok = "broken"
+        else:
+            tok = f"w{i}"
+        long_words.append(WordSpan(tok, t, t + 0.25))
+        t += 0.3
+
+    sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
+    sess.on_committed_words(long_words)
+    if sess._worker is not None:
+        sess._worker.join(timeout=5.0)
+
+    res = sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True)
+    assert "rolling:" in res.guardrail_notes
+    assert "rolling_block_spacy:1" in res.guardrail_notes
+    assert res.guardrail_intervened is True
+    assert "fucking broken" in res.text
+    assert eng.reconcile_calls == 1
