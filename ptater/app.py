@@ -32,7 +32,9 @@ from ptater.storage import HistoryStore
 from ptater.targeting import (
     TERMINAL_PROCESSES,
     WIN_CTRL_SHIFT_V_TERMINALS,
+    DictationContext,
     TargetSnapshot,
+    build_dictation_context,
     capture_focused_target,
     decide_delivery_action,
     get_cursor_monitor_work_rect,
@@ -40,6 +42,7 @@ from ptater.targeting import (
     is_target_alive,
     paste_text_preserving_clipboard,
     read_char_before_caret,
+    read_text_before_caret,
     refocus_target,
     release_target_snapshot,
     write_clipboard_text,
@@ -176,6 +179,7 @@ class PTaterApp(QObject):
         self._recorder: AudioRecorder | None = None
         self._session: StreamingSession | None = None
         self._start_target: TargetSnapshot | None = None
+        self._start_context: DictationContext | None = None
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
         self._tray_icons: dict[tuple[str | None, str | None], QIcon] = {}
         self._staged_update: StagedUpdate | None = None
@@ -217,10 +221,17 @@ class PTaterApp(QObject):
         self._update_timer.timeout.connect(self._maybe_auto_check_updates)
 
         vram_info = query_nvidia_vram_mb()
-        if vram_info is not None and vram_info[0] < 19500.0:
+        detected_vram = (
+            vram_info[0]
+            if vram_info is not None
+            else float(getattr(self._two_stage.tier_info, "total_vram_mb", 0.0) or 0.0)
+        )
+        if detected_vram >= 19500.0:
+            min_free_mb, external_spike_mb = 4096.0, 2048.0
+        elif detected_vram >= 11000.0:
             min_free_mb, external_spike_mb = 1536.0, 1536.0
         else:
-            min_free_mb, external_spike_mb = 4096.0, 2048.0
+            min_free_mb, external_spike_mb = 768.0, 1024.0
 
         self._vram_monitor = VramPressureMonitor(
             is_loaded_fn=self._any_gpu_loaded,
@@ -589,6 +600,7 @@ class PTaterApp(QObject):
         self._clear_pending_delivery()
         release_target_snapshot(self._start_target)
         self._start_target = None
+        self._start_context = None
         self._overlay.close()
         if self._history_dialog is not None:
             self._history_dialog.close()
@@ -654,7 +666,23 @@ class PTaterApp(QObject):
         try:
             self._clear_pending_delivery()
             release_target_snapshot(self._start_target)
-            self._start_target = capture_focused_target()
+            target = capture_focused_target()
+            self._start_target = target
+            self._start_context = build_dictation_context(target)
+            if target is not None and target.is_text_input:
+                def _capture_caret_context() -> None:
+                    try:
+                        before_text = read_text_before_caret(target, max_chars=220)
+                        if before_text and self._start_target is target:
+                            self._start_context = build_dictation_context(target, before_text)
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_capture_caret_context,
+                    name="PTaterCaretContext",
+                    daemon=True,
+                ).start()
             monitor_rect = (
                 self._start_target.monitor_work_rect
                 if self._start_target and self._start_target.monitor_work_rect
@@ -724,6 +752,7 @@ class PTaterApp(QObject):
                 self._recorder = None
             release_target_snapshot(self._start_target)
             self._start_target = None
+            self._start_context = None
             self._state = "idle"
             self._update_tray_visuals()
             self._overlay.show_status_flash(f"Start error: {exc}", duration_ms=2400)
@@ -743,6 +772,8 @@ class PTaterApp(QObject):
         session = self._session
         self._session = None
         self._recorder = None
+        context = self._start_context
+        self._start_context = None
         cleanup_enabled = self._config.cleanup_enabled
         use_gpu_cleanup = bool(
             self._config.gpu_context_cleanup and self._two_stage.is_hardware_eligible()
@@ -763,6 +794,7 @@ class PTaterApp(QObject):
                         pause_s=pause_s,
                         long_pause_s=long_pause_s,
                         use_gpu=use_gpu_cleanup,
+                        context=context,
                     )
                     self._sig_finalize_done.emit(
                         raw_text,
@@ -787,6 +819,7 @@ class PTaterApp(QObject):
         self._recorder = None
         release_target_snapshot(self._start_target)
         self._start_target = None
+        self._start_context = None
         self._state = "idle"
         self._update_tray_visuals()
         self._overlay.hide(animate=True)
@@ -798,6 +831,7 @@ class PTaterApp(QObject):
     def _on_finalize_error(self, error_msg: str) -> None:
         release_target_snapshot(self._start_target)
         self._start_target = None
+        self._start_context = None
         self._state = "idle"
         self._update_tray_visuals()
         self._overlay.show_status_flash(f"Error: {error_msg[:60]}", duration_ms=2600)

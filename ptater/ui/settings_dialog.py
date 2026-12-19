@@ -58,7 +58,7 @@ from ptater.ui.theme import (  # noqa: F401
     _VectorPillButton,
     _clean_font,
 )
-from ptater.vram_guard import has_sufficient_gpu_vram
+from ptater.vram_guard import detect_gpu_cleanup_tier
 
 _LOG = logging.getLogger("ptater")
 
@@ -660,13 +660,15 @@ class SettingsDialog(QDialog):
         self._cleanup_card.add_row(
             "Stage 2 Verbatim Cleanup",
             self._cleanup_enabled,
-            "Removes filler words and tightens pause punctuation via spaCy",
+            "Removes filler words, stutters, and restores punctuation",
         )
 
         self._gpu_context_cleanup = _ToggleSwitch(True, self._cleanup_card)
-        ctx_hint = 'Uses "S1-mini" by "Superwhisper" and Qwen2.5-14B on 16GB+ GPUs'
-        if not has_sufficient_gpu_vram(15500.0):
-            ctx_hint += " (requires 16GB+ NVIDIA VRAM for 14B lookback)"
+        tier = detect_gpu_cleanup_tier()
+        if tier.tier != "cpu":
+            ctx_hint = f"Uses {tier.label} for full-context punctuation, backtrack, and term cleanup"
+        else:
+            ctx_hint = "Uses fast local CPU cleanup (6GB+ CUDA or Vulkan GPU enables local LLM cleanup)"
         self._cleanup_card.add_row(
             "Context Cleanup",
             self._gpu_context_cleanup,
