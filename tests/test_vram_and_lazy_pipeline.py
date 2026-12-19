@@ -872,6 +872,54 @@ def test_validate_and_apply_reconcile_patches_guardrails() -> None:
     assert any(r[2] == "total_deletion_limit" for r in rej_cum)
     assert p_cum != ""
 
+    # Lowercase in-document phonetic fix accepted; unrelated in-doc synonym still rejected
+    doc_ctx = (
+        "The action lines sit too high. These icons should be bigger. "
+        "This sentence is a quick test for timing."
+    )
+    p_ctx, app_ctx, rej_ctx = validate_and_apply_reconcile_patches(
+        doc_ctx,
+        [
+            {"find": "action lines", "replace": "action icons"},
+            {"find": "test", "replace": "quick"},
+        ],
+    )
+    assert "action icons" in p_ctx
+    assert "quick test" in p_ctx
+    assert ("action lines", "action icons") in app_ctx
+    assert any("blocked_non_phonetic" in r[2] for r in rej_ctx)
+
+    # Standalone hesitation filler deletion (both "" and capitalized next word)
+    doc_fill = "Um, article needs a header. Also, Um, it looks clean."
+    p_fill, _, _ = validate_and_apply_reconcile_patches(
+        doc_fill,
+        [
+            {"find": "Um, article", "replace": "Article"},
+            {"find": "Um, ", "replace": ""},
+        ],
+    )
+    assert "Um," not in p_fill
+    assert "Article needs a header." in p_fill
+
+    # Explicit retraction deletion allowed under 15%, arbitrary deletion to "" blocked
+    doc_ret = (
+        "We should add a search bar and keep the sidebar open across page transitions on desktop and mobile views while preserving user filter preferences and scroll positions automatically. "
+        "We should also confirm the status badges stay aligned cleanly inside every table row without clipping long labels or pushing action buttons off screen on narrow laptops. "
+        "Having a tooltip. Never mind, forget I said anything. "
+        "Next, make the retry button match the widget behavior cleanly across all states."
+    )
+    p_ret, app_ret, rej_ret = validate_and_apply_reconcile_patches(
+        doc_ret,
+        [
+            {"find": "Having a tooltip. Never mind, forget I said anything. ", "replace": ""},
+            {"find": "keep the sidebar open", "replace": ""},
+        ],
+    )
+    assert "forget I said anything" not in p_ret
+    assert "keep the sidebar open" in p_ret
+    assert any(r[2] == "empty_replacement" for r in rej_ret)
+    assert any("forget I said anything" in a[0] for a in app_ret)
+
 
 def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     import json
