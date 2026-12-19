@@ -26,6 +26,7 @@ from ptater.config import (
     save_config,
 )
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
+from ptater.glossary import ContextualGlossaryStore
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
 from ptater.lookback import RollingCleanupSession, TwoStageCleanupPipeline
 from ptater.storage import HistoryStore
@@ -164,6 +165,7 @@ class PTaterApp(QObject):
 
         self._config: AppConfig = load_config()
         self._store = HistoryStore()
+        self._glossary = ContextualGlossaryStore()
         self._whisper = create_asr_engine(self._config, isolated=True)
         self._cleaner = PurposeBuiltCleaner()
         self._two_stage = TwoStageCleanupPipeline(self._cleaner)
@@ -181,6 +183,8 @@ class PTaterApp(QObject):
         self._rolling_cleanup: RollingCleanupSession | None = None
         self._start_target: TargetSnapshot | None = None
         self._start_context: DictationContext | None = None
+        self._last_finalize_context: DictationContext | None = None
+        self._shutting_down = False
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
         self._tray_icons: dict[tuple[str | None, str | None], QIcon] = {}
         self._staged_update: StagedUpdate | None = None
@@ -581,6 +585,8 @@ class PTaterApp(QObject):
 
     def shutdown(self) -> None:
         global _INSTANCE_LOCK_HANDLE
+        self._shutting_down = True
+        self._last_finalize_context = None
         self._vram_monitor.stop()
         self._idle_timer.stop()
         self._update_timer.stop()
@@ -721,6 +727,7 @@ class PTaterApp(QObject):
                 RollingCleanupSession(
                     self._two_stage,
                     context=self._start_context,
+                    vocabulary=self._glossary.as_prompt_entries(),
                     use_gpu=True,
                 )
                 if use_rolling
@@ -810,7 +817,9 @@ class PTaterApp(QObject):
         self._rolling_cleanup = None
         self._recorder = None
         context = self._start_context
+        self._last_finalize_context = context
         self._start_context = None
+        vocab_entries = self._glossary.as_prompt_entries()
         cleanup_enabled = self._config.cleanup_enabled
         use_gpu_cleanup = bool(
             self._config.gpu_context_cleanup and self._two_stage.is_hardware_eligible()
@@ -835,6 +844,7 @@ class PTaterApp(QObject):
                             long_pause_s=long_pause_s,
                             use_gpu=use_gpu_cleanup,
                             context=context,
+                            vocabulary=vocab_entries,
                         )
                     else:
                         clean_res = self._two_stage.clean_final(
@@ -844,6 +854,7 @@ class PTaterApp(QObject):
                             long_pause_s=long_pause_s,
                             use_gpu=use_gpu_cleanup,
                             context=context,
+                            vocabulary=vocab_entries,
                         )
                     self._sig_finalize_done.emit(
                         raw_text,
@@ -887,6 +898,7 @@ class PTaterApp(QObject):
         release_target_snapshot(self._start_target)
         self._start_target = None
         self._start_context = None
+        self._last_finalize_context = None
         self._state = "idle"
         self._update_tray_visuals()
         self._overlay.show_status_flash(f"Error: {error_msg[:60]}", duration_ms=2600)
@@ -963,6 +975,32 @@ class PTaterApp(QObject):
 
         threading.Thread(target=worker, name="PTaterDeliver", daemon=True).start()
 
+    def _maybe_learn_glossary(
+        self,
+        raw_text: str,
+        final_text: str,
+        mode: str,
+        context: DictationContext | None,
+    ) -> None:
+        if (
+            self._shutting_down
+            or mode != "cleaned"
+            or not self._config.gpu_context_cleanup
+            or not self._two_stage.is_loaded
+        ):
+            return
+
+        def _learn() -> None:
+            entries = self._two_stage.learn_glossary_terms(raw_text, final_text, context=context)
+            learned: list[str] = []
+            for term, hint in entries:
+                if self._glossary.upsert(term, hint):
+                    learned.append(f"{term} ({hint})")
+            if learned:
+                _LOG.info("Learned contextual glossary terms: %s", ", ".join(learned))
+
+        threading.Thread(target=_learn, name="PTaterLearnGlossary", daemon=True).start()
+
     def _on_finalize_done(
         self,
         raw_text: str,
@@ -973,6 +1011,8 @@ class PTaterApp(QObject):
     ) -> None:
         start_target = self._start_target
         self._start_target = None
+        learn_ctx = self._last_finalize_context
+        self._last_finalize_context = None
         self._state = "idle"
         self._update_tray_visuals()
         if self._any_gpu_loaded():
@@ -986,11 +1026,14 @@ class PTaterApp(QObject):
 
         current_target: TargetSnapshot | None = None
         handed_to_delivery = False
+        delivery_ok = False
         try:
             current_target = capture_focused_target()
 
             target_app = start_target.app_name if start_target else (current_target.app_name if current_target else "")
             target_label = start_target.display_label if start_target else (current_target.display_label if current_target else "Unknown")
+            if learn_ctx is None:
+                learn_ctx = DictationContext(app_name=target_app, window_title=target_label)
             self._store.add_entry(
                 duration_s=duration_s,
                 target_app=target_app,
@@ -1010,6 +1053,7 @@ class PTaterApp(QObject):
                 same_spot = is_same_target(start_target, current_target)
                 self._overlay.hide(animate=True)
                 handed_to_delivery = True
+                delivery_ok = True
                 self._deliver_async(
                     target=start_target,
                     text=final_text,
@@ -1022,6 +1066,7 @@ class PTaterApp(QObject):
             if action == "paste_current" and current_target is not None:
                 self._overlay.hide(animate=True)
                 handed_to_delivery = True
+                delivery_ok = True
                 self._deliver_async(
                     target=current_target,
                     text=final_text,
@@ -1034,6 +1079,7 @@ class PTaterApp(QObject):
             curr_label = current_target.display_label if current_target else "Current Input"
             orig_label = start_target.display_label if start_target else "Original Input"
             handed_to_delivery = True
+            delivery_ok = True
             self._pending_delivery = (final_text, start_target, current_target)
             self._overlay.show_confirm_delivery(
                 final_text=final_text,
@@ -1051,6 +1097,8 @@ class PTaterApp(QObject):
             if not handed_to_delivery:
                 release_target_snapshot(start_target)
                 release_target_snapshot(current_target)
+            if delivery_ok:
+                self._maybe_learn_glossary(raw_text, final_text, mode, learn_ctx)
             self._apply_pending_asr_reload()
 
     def _deliver_to_original(self) -> None:
