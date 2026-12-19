@@ -10,8 +10,8 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from ptater import __version__, win32_api
@@ -101,40 +101,170 @@ def _assets_dir() -> Path:
     return _project_root() / "assets"
 
 
+_TRAY_MENU_QSS = """
+QMenu {
+    background-color: #111111;
+    color: #D5D5D5;
+    border: 1px solid #262626;
+    border-radius: 8px;
+    padding: 5px;
+    font-family: "Segoe UI", "Inter", sans-serif;
+    font-size: 9.5pt;
+}
+QMenu::item {
+    padding: 6px 26px 6px 10px;
+    border-radius: 5px;
+    background: transparent;
+}
+QMenu::item:selected {
+    background-color: #1E1E1E;
+    color: #FFFFFF;
+}
+QMenu::item:disabled {
+    color: #6E6E6E;
+    background: transparent;
+}
+QMenu::separator {
+    height: 1px;
+    background: #222222;
+    margin: 4px 6px;
+}
+QMenu::icon {
+    padding-left: 6px;
+}
+QMenu::indicator {
+    width: 14px;
+    height: 14px;
+    margin-left: 4px;
+}
+"""
+
+
+def compute_tray_menu_pos(
+    cursor_x: int,
+    cursor_y: int,
+    menu_w: int,
+    menu_h: int,
+    avail_rect: tuple[int, int, int, int],
+    screen_rect: tuple[int, int, int, int],
+    margin: int = 6,
+) -> tuple[int, int]:
+    """Compute a screen- and taskbar-safe popup (x, y) strictly inside avail_rect."""
+    a_left, a_top, a_w, a_h = avail_rect
+    s_left, s_top, s_w, s_h = screen_rect
+    a_right = a_left + a_w
+    a_bottom = a_top + a_h
+    s_right = s_left + s_w
+    s_bottom = s_top + s_h
+
+    taskbar_bottom = a_bottom < s_bottom
+    taskbar_top = a_top > s_top
+    taskbar_left = a_left > s_left
+    taskbar_right = a_right < s_right
+
+    if taskbar_bottom and cursor_y >= a_bottom - margin:
+        y = a_bottom - menu_h - margin
+    elif taskbar_top and cursor_y <= a_top + margin:
+        y = a_top + margin
+    elif cursor_y + menu_h > a_bottom - margin and (cursor_y - menu_h) >= a_top + margin:
+        y = cursor_y - menu_h
+    else:
+        y = cursor_y
+
+    if taskbar_right and cursor_x >= a_right - margin:
+        x = a_right - menu_w - margin
+    elif taskbar_left and cursor_x <= a_left + margin:
+        x = a_left + margin
+    else:
+        x = cursor_x - (menu_w // 2) if (cursor_x + menu_w > a_right - margin) else cursor_x
+
+    max_x = max(a_left + margin, a_right - menu_w - margin)
+    max_y = max(a_top + margin, a_bottom - menu_h - margin)
+    x = max(a_left + margin, min(max_x, x))
+    y = max(a_top + margin, min(max_y, y))
+    return int(x), int(y)
+
+
+def _paint_up_arrow(painter: QPainter, cx: float, cy: float, radius: float, color: str) -> None:
+    pen = QPen(QColor(color), max(1.8, radius * 0.28))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    top_y = cy - radius * 0.48
+    bot_y = cy + radius * 0.48
+    wing = radius * 0.44
+    painter.drawLine(QPointF(cx, bot_y), QPointF(cx, top_y))
+    path = QPainterPath()
+    path.moveTo(cx - wing, top_y + wing * 0.92)
+    path.lineTo(cx, top_y)
+    path.lineTo(cx + wing, top_y + wing * 0.92)
+    painter.drawPath(path)
+
+
+def _make_update_menu_icon() -> QIcon:
+    """Create a crisp sky-blue upward-arrow badge icon for the update menu item."""
+    master = QPixmap(64, 64)
+    master.fill(Qt.GlobalColor.transparent)
+    p = QPainter(master)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#38BDF8"))
+    p.drawEllipse(QRectF(4.0, 4.0, 56.0, 56.0))
+    _paint_up_arrow(p, 32.0, 32.0, 26.0, "#0A0A0A")
+    p.end()
+
+    icon = QIcon()
+    for sz in (16, 20, 24, 32):
+        icon.addPixmap(
+            master.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+    return icon
+
+
 def _make_tray_icon(
     base_png: Path,
     badge_color: str | None = None,
     badge_symbol: str | None = None,
 ) -> QIcon:
+    canvas = 128
     if base_png.is_file():
-        pix = QPixmap(str(base_png)).scaled(
-            64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+        master = QPixmap(str(base_png)).scaled(
+            canvas, canvas, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
     else:
-        pix = QPixmap(64, 64)
-        pix.fill(QColor("#0A0A0A"))
+        master = QPixmap(canvas, canvas)
+        master.fill(Qt.GlobalColor.transparent)
+        bp = QPainter(master)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bp.setPen(Qt.PenStyle.NoPen)
+        bp.setBrush(QColor("#FFFFFF"))
+        bp.drawEllipse(QRectF(12.0, 12.0, 104.0, 104.0))
+        bp.end()
 
     if badge_color:
-        painter = QPainter(pix)
+        painter = QPainter(master)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # Outer dark cutout ring keeps the badge legible on both light and dark taskbars.
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#0A0A0A"))
+        painter.drawEllipse(QRectF(62.0, 62.0, 64.0, 64.0))
+        painter.setBrush(QColor(badge_color))
+        painter.drawEllipse(QRectF(70.0, 70.0, 48.0, 48.0))
         if badge_symbol == "!":
-            painter.setBrush(QColor("#0A0A0A"))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(36, 36, 26, 26)
-            painter.setBrush(QColor(badge_color))
-            painter.drawEllipse(39, 39, 20, 20)
-            painter.setBrush(QColor("#0A0A0A"))
-            painter.drawRoundedRect(47, 43, 4, 8, 2, 2)
-            painter.drawEllipse(47, 53, 4, 4)
-        else:
-            painter.setBrush(QColor("#0A0A0A"))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(40, 40, 22, 22)
-            painter.setBrush(QColor(badge_color))
-            painter.drawEllipse(43, 43, 16, 16)
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawRoundedRect(QRectF(90.0, 78.0, 8.0, 18.0), 4.0, 4.0)
+            painter.drawEllipse(QRectF(90.0, 101.0, 8.0, 8.0))
+        elif badge_symbol == "up":
+            _paint_up_arrow(painter, 94.0, 94.0, 22.0, "#0A0A0A")
         painter.end()
 
-    return QIcon(pix)
+    icon = QIcon()
+    for sz in (16, 20, 24, 32, 48, 64):
+        icon.addPixmap(
+            master.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+    return icon
 
 
 class PTaterApp(QObject):
@@ -204,8 +334,11 @@ class PTaterApp(QObject):
         self._toggle_action = QAction("Start Dictation", self)
         self._retry_load_action = QAction("Retry Model Load", self)
         self._update_action = QAction("Restart to Update", self)
+        self._update_action.setIcon(_make_update_menu_icon())
+        bold_font = self._update_action.font()
+        bold_font.setBold(True)
+        self._update_action.setFont(bold_font)
         self._update_action.setVisible(False)
-        self._cleanup_action = QAction("Stage 2 Verbatim Cleanup", self)
         self._noise_actions: dict[str, QAction] = {}
         self._unload_action = QAction("AI Models Unloaded", self)
         self._unload_action.setEnabled(False)
@@ -278,6 +411,19 @@ class PTaterApp(QObject):
             self._qt_app.setWindowIcon(QIcon(str(self._app_icon_path)))
         self._update_tray_visuals()
 
+        self._tray_menu.setStyleSheet(_TRAY_MENU_QSS)
+        self._tray_menu.setWindowFlags(
+            self._tray_menu.windowFlags()
+            | Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self._tray_menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._update_action.triggered.connect(self._restart_to_update)
+        self._update_action.setVisible(False)
+        self._tray_menu.addAction(self._update_action)
+
         self._toggle_action.triggered.connect(self._on_hotkey_triggered)
         self._tray_menu.addAction(self._toggle_action)
 
@@ -285,16 +431,8 @@ class PTaterApp(QObject):
         self._retry_load_action.setVisible(False)
         self._tray_menu.addAction(self._retry_load_action)
 
-        self._update_action.triggered.connect(self._restart_to_update)
-        self._update_action.setVisible(False)
-        self._tray_menu.addAction(self._update_action)
-
-        self._cleanup_action.setCheckable(True)
-        self._cleanup_action.setChecked(self._config.cleanup_enabled)
-        self._cleanup_action.triggered.connect(self._toggle_cleanup_mode)
-        self._tray_menu.addAction(self._cleanup_action)
-
         noise_menu = self._tray_menu.addMenu("Noise Cancellation")
+        noise_menu.setStyleSheet(_TRAY_MENU_QSS)
         noise_group = QActionGroup(self)
         noise_group.setExclusive(True)
         current_noise = normalize_suppression_level(self._config.noise_suppression)
@@ -331,7 +469,8 @@ class PTaterApp(QObject):
         self._version_action.setEnabled(False)
         self._tray_menu.addAction(self._version_action)
 
-        self._tray.setContextMenu(self._tray_menu)
+        if os.name != "nt":
+            self._tray.setContextMenu(self._tray_menu)
         self._tray_menu.aboutToShow.connect(self._refresh_unload_action)
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
@@ -363,12 +502,12 @@ class PTaterApp(QObject):
                 self._toggle_action.setText("Warming Models...")
                 self._retry_load_action.setVisible(False)
             elif self._startup_state == "error":
-                self._tray.setIcon(self._get_tray_icon("#EF4444"))
+                self._tray.setIcon(self._get_tray_icon("#EF4444", "!"))
                 self._tray.setToolTip("P-Tater Model load failed")
                 self._toggle_action.setText("Retry Model Load")
                 self._retry_load_action.setVisible(True)
             elif self._staged_update is not None:
-                self._tray.setIcon(self._get_tray_icon("#F59E0B", "!"))
+                self._tray.setIcon(self._get_tray_icon("#38BDF8", "up"))
                 self._tray.setToolTip(f"P-Tater Update Ready · v{self._staged_update.version}")
                 self._toggle_action.setText(f"Start Dictation ({hotkey_label})")
                 self._retry_load_action.setVisible(False)
@@ -650,9 +789,34 @@ class PTaterApp(QObject):
                 _LOG.exception("Failed to spawn relaunch process for update v%s", relaunch.version)
         self._qt_app.quit()
 
+    def _show_tray_menu(self) -> None:
+        self._refresh_unload_action()
+        self._tray_menu.ensurePolished()
+        cursor = QCursor.pos()
+        screen = QApplication.screenAt(cursor) or QApplication.primaryScreen()
+        hint = self._tray_menu.sizeHint()
+        if screen is not None:
+            ag = screen.availableGeometry()
+            sg = screen.geometry()
+            x, y = compute_tray_menu_pos(
+                cursor.x(),
+                cursor.y(),
+                hint.width(),
+                hint.height(),
+                (ag.left(), ag.top(), ag.width(), ag.height()),
+                (sg.left(), sg.top(), sg.width(), sg.height()),
+            )
+            self._tray_menu.popup(QPoint(x, y))
+        else:
+            self._tray_menu.popup(cursor)
+        self._tray_menu.activateWindow()
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self._open_history()
+            if self._state == "idle":
+                self._on_hotkey_triggered()
+        elif reason == QSystemTrayIcon.ActivationReason.Context and os.name == "nt":
+            self._show_tray_menu()
 
     def _on_hotkey_triggered(self) -> None:
         if self._state == "idle":
@@ -1150,10 +1314,6 @@ class PTaterApp(QObject):
         self._clear_pending_delivery()
         self._overlay.hide()
 
-    def _toggle_cleanup_mode(self, checked: bool) -> None:
-        self._config.cleanup_enabled = bool(checked)
-        save_config(self._config)
-
     def _set_noise_suppression(self, level: str) -> None:
         norm = normalize_suppression_level(level)
         self._config.noise_suppression = norm
@@ -1183,6 +1343,7 @@ class PTaterApp(QObject):
             dlg.config_saved.connect(self._on_config_saved)
             dlg.check_updates_requested.connect(lambda: self._run_update_check(manual=True))
             dlg.restart_to_update_requested.connect(self._restart_to_update)
+            dlg.open_history_requested.connect(self._open_history)
             self._settings_dialog = dlg
         else:
             if not self._settings_dialog.isVisible():
@@ -1223,7 +1384,6 @@ class PTaterApp(QObject):
     def _on_config_saved(self, new_cfg: AppConfig) -> None:
         self._config = new_cfg
         save_config(self._config)
-        self._cleanup_action.setChecked(self._config.cleanup_enabled)
         norm_noise = normalize_suppression_level(self._config.noise_suppression)
         for key, act in self._noise_actions.items():
             act.setChecked(key == norm_noise)
