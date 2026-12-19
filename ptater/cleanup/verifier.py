@@ -225,7 +225,9 @@ def _is_homophone_pair(a: str, b: str) -> bool:
 def _is_tech_style_term(replace: str) -> bool:
     return (
         any(c.isupper() for c in replace[1:])
-        or any(c.isdigit() or c in "-_" for c in replace)
+        or any(c.isdigit() for c in replace)
+        or "_" in replace
+        or ("-" in replace and any(c.isupper() or c.isdigit() for c in replace))
         or replace in {"kubectl", "pytest", "spaCy"}
     )
 

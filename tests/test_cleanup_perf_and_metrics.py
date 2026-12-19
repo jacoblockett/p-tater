@@ -12,8 +12,14 @@ import numpy as np
 from ptater.app import _is_whisper_engine
 from ptater.asr_worker import SubprocessASREngine, SubprocessParakeetEngine
 from ptater.cleanup.llama_server import LlamaServerProcess
-from ptater.cleanup.pipeline import _join_cleaned_blocks, _reconcile_reason
-from ptater.cleanup.verifier import verify_cleaned_transcript
+from ptater.cleanup.pipeline import (
+    CleanupPipeline,
+    _join_cleaned_blocks,
+    _reconcile_reason,
+    _sync_cross_block_terms,
+)
+from ptater.cleanup.verifier import _is_tech_style_term, verify_cleaned_transcript
+from ptater.cleaner import PurposeBuiltCleaner
 from ptater.metrics import DictationMetrics, MetricsStore, format_metrics_log_line
 from ptater.phonetic import PhoneticCandidate
 from ptater.transcriber import StreamingSession, WhisperEngine, WordSpan
@@ -117,18 +123,26 @@ def test_join_cleaned_blocks_and_conditional_reconcile_gate() -> None:
     )
     assert _join_cleaned_blocks(["We checked the", "the drawer."]) == "We checked the drawer."
 
-    # Normal multi-block recording with no spelling/retraction/term cues skips reconcile
+    # Normal multi-block recording with no explicit spelling/retraction cues skips reconcile
     assert _reconcile_reason(
-        "we updated the layout spacing and checked the dark theme colors",
+        "we updated the layout spacing and called it a library framework named foo",
         ["We updated the layout spacing.", "And checked the dark theme colors."],
         [],
         [],
     ) == ""
 
-    # Spelled-out clarification triggers reconcile
+    # Single block skips reconcile even with explicit spelling cue (full context already seen)
     assert _reconcile_reason(
         "the vendor is spelled B-L-Y-X and it arrived",
         ["The vendor is Blyx."],
+        [],
+        [],
+    ) == ""
+
+    # Multi-block explicit spelling cue triggers reconcile
+    assert _reconcile_reason(
+        "the vendor is spelled B-L-Y-X and it arrived",
+        ["We ordered cedar from blix.", "The vendor is spelled B-L-Y-X, Blyx."],
         [],
         [],
     ) == "spelling_cue"
@@ -141,14 +155,58 @@ def test_join_cleaned_blocks_and_conditional_reconcile_gate() -> None:
         [],
     ) == "cross_block_retraction"
 
-    # Phonetic candidate matching an earlier block triggers reconcile
+    # Simple cross-block term casing no longer triggers slow LLM reconcile;
+    # _sync_cross_block_terms handles canonical tech-style casing deterministically in <1ms.
     cand = PhoneticCandidate(span="spell kit", term="SvelteKit", hint="web framework", score=0.9, source="glossary")
     assert _reconcile_reason(
         "plain text",
-        ["We use spell kit for the frontend.", "Now let us check backend routes."],
+        ["We use sveltekit for the frontend.", "Now let us check SvelteKit backend routes."],
         [cand],
-        [],
-    ) == "cross_block_term"
+        ["SvelteKit"],
+    ) == ""
+    synced = _sync_cross_block_terms(
+        ["We use sveltekit and pyside6 here.", "We also fixed userjot in SvelteKit and PySide6."],
+        ["SvelteKit", "PySide6", "UserJot"],
+    )
+    assert synced[0] == "We use SvelteKit and PySide6 here."
+
+
+def test_is_tech_style_term_ignores_lowercase_hyphen_compounds() -> None:
+    assert _is_tech_style_term("twenty-five") is False
+    assert _is_tech_style_term("real-time") is False
+    assert _is_tech_style_term("word-only") is False
+    assert _is_tech_style_term("built-in") is False
+    assert _is_tech_style_term("P-Tater") is True
+    assert _is_tech_style_term("gpt-4") is True
+    assert _is_tech_style_term("PySide6") is True
+    assert _is_tech_style_term("kubectl") is True
+    assert _is_tech_style_term("foo_bar") is True
+
+
+def test_clean_final_retries_on_profanity_censored() -> None:
+    spacy_cleaner = PurposeBuiltCleaner()
+    spacy_cleaner.load()
+    seen_instructions: list[str] = []
+
+    class _MockEngine:
+        repo_id = "r"
+        filename = "m"
+        is_loaded = True
+        fast_flags_active = True
+        last_used_ts = 1.0
+
+        def clean(self, _text, *, extra_instruction="", **_kw):
+            seen_instructions.append(extra_instruction)
+            if len(seen_instructions) == 1:
+                return "This stuff is freaking broken right now."
+            return "This shit is fucking broken right now."
+
+    pipe = CleanupPipeline(spacy_cleaner, engine=_MockEngine())
+    res = pipe.clean_final("this shit is fucking broken right now", use_gpu=True)
+    assert len(seen_instructions) == 2
+    assert "profanity intact" in seen_instructions[1]
+    assert res.guardrail_intervened is False
+    assert "fucking broken" in res.text
 
 
 def test_streaming_finalize_keeps_committed_prefix_under_65s() -> None:

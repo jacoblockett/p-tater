@@ -125,6 +125,10 @@ _GLOSSARY_LEARN_CUE_RE = re.compile(
     r"(?:\b[A-Z](?:[\s-]+[A-Z]){2,}\b|\b(?:spelled|spelt|spelling|called|named|library|framework|pronounced)\b)",
     re.IGNORECASE,
 )
+_EXPLICIT_SPELLING_RE = re.compile(
+    r"(?:\b[A-Z](?:[\s-]+[A-Z]){2,}\b|\b(?:spelled|spelt|spelling|pronounced)\b)",
+    re.IGNORECASE,
+)
 _RETRACTION_CUE_RE = re.compile(
     r"\b(?:never\s*mind|forget\s+i\s+said|scratch\s+that|disregard\s+that|ignore\s+that)\b",
     re.IGNORECASE,

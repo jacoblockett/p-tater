@@ -27,6 +27,7 @@ from ptater.cleanup.prompts import (
     CLEANUP_SYSTEM_PROMPT,
     GLOSSARY_EXTRACT_SYSTEM_PROMPT,
     RECONCILE_SYSTEM_PROMPT,
+    _EXPLICIT_SPELLING_RE,
     _FAST_PATH_CUE_RE,
     _GLOSSARY_EXTRACT_SCHEMA,
     _GLOSSARY_LEARN_CUE_RE,
@@ -49,6 +50,7 @@ from ptater.cleanup.verifier import (
     _PROFANITY_ROOTS,
     _THINK_BLOCK_RE,
     _extract_session_proper_terms,
+    _is_tech_style_term,
     _parse_reconcile_edits_json,
     validate_and_apply_reconcile_patches,
     verify_cleaned_transcript,
@@ -124,6 +126,40 @@ def _join_cleaned_blocks(chunks: list[str]) -> str:
     return " ".join(out_parts).strip()
 
 
+def _sync_cross_block_terms(
+    chunks: list[str],
+    session_terms: list[str] | tuple[str, ...] | None,
+) -> list[str]:
+    """Deterministically propagate canonical tech-style term casing into earlier blocks."""
+    if len(chunks) < 2 or not session_terms:
+        return chunks
+    canon_terms: list[str] = []
+    seen: set[str] = set()
+    for raw_term in session_terms:
+        term = str(raw_term or "").strip()
+        if not term or len(term) < 3 or not _is_tech_style_term(term):
+            continue
+        key = term.lower()
+        if key not in seen:
+            seen.add(key)
+            canon_terms.append(term)
+    if not canon_terms:
+        return chunks
+
+    patterns = [
+        (re.compile(rf"(?<![A-Za-z0-9]){re.escape(term)}(?![A-Za-z0-9])", re.IGNORECASE), term)
+        for term in canon_terms
+    ]
+    out: list[str] = []
+    for ch in chunks[:-1]:
+        updated = ch
+        for pat, canonical in patterns:
+            updated = pat.sub(canonical, updated)
+        out.append(updated)
+    out.append(chunks[-1])
+    return out
+
+
 def _reconcile_reason(
     raw_text: str,
     cleaned_chunks: list[str],
@@ -131,37 +167,15 @@ def _reconcile_reason(
     session_terms: list[str] | tuple[str, ...] | None,
 ) -> str:
     """Decide whether a full-document LLM reconcile pass is warranted."""
-    if _GLOSSARY_LEARN_CUE_RE.search(raw_text or ""):
+    del phonetic_candidates, session_terms
+    if len(cleaned_chunks) < 2:
+        return ""
+    if _EXPLICIT_SPELLING_RE.search(raw_text or ""):
         return "spelling_cue"
-
-    if len(cleaned_chunks) >= 2:
-        for ch in cleaned_chunks[1:]:
-            head = " ".join(ch.split()[:25])
-            if _RETRACTION_CUE_RE.search(head):
-                return "cross_block_retraction"
-
-        earlier_text = " ".join(cleaned_chunks[:-1])
-        earlier_low = earlier_text.lower()
-        for cand in phonetic_candidates or ():
-            span = str(getattr(cand, "span", "") or "").strip().lower()
-            term = str(getattr(cand, "term", "") or "").strip()
-            if span and term and span != term.lower() and span in earlier_low:
-                return "cross_block_term"
-
-        earlier_words = {
-            _NON_ALNUM_RE.sub("", tok) for tok in earlier_low.split() if len(_NON_ALNUM_RE.sub("", tok)) >= 4
-        }
-        for term in session_terms or ():
-            t = str(term or "").strip()
-            if not t or t == t.lower():
-                continue
-            t_low = t.lower()
-            t_key = _NON_ALNUM_RE.sub("", t_low)
-            if not t_key or len(t_key) < 4:
-                continue
-            if t_key in earlier_words and re.search(rf"(?<![A-Za-z0-9]){re.escape(t_low)}(?![A-Za-z0-9])", earlier_text):
-                return "cross_block_term"
-
+    for ch in cleaned_chunks[1:]:
+        head = " ".join(ch.split()[:25])
+        if _RETRACTION_CUE_RE.search(head):
+            return "cross_block_retraction"
     return ""
 
 
@@ -461,6 +475,8 @@ def _retry_instruction_for_notes(notes: list[str], *, strict_full: bool) -> str:
         return "IMPORTANT: Restore full natural commas, periods, and question marks throughout."
     if "dropped_clause" in notes:
         return "IMPORTANT: Do not drop any distinct point, clause, or side remark unless explicitly retracted."
+    if "profanity_censored" in notes:
+        return "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."
     if any(n.startswith("ungrounded_term:") for n in notes):
         return "IMPORTANT: Do not introduce ungrounded acronyms or words that do not sound like the spoken input."
     if strict_full:
@@ -531,7 +547,7 @@ def clean_and_verify_transcript(
     )
     if not ver.ok:
         should_retry = retry_all_failures or any(
-            n in ("punctuation_collapse", "dropped_clause") or n.startswith("ungrounded_term:")
+            n in ("punctuation_collapse", "dropped_clause", "profanity_censored") or n.startswith("ungrounded_term:")
             for n in ver.notes
         )
         extra_msg = _retry_instruction_for_notes(ver.notes, strict_full=retry_all_failures) if should_retry else ""
@@ -1085,8 +1101,14 @@ class RollingCleanupSession:
                 telemetry=telemetry,
             )
             if tail_ver is not None and tail_ver.ok:
-                if tail_ver.text.strip():
-                    cleaned_chunks.append(tail_ver.text.strip())
+                tail_clean = tail_ver.text.strip()
+                if tail_clean:
+                    cleaned_chunks.append(tail_clean)
+                    seen_t = {t.lower() for t in d_terms}
+                    for t in _extract_session_proper_terms(tail_clean):
+                        if t.lower() not in seen_t and len(d_terms) < 35:
+                            seen_t.add(t.lower())
+                            d_terms.append(t)
             else:
                 tail_raw = words_to_plain_text(tail_words)
                 spacy_tail = self._pipeline._spacy.clean(
@@ -1097,6 +1119,7 @@ class RollingCleanupSession:
                 notes.append("rolling_tail_spacy")
         telemetry.cleanup_tail_ms = (time.monotonic() - t_tail) * 1000.0
 
+        cleaned_chunks = _sync_cross_block_terms(cleaned_chunks, d_terms)
         assembled = _join_cleaned_blocks(cleaned_chunks)
         rec_cands = retrieve_phonetic_candidates(
             raw_text,
