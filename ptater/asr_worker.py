@@ -189,6 +189,7 @@ class SubprocessASREngine:
         self._device = "cuda" if self.engine_kind == "whisper" else "cpu"
         self._proc: subprocess.Popen | None = None
         self._sock: socket.socket | None = None
+        self._stderr_path: Path | None = None
         self._io_lock = threading.Lock()
         self._load_lock = threading.Lock()
         self._gen_lock = threading.Lock()
@@ -242,8 +243,10 @@ class SubprocessASREngine:
     def _terminate_worker_locked(self) -> None:
         sock = self._sock
         proc = self._proc
+        stderr_path = self._stderr_path
         self._sock = None
         self._proc = None
+        self._stderr_path = None
         if sock is not None:
             try:
                 sock.close()
@@ -260,6 +263,11 @@ class SubprocessASREngine:
                         proc.wait(timeout=1.5)
             except Exception:
                 pass
+        if stderr_path is not None:
+            try:
+                stderr_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _spawn_worker_locked(self) -> None:
         self._terminate_worker_locked()
@@ -267,6 +275,7 @@ class SubprocessASREngine:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         stderr_path: Path | None = None
         stderr_fh = None
+        spawn_failed = False
         try:
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", 0))
@@ -305,7 +314,9 @@ class SubprocessASREngine:
             conn.settimeout(120.0)
             self._proc = proc
             self._sock = conn
+            self._stderr_path = stderr_path
         except Exception as exc:
+            spawn_failed = True
             if stderr_fh is not None:
                 try:
                     stderr_fh.close()
@@ -323,8 +334,11 @@ class SubprocessASREngine:
                     stderr_fh.close()
                 except Exception:
                     pass
-            if stderr_path is not None:
-                stderr_path.unlink(missing_ok=True)
+            if spawn_failed and stderr_path is not None:
+                try:
+                    stderr_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             try:
                 srv.close()
             except Exception:

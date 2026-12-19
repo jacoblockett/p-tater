@@ -259,6 +259,15 @@ def _read_stderr_tail(path: Path | None, max_chars: int = 400) -> str:
         return ""
 
 
+def _safe_unlink(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _cleanup_all_llama_servers() -> None:
     with _ACTIVE_SERVERS_LOCK:
         servers = list(_ACTIVE_SERVERS)
@@ -294,6 +303,7 @@ class LlamaServerProcess:
         self._http_lock = threading.Lock()
         self._http_conn: http.client.HTTPConnection | None = None
         self._http_port: int | None = None
+        self._stderr_path: Path | None = None
         self._gen = 0
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
@@ -485,8 +495,7 @@ class LlamaServerProcess:
                 except OSError as exc:
                     if stderr_fh is not None:
                         stderr_fh.close()
-                    if stderr_path is not None:
-                        stderr_path.unlink(missing_ok=True)
+                    _safe_unlink(stderr_path)
                     self.last_error = str(exc)
                     return False
 
@@ -521,15 +530,15 @@ class LlamaServerProcess:
                             pass
 
                 if ready:
-                    if stderr_path is not None:
-                        stderr_path.unlink(missing_ok=True)
                     with self._state_lock:
                         if my_gen != self._gen:
                             self._terminate_proc(proc)
+                            _safe_unlink(stderr_path)
                             self.last_error = "cancelled"
                             return False
                         self.proc = proc
                         self.port = port
+                        self._stderr_path = stderr_path
                         self.fast_flags_active = use_fast
                         self.last_used_ts = time.monotonic()
                     with _ACTIVE_SERVERS_LOCK:
@@ -546,9 +555,8 @@ class LlamaServerProcess:
                     return True
 
                 err_tail = _read_stderr_tail(stderr_path)
-                if stderr_path is not None:
-                    stderr_path.unlink(missing_ok=True)
                 self._terminate_proc(proc)
+                _safe_unlink(stderr_path)
                 if exited_early and launch_try < 2:
                     if use_fast:
                         _LOG.warning(
@@ -576,13 +584,16 @@ class LlamaServerProcess:
         with self._state_lock:
             self._gen += 1
             proc = self.proc
+            stderr_path = self._stderr_path
             self.proc = None
             self.port = None
+            self._stderr_path = None
             self.fast_flags_active = False
         with _ACTIVE_SERVERS_LOCK:
             _ACTIVE_SERVERS.discard(self)
         if proc is not None:
             self._terminate_proc(proc)
+        _safe_unlink(stderr_path)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen) -> None:
