@@ -67,7 +67,7 @@ def select_cleanup_tier(
                 repo_id="bartowski/Qwen2.5-14B-Instruct-GGUF",
                 filename="Qwen2.5-14B-Instruct-Q4_K_M.gguf",
                 label=f"Qwen2.5-14B ({be_label})",
-                ctx_size=8192,
+                ctx_size=4096,
             )
         if vram >= 7500.0:
             return GpuCleanupTier(
@@ -79,7 +79,7 @@ def select_cleanup_tier(
                 repo_id="bartowski/Qwen2.5-7B-Instruct-GGUF",
                 filename="Qwen2.5-7B-Instruct-Q4_K_M.gguf",
                 label=f"Qwen2.5-7B ({be_label})",
-                ctx_size=6144,
+                ctx_size=4096,
             )
         if vram >= 4500.0:
             return GpuCleanupTier(
