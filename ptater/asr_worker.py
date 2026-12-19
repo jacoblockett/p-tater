@@ -56,7 +56,10 @@ def _recv_frame(sock: socket.socket) -> tuple[dict[str, Any], bytes]:
 
 
 def _encode_words(words) -> list[list[Any]]:
-    return [[w.text, float(w.start_s), float(w.end_s), bool(w.attach_prev)] for w in words]
+    return [
+        [w.text, float(w.start_s), float(w.end_s), bool(w.attach_prev), w.confidence]
+        for w in words
+    ]
 
 
 def _decode_words(raw_words: Any) -> list:
@@ -68,7 +71,16 @@ def _decode_words(raw_words: Any) -> list:
     for item in raw_words:
         if isinstance(item, (list, tuple)) and len(item) >= 3:
             attach = bool(item[3]) if len(item) >= 4 else False
-            out.append(WordSpan(text=str(item[0]), start_s=float(item[1]), end_s=float(item[2]), attach_prev=attach))
+            conf = float(item[4]) if len(item) >= 5 and item[4] is not None else None
+            out.append(
+                WordSpan(
+                    text=str(item[0]),
+                    start_s=float(item[1]),
+                    end_s=float(item[2]),
+                    attach_prev=attach,
+                    confidence=conf,
+                )
+            )
     return out
 
 

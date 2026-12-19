@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import difflib
 import gc
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -98,6 +99,7 @@ class WordSpan:
     start_s: float
     end_s: float
     attach_prev: bool = False
+    confidence: float | None = None
 
 
 def words_to_plain_text(words: list[WordSpan]) -> str:
@@ -393,6 +395,7 @@ def merge_parakeet_tokens(
     timestamps: list[float],
     end_timestamps: list[float] | None = None,
     *,
+    logprobs: list[float] | None = None,
     time_offset_s: float = 0.0,
 ) -> list[WordSpan]:
     """Merge SentencePiece subword tokens from onnx-asr into word-level WordSpan entries."""
@@ -400,7 +403,27 @@ def merge_parakeet_tokens(
     cur_text = ""
     cur_start = time_offset_s
     cur_end = time_offset_s
+    cur_lps: list[float] = []
     force_new = False
+
+    def _flush() -> None:
+        nonlocal cur_text, cur_lps
+        if not cur_text:
+            return
+        conf: float | None = None
+        if cur_lps:
+            min_lp = max(-20.0, min(0.0, min(cur_lps)))
+            conf = round(math.exp(min_lp), 4)
+        words.append(
+            WordSpan(
+                text=cur_text,
+                start_s=cur_start,
+                end_s=max(cur_start, cur_end),
+                confidence=conf,
+            )
+        )
+        cur_text = ""
+        cur_lps = []
 
     for idx, raw_tok in enumerate(tokens):
         if not raw_tok:
@@ -413,28 +436,35 @@ def merge_parakeet_tokens(
             t_end = time_offset_s + float(end_timestamps[idx])
         else:
             t_end = t_start
+        tok_lp: float | None = None
+        if logprobs is not None and idx < len(logprobs):
+            try:
+                tok_lp = float(logprobs[idx])
+                if not math.isfinite(tok_lp):
+                    tok_lp = None
+            except (TypeError, ValueError):
+                tok_lp = None
 
         if cleaned_tok.strip() == "":
-            if cur_text:
-                words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
-                cur_text = ""
+            _flush()
             force_new = True
             continue
 
         starts_new = force_new or cleaned_tok[0].isspace() or not cur_text
         if starts_new:
-            if cur_text:
-                words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
+            _flush()
             cur_text = cleaned_tok.lstrip()
             cur_start = t_start
             cur_end = max(t_start, t_end)
+            cur_lps = [tok_lp] if tok_lp is not None else []
             force_new = False
         else:
             cur_text += cleaned_tok
             cur_end = max(cur_end, t_end)
+            if tok_lp is not None:
+                cur_lps.append(tok_lp)
 
-    if cur_text:
-        words.append(WordSpan(text=cur_text, start_s=cur_start, end_s=max(cur_start, cur_end)))
+    _flush()
 
     return words
 
@@ -666,11 +696,13 @@ class ParakeetEngine:
         tokens = list(getattr(res, "tokens", None) or [])
         timestamps = list(getattr(res, "timestamps", None) or [])
         end_timestamps = list(getattr(res, "end_timestamps", None) or [])
+        logprobs = list(getattr(res, "logprobs", None) or [])
         if tokens and timestamps:
             return merge_parakeet_tokens(
                 tokens,
                 timestamps,
                 end_timestamps if end_timestamps else None,
+                logprobs=logprobs if logprobs else None,
                 time_offset_s=effective_offset,
             )
 
@@ -865,12 +897,19 @@ class WhisperEngine:
                         text = raw_word.strip()
                         if text:
                             attach_prev = len(words) > 0 and idx_w > 0 and not raw_word[0].isspace()
+                            prob = getattr(w, "probability", None)
+                            conf = (
+                                round(max(0.0, min(1.0, float(prob))), 4)
+                                if prob is not None
+                                else None
+                            )
                             words.append(
                                 WordSpan(
                                     text=text,
                                     start_s=time_offset_s + float(w.start),
                                     end_s=time_offset_s + float(w.end),
                                     attach_prev=attach_prev,
+                                    confidence=conf,
                                 )
                             )
                 else:
