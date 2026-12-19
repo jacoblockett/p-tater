@@ -1329,6 +1329,7 @@ class PTaterApp(QObject):
     def _open_history(self) -> None:
         if self._history_dialog is None:
             self._history_dialog = HistoryDialog(self._store, icon_path=self._app_icon_path)
+            self._history_dialog.open_settings_requested.connect(self._open_settings)
         else:
             self._history_dialog.reload()
         self._history_dialog.show()
