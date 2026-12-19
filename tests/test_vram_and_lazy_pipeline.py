@@ -773,3 +773,255 @@ def test_llama_server_fast_flags_and_legacy_fallback() -> None:
         assert "-ctk" not in seen_cmds[1]
     finally:
         srv.unload()
+
+
+def test_streaming_session_hidden_bg_45s_commit_and_callback() -> None:
+    rec = _FakeLazyRecorder()
+    eng = _FakeLazyEngine()
+    eng.is_loaded = True
+    callbacks: list[list[WordSpan]] = []
+
+    sess = StreamingSession(
+        rec,
+        eng,
+        live_preview_enabled=False,
+        on_committed_words=lambda words: callbacks.append(words),
+    )
+    sess.HIDDEN_BG_CHUNK_S = 0.25
+    sess.HIDDEN_BG_OVERLAP_S = 0.08
+    sess.start()
+    try:
+        rec.push_speech(0.15)
+        time.sleep(0.22)
+        assert eng.partial_calls == 0
+        assert callbacks == []
+
+        rec.push_speech(0.25)
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline and not callbacks:
+            time.sleep(0.03)
+        assert eng.partial_calls >= 1
+        assert len(callbacks) >= 1
+        assert callbacks[0][0].text == "w1"
+        assert sess._active_start_sample > 0
+    finally:
+        sess.cancel()
+
+
+def test_validate_and_apply_reconcile_patches_guardrails() -> None:
+    from ptater.lookback import validate_and_apply_reconcile_patches
+
+    doc = (
+        "We checked kestril early on, and then kes trail crashed again. "
+        "It hit a bad bar. And the the worker restarted cleanly. "
+        "This shit is fucking broken in foo bar. "
+        "Later I spelled it out: K-E-S-T-R-E-L, Kestrel and also Xylor. "
+        "This sentence is a quick test with hello inside."
+    )
+    patched, applied, rejected = validate_and_apply_reconcile_patches(
+        doc,
+        [
+            {"find": "kestril", "replace": "Kestrel"},
+            {"find": "kes trail", "replace": "Kestrel"},
+            {"find": "bar. And", "replace": "bar, and"},
+            {"find": "the the", "replace": "the"},
+            {"find": "fucking broken", "replace": "freaking broken"},
+            {"find": "hello", "replace": "greetings"},
+            {"find": "test", "replace": "quick"},
+            {"find": "foo bar", "replace": "Xylor"},
+        ],
+    )
+    assert "kestril" not in patched
+    assert "kes trail" not in patched
+    assert patched.count("Kestrel") == 3
+    assert "bar, and" in patched
+    assert "the the" not in patched
+    assert "fucking broken" in patched
+    assert "hello" in patched
+    assert "quick test" in patched
+    assert "Xylor" in patched
+    assert any(r[2] == "profanity_changed" for r in rejected)
+    assert any("blocked_non_phonetic" in r[2] for r in rejected)
+    assert len(applied) >= 5
+
+    # Anti-truncation: single edit deleting >15% of transcript is blocked
+    big_doc = " ".join(f"word{i}" for i in range(40))
+    span_del = " ".join(f"word{i}" for i in range(10))
+    p_del, _, rej_del = validate_and_apply_reconcile_patches(
+        big_doc,
+        [{"find": span_del, "replace": "word0"}],
+    )
+    assert p_del == big_doc
+    assert any(r[2] == "single_edit_deletion" for r in rej_del)
+
+    # Anti-truncation: cumulative deletions across multiple valid edits exceeding 20% are blocked
+    cum_doc = (
+        "alpha alpha alpha alpha alpha "
+        + " ".join(f"mid{i}" for i in range(10))
+        + " beta beta beta beta beta "
+        + " ".join(f"gap{i}" for i in range(10))
+        + " gamma gamma gamma gamma gamma"
+    )
+    edits_cum = [
+        {"find": "alpha alpha alpha alpha alpha", "replace": "alpha"},
+        {"find": "beta beta beta beta beta", "replace": "beta"},
+        {"find": "gamma gamma gamma gamma gamma", "replace": "gamma"},
+    ]
+    p_cum, app_cum, rej_cum = validate_and_apply_reconcile_patches(cum_doc, edits_cum)
+    assert len(app_cum) >= 1
+    assert any(r[2] == "total_deletion_limit" for r in rej_cum)
+    assert p_cum != ""
+
+
+def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
+    import json
+    from ptater.lookback import (
+        ContextCleanupPipeline,
+        FullContextCleanerEngine,
+        LookbackResult,
+        RollingCleanupSession,
+    )
+    from ptater.targeting import DictationContext
+    from ptater.vram_guard import select_cleanup_tier
+
+    spacy_cleaner = PurposeBuiltCleaner()
+    spacy_cleaner.load()
+
+    class _StubRollingEngine:
+        repo_id = "Qwen/Qwen3-14B-GGUF"
+        filename = "Qwen3-14B-Q4_K_M.gguf"
+        is_loaded = True
+        last_used_ts = 1.0
+
+        def __init__(self) -> None:
+            self.clean_calls: list[str] = []
+            self.reconcile_calls: list[str] = []
+
+        def load(self, on_status=None):
+            del on_status
+            return True
+
+        def unload(self):
+            self.is_loaded = False
+
+        def clean(self, annotated_text, context=None, prior_context="", vocabulary=None, timeout_s=25.0):
+            del context, prior_context, vocabulary, timeout_s
+            self.clean_calls.append(annotated_text)
+            words = [w for w in annotated_text.split() if not w.startswith("[pause")]
+            # Produce punctuated output to satisfy verifier
+            parts = []
+            for idx, w in enumerate(words):
+                parts.append(w + ("." if (idx + 1) % 12 == 0 or idx == len(words) - 1 else ""))
+            return " ".join(parts)
+
+        def reconcile(self, assembled_text, context=None, vocabulary=None, timeout_s=15.0):
+            del context, vocabulary, timeout_s
+            self.reconcile_calls.append(assembled_text)
+            fixed = assembled_text.replace("kestril", "Kestrel")
+            return LookbackResult(
+                text=fixed,
+                applied_edits=[("kestril", "Kestrel")] if fixed != assembled_text else [],
+                rejected_edits=[],
+                elapsed_s=0.05,
+                used_llm=True,
+            )
+
+    tier = select_cleanup_tier(24564.0, "cuda", "nvidia", "RTX 3090 Ti")
+    stub_eng = _StubRollingEngine()
+    pipe = ContextCleanupPipeline(spacy_cleaner, engine=stub_eng, tier=tier)
+
+    # 1. Short recording bypasses rolling and calls clean_final directly
+    short_words = [WordSpan(f"s{i}", i * 0.3, (i + 1) * 0.3) for i in range(10)]
+    short_sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
+    short_sess.on_committed_words(short_words)
+    assert stub_eng.clean_calls == []
+    res_short = short_sess.finalize(" ".join(w.text for w in short_words), words=short_words, use_gpu=True)
+    assert "rolling:" not in res_short.guardrail_notes
+    assert len(stub_eng.reconcile_calls) == 0
+
+    # 2. 45s trail protection: even 420 words ending within last 45s won't trigger background clean
+    trail_words = [WordSpan(f"t{i}", i * 0.1, i * 0.1 + 0.09) for i in range(420)]
+    trail_sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
+    trail_sess.on_committed_words(trail_words)
+    assert len(stub_eng.clean_calls) == 1  # only short_sess finalize ran
+    trail_sess.cancel()
+
+    # 3. Multi-block background clean + tail clean + global reconcile
+    stub_eng.clean_calls.clear()
+    stub_eng.reconcile_calls.clear()
+    long_words: list[WordSpan] = []
+    t = 0.0
+    for i in range(950):
+        tok = "kestril" if i == 10 else f"word{i}"
+        long_words.append(WordSpan(tok, t, t + 0.25))
+        t += 0.9 if i == 400 else 0.3
+    roll_sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
+    roll_sess.on_committed_words(long_words)
+    if roll_sess._worker is not None:
+        roll_sess._worker.join(timeout=5.0)
+    assert len(stub_eng.clean_calls) >= 1
+    assert len(roll_sess._cleaned_chunks) >= 1
+
+    res_long = roll_sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True)
+    assert "rolling:" in res_long.guardrail_notes
+    assert "reconcile:1" in res_long.guardrail_notes
+    assert "Kestrel" in res_long.text
+    assert len(stub_eng.reconcile_calls) == 1
+
+    # 4. Prefix mismatch falls back cleanly to clean_final
+    stub_eng.clean_calls.clear()
+    stub_eng.reconcile_calls.clear()
+    mismatch_sess = RollingCleanupSession(pipe)
+    mismatch_sess.on_committed_words(long_words)
+    if mismatch_sess._worker is not None:
+        mismatch_sess._worker.join(timeout=5.0)
+    altered_words = [WordSpan("different", w.start_s, w.end_s) if i == 0 else w for i, w in enumerate(long_words)]
+    res_mm = mismatch_sess.finalize(" ".join(w.text for w in altered_words), words=altered_words, use_gpu=True)
+    assert "rolling:" not in res_mm.guardrail_notes
+    assert len(stub_eng.reconcile_calls) == 0
+
+    # 5. FullContextCleanerEngine.reconcile respects ctx_size word guard and /completion json_schema
+    real_eng = FullContextCleanerEngine(ctx_size=100)
+    real_eng._server.port = 1
+    too_long = " ".join(["w"] * 80)
+    with patch.object(type(real_eng._server), "is_loaded", new=True):
+        skip_res = real_eng.reconcile(too_long)
+    assert skip_res.used_llm is False
+    assert skip_res.text == too_long
+
+    captured_body: dict = {}
+
+    class _FakeResp:
+        status = 200
+
+        def read(self):
+            return json.dumps({"content": json.dumps({"edits": [{"find": "kestril", "replace": "Kestrel"}]})}).encode("utf-8")
+
+    class _FakeConn:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def request(self, _method, path, body=None, headers=None):
+            del headers
+            captured_body["path"] = path
+            captured_body["payload"] = json.loads(body.decode("utf-8"))
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    real_eng2 = FullContextCleanerEngine(ctx_size=4096)
+    real_eng2._server.port = 1
+    with (
+        patch.object(type(real_eng2._server), "is_loaded", new=True),
+        patch("http.client.HTTPConnection", _FakeConn),
+    ):
+        rec_res = real_eng2.reconcile("We saw kestril before spelling K-E-S-T-R-E-L, Kestrel.")
+    assert captured_body["path"] == "/completion"
+    assert "json_schema" in captured_body["payload"]
+    assert captured_body["payload"]["temperature"] == 0.0
+    assert rec_res.used_llm is True
+    assert "kestril" not in rec_res.text
+    assert rec_res.text.count("Kestrel") == 2
