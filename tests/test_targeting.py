@@ -246,6 +246,33 @@ def test_classify_uia_text_input_rejects_readonly_browser_documents_and_chrome()
     assert not classify_uia_text_input(control_type="Button", is_terminal=True)
 
 
+def test_dictation_context_sanitizes_and_bounds_fields():
+    from ptater.targeting import build_dictation_context
+
+    snap = TargetSnapshot(
+        hwnd=1,
+        process_name="windowsterminal.exe",
+        app_name="Windows Terminal",
+        window_title="Dev\n\t" + ("A" * 200),
+        control_name="Prompt\x00Input",
+        is_text_input=True,
+    )
+    ctx = build_dictation_context(snap, text_before_caret=("prefix " * 60) + "tail word\u200b\n")
+    assert ctx.app_name == "Windows Terminal"
+    assert ctx.is_terminal is True
+    assert "\n" not in ctx.window_title
+    assert "\t" not in ctx.window_title
+    assert len(ctx.window_title) <= 120
+    assert ctx.control_name == "Prompt Input"
+    assert "\u200b" not in ctx.text_before_caret
+    assert ctx.text_before_caret.endswith("tail word")
+    assert len(ctx.text_before_caret) <= 220
+
+    empty_ctx = build_dictation_context(None)
+    assert empty_ctx.app_name == ""
+    assert empty_ctx.text_before_caret == ""
+
+
 def test_bounded_uia_worker_skips_expired_tasks_and_send_ctrl_shift_v():
     import time
     from unittest.mock import patch

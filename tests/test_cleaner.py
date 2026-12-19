@@ -173,3 +173,32 @@ def test_pause_offsets_survive_hyphen_decimal_repairs_and_caret_nlp_bounded(clea
     assert local_cleaner.is_loaded is True
     local_cleaner.unload()
     assert local_cleaner.is_loaded is False
+
+
+def test_cleaner_preserves_mm_hmm_and_mends_stray_periods_and_stutters() -> None:
+    cleaner = PurposeBuiltCleaner()
+    cleaner.load()
+
+    assert cleaner.clean("Mm-hmm.").text == "Mm-hmm."
+    assert "presets of whatever" in cleaner.clean("Create useful presets. of whatever permission set.").text.lower()
+    stutter_res = cleaner.clean("The next. The next page needs work.")
+    assert stutter_res.text == "The next page needs work."
+
+    words = [
+        WordSpan("known", 0.0, 0.3),
+        WordSpan("number.", 0.3, 0.6),
+        WordSpan("Known", 0.7, 1.0),
+        WordSpan("number.", 1.0, 1.3),
+    ]
+    assert cleaner.clean("known number. Known number.", words=words).text == "Known number."
+
+    # Long pause before continuation word ("of") must not force a period.
+    pause_words = [
+        WordSpan("Think", 0.0, 0.3),
+        WordSpan("about", 0.3, 0.6),
+        WordSpan("presets", 0.6, 1.0),
+        WordSpan("of", 3.5, 3.7),
+        WordSpan("permissions", 3.7, 4.2),
+    ]
+    pause_res = cleaner.clean("Think about presets of permissions", words=pause_words)
+    assert "presets." not in pause_res.text

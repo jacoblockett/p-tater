@@ -436,3 +436,244 @@ def test_s1_mini_anti_bloat_fallback_and_cancel_unload() -> None:
                     th.join(timeout=2.0)
             assert all(r == bin_dir / "llama-server.exe" for r in results)
             assert dl_urls == ["https://example.invalid/main.zip"]
+
+
+def test_select_cleanup_tier_covers_cuda_vulkan_and_cpu() -> None:
+    from ptater.vram_guard import select_cleanup_tier
+
+    t_24 = select_cleanup_tier(24564.0, "cuda", "nvidia", "RTX 3090 Ti")
+    assert t_24.tier == "high"
+    assert t_24.backend == "cuda"
+    assert t_24.filename == "Qwen3-14B-Q4_K_M.gguf"
+    assert t_24.ctx_size == 4096
+
+    t_12 = select_cleanup_tier(12288.0, "cuda", "nvidia", "RTX 4070")
+    assert t_12.tier == "mid"
+    assert t_12.filename == "Qwen3-8B-Q4_K_M.gguf"
+
+    t_amd = select_cleanup_tier(8192.0, "vulkan", "amd", "Radeon RX 7600")
+    assert t_amd.tier == "mid"
+    assert t_amd.backend == "vulkan"
+    assert t_amd.vendor == "amd"
+    assert "Vulkan" in t_amd.label
+
+    t_6 = select_cleanup_tier(6144.0, "vulkan", "intel", "Arc")
+    assert t_6.tier == "entry"
+    assert t_6.filename == "Qwen3-4B-Q4_K_M.gguf"
+    assert t_6.ctx_size == 3072
+
+    t_low = select_cleanup_tier(2048.0, "vulkan", "intel", "iGPU")
+    assert t_low.tier == "cpu"
+    assert t_low.backend == "cpu"
+    assert t_low.filename is None
+
+    t_cpu = select_cleanup_tier(0.0, "cpu", "cpu", "CPU")
+    assert t_cpu.tier == "cpu"
+
+
+def test_streaming_session_preserves_speech_across_thinking_pause() -> None:
+    class _PauseRecorder:
+        def __init__(self) -> None:
+            self._buf = np.zeros(0, dtype=np.float32)
+            self.rms = 0.05
+
+        def push(self, seconds: float, rms: float) -> None:
+            self.rms = rms
+            chunk = np.full(int(16000 * seconds), rms, dtype=np.float32)
+            self._buf = np.concatenate([self._buf, chunk])
+
+        @property
+        def total_samples(self) -> int:
+            return int(self._buf.shape[0])
+
+        def get_recent_rms(self, _n: int) -> float:
+            return self.rms
+
+        def get_audio_slice(self, start: int, end: int) -> tuple[np.ndarray, int]:
+            actual_end = min(end, self.total_samples)
+            return self._buf[start:actual_end], actual_end
+
+        def stop(self) -> np.ndarray:
+            return self._buf
+
+    class _CountingEngine:
+        is_loaded = True
+
+        def __init__(self) -> None:
+            self.commit_calls = 0
+            self.partial_calls = 0
+
+        def transcribe_segment(self, audio_np, time_offset_s=0.0, fast_partial=False, **_kw):
+            del audio_np, time_offset_s
+            if fast_partial:
+                self.partial_calls += 1
+            else:
+                self.commit_calls += 1
+            return [WordSpan("hello", 0.0, 0.3)]
+
+    rec = _PauseRecorder()
+    eng = _CountingEngine()
+    sess = StreamingSession(rec, eng, live_preview_enabled=True)
+    sess.PAUSE_IDLE_AFTER_S = 0.25
+    sess.SEAL_AFTER_SILENCE_S = 5.0
+    sess.PARTIAL_INTERVAL_S = 0.08
+    assert StreamingSession.SEAL_AFTER_SILENCE_S >= 8.0
+    assert StreamingSession.CHUNK_OVERLAP_S >= 3.0
+
+    rec.push(1.0, 0.05)
+    sess.start()
+    time.sleep(0.18)
+    rec.push(0.5, 0.0)
+    time.sleep(0.55)
+    calls_during_pause = eng.partial_calls
+    assert eng.commit_calls == 0
+    assert sess._active_start_sample == 0
+    # Once paused past PAUSE_IDLE_AFTER_S, redundant partial inference halts
+    time.sleep(0.35)
+    assert eng.partial_calls <= calls_during_pause + 1
+    assert eng.commit_calls == 0
+    sess.cancel()
+
+
+def test_build_annotated_transcript_neutralizes_breaks_and_adds_pause_cues() -> None:
+    from ptater.lookback import build_annotated_transcript
+
+    words = [
+        WordSpan("We", 0.0, 0.2),
+        WordSpan("spent", 0.2, 0.5),
+        WordSpan("$19.99.", 0.5, 1.0),
+        WordSpan("On", 2.4, 2.6),  # 1.4s pause + bogus period
+        WordSpan("Antigravity", 2.6, 3.1),
+        WordSpan("UI", 3.1, 3.3),
+        WordSpan("and", 3.3, 3.5),
+        WordSpan("2", 3.5, 3.6),
+        WordSpan(".2", 3.6, 3.8, attach_prev=True),
+        WordSpan("%.", 3.8, 4.0, attach_prev=True),
+        WordSpan("Actually,", 5.2, 5.6),  # 1.2s pause
+        WordSpan("Antigravity", 5.6, 6.1),
+        WordSpan("I'm", 6.1, 6.3),
+        WordSpan("good", 6.3, 6.5),
+        WordSpan("with", 6.5, 6.7),
+        WordSpan("Mm-hmm.", 6.7, 7.0),
+    ]
+    out = build_annotated_transcript(" ".join(w.text for w in words), words=words, pause_cue_s=0.75)
+    assert "$19.99 [pause 1.4s] on Antigravity UI and 2.2%" in out
+    assert "[pause 1.2s] actually Antigravity I'm good with Mm-hmm" in out
+    import re
+    no_tags = re.sub(r"\[pause [^\]]+\]", "", out)
+    assert "." not in no_tags.replace("19.99", "").replace("2.2", "")
+
+
+def test_verify_cleaned_transcript_adversarial_accept_and_reject() -> None:
+    from ptater.lookback import verify_cleaned_transcript
+    from ptater.targeting import DictationContext
+
+    ctx = DictationContext(app_name="Antigravity", window_title="UserJot - Settings")
+
+    # MUST PASS: merge bogus periods, collapse backtrack starter -> standard, fix terms from context, keep profanity
+    raw_ok = (
+        "Let's do let's do twenty five seats for the starter tier. "
+        "Or I'm sorry, not starter tier, standard tier. "
+        "This shit is fucking broken in anti-gravity and user jot with UI in UX."
+    )
+    clean_ok = (
+        "Let's do 25 seats for the standard tier. "
+        "This shit is fucking broken in Antigravity and UserJot with UI and UX."
+    )
+    res_ok = verify_cleaned_transcript(raw_ok, clean_ok, context=ctx)
+    assert res_ok.ok is True, f"Unexpected reject: {res_ok.notes}"
+    assert "fucking broken" in res_ok.text
+    assert "Antigravity" in res_ok.text
+    assert "UserJot" in res_ok.text
+
+    # MUST PASS: strip leaked [pause] tags and replace accidental em dash
+    res_leak = verify_cleaned_transcript(
+        "I want to check the database cleanly.",
+        "I want [pause 1.8s] to check — the database cleanly.",
+    )
+    assert res_leak.ok is True
+    assert "[pause" not in res_leak.text
+    assert "—" not in res_leak.text
+
+    # MUST REJECT: chatbot preamble
+    assert not verify_cleaned_transcript("hello world", "Here is the cleaned transcript: Hello world.").ok
+
+    # MUST REJECT: leaked Active Context
+    assert not verify_cleaned_transcript("hello", "[Active Context] App: Antigravity\nHello.").ok
+
+    # MUST REJECT: profanity censorship
+    res_prof = verify_cleaned_transcript(
+        "This shit is fucking broken every single time.",
+        "This stuff is freaking broken every single time.",
+    )
+    assert res_prof.ok is False
+    assert "profanity_censored" in res_prof.notes
+
+    # MUST REJECT: bloat / answering user prompt
+    res_bloat = verify_cleaned_transcript(
+        "How do I configure the database connection string?",
+        "To configure the database connection string, open your config file and enter your host, port, username, password, and database name carefully before saving changes.",
+    )
+    assert res_bloat.ok is False
+    assert "bloat" in res_bloat.notes
+
+    # MUST REJECT: severe truncation / summarization
+    res_trunc = verify_cleaned_transcript(
+        "First we need to audit the public feedback page and compare it against the admin feedback page and the support page and also check every button state and permission toggle carefully.",
+        "Audit the pages and buttons.",
+    )
+    assert res_trunc.ok is False
+    assert "truncation" in res_trunc.notes
+
+    # MUST REJECT: novel hallucinated content insertion
+    res_drift = verify_cleaned_transcript(
+        "Let's ship the dashboard page tomorrow morning after testing.",
+        "Let's ship the dashboard page tomorrow morning after testing and deploy Kubernetes Prometheus Grafana alerting pipelines.",
+    )
+    assert res_drift.ok is False
+
+
+def test_unified_pipeline_runs_full_context_and_falls_back_on_verifier_reject() -> None:
+    from ptater.lookback import ContextCleanupPipeline
+    from ptater.targeting import DictationContext
+    from ptater.vram_guard import select_cleanup_tier
+
+    spacy_cleaner = PurposeBuiltCleaner()
+    spacy_cleaner.load()
+    seen_contexts: list[object] = []
+
+    class _MockEngine:
+        repo_id = "Qwen/Qwen3-8B-GGUF"
+        filename = "Qwen3-8B-Q4_K_M.gguf"
+        is_loaded = True
+        last_used_ts = 5.0
+
+        def load(self, on_status=None):
+            del on_status
+            return True
+
+        def unload(self):
+            self.is_loaded = False
+
+        def clean(self, annotated_text, context=None, vocabulary=None, timeout_s=25.0):
+            del vocabulary, timeout_s
+            seen_contexts.append(context)
+            if "censor_me" in annotated_text:
+                return "This stuff is freaking broken right now."
+            return "Testing Antigravity cleanup cleanly."
+
+    tier = select_cleanup_tier(12288.0, "cuda", "nvidia", "RTX 4070")
+    pipe = ContextCleanupPipeline(spacy_cleaner, engine=_MockEngine(), tier=tier)
+    assert pipe.is_hardware_eligible() is True
+    assert pipe.tier_info.tier == "mid"
+
+    ctx = DictationContext(app_name="Antigravity", window_title="P-Tater")
+    ok_res = pipe.clean_final("testing anti-gravity cleanup cleanly", use_gpu=True, context=ctx)
+    assert ok_res.guardrail_intervened is False
+    assert ok_res.text == "Testing Antigravity cleanup cleanly."
+    assert seen_contexts[-1] == ctx
+
+    rej_res = pipe.clean_final("censor_me this shit is fucking broken right now", use_gpu=True, context=ctx)
+    assert rej_res.guardrail_intervened is True
+    assert "profanity_censored" in rej_res.guardrail_notes
+    assert "fucking broken" in rej_res.text
