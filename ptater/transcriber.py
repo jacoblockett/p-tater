@@ -996,10 +996,14 @@ class StreamingSession:
     SEAL_AFTER_SILENCE_S = 10.0
     MAX_ACTIVE_CHUNK_S = 24.0
     CHUNK_OVERLAP_S = 3.5
-    HIDDEN_BG_CHUNK_S = 18.0
-    HIDDEN_BG_OVERLAP_S = 3.5
-    HIDDEN_PAUSE_COMMIT_MIN_S = 10.0
-    HIDDEN_PAUSE_SILENCE_S = 1.1
+    # WHY: Keep hidden background ASR chunks wide enough to avoid multiplying overlap
+    # stitch seams where individual words or spelled letters can drop or duplicate.
+    # Parakeet CUDA transcribes 35s in ~150ms, so 10s-18s chunks saved negligible
+    # latency while tripling seam risk compared to v1.3.1's 45s/4.5s cadence.
+    HIDDEN_BG_CHUNK_S = 35.0
+    HIDDEN_BG_OVERLAP_S = 4.5
+    HIDDEN_PAUSE_COMMIT_MIN_S = 24.0
+    HIDDEN_PAUSE_SILENCE_S = 1.4
     PAUSE_IDLE_AFTER_S = 1.2
     PARTIAL_INTERVAL_S = 0.55
 
@@ -1313,6 +1317,9 @@ class StreamingSession:
         tail_samples = max(0, total_samples - active_start)
 
         if hasattr(self._engine, "transcribe_full_audio") and duration_s >= 0.12:
+            # WHY: Recordings that finish before any hidden chunk commits (typically <35s)
+            # or accumulate a >65s uncommitted tail run a single clean full-audio pass with
+            # zero stitch seams. Longer recordings reuse committed chunks so Stop stays fast.
             if not committed_snapshot or tail_samples > int(SAMPLE_RATE * 65.0):
                 used_full_audio = True
                 t_tail = time.monotonic()
