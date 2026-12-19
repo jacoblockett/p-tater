@@ -699,7 +699,7 @@ class ParakeetEngine:
             return self.transcribe_segment(mono, time_offset_s=0.0)
 
         window_samples = int(SAMPLE_RATE * 45.0)
-        overlap_samples = int(SAMPLE_RATE * 3.0)
+        overlap_samples = int(SAMPLE_RATE * 4.5)
         stride_samples = window_samples - overlap_samples
 
         stitched: list[WordSpan] = []
@@ -954,9 +954,10 @@ class StreamingSession:
     """Chunks an open recording stream with overlap stitching so recordings have no duration limit."""
 
     SILENCE_RMS_THRESHOLD = 0.003
-    SEAL_AFTER_SILENCE_S = 2.5
-    MAX_ACTIVE_CHUNK_S = 22.0
-    CHUNK_OVERLAP_S = 2.5
+    SEAL_AFTER_SILENCE_S = 10.0
+    MAX_ACTIVE_CHUNK_S = 24.0
+    CHUNK_OVERLAP_S = 3.5
+    PAUSE_IDLE_AFTER_S = 1.2
     PARTIAL_INTERVAL_S = 0.55
 
     def __init__(
@@ -982,6 +983,8 @@ class StreamingSession:
         self._speech_detected_in_active = False
         self._active_has_words = False
         self._last_speech_ts = 0.0
+        self._last_speech_sample = 0
+        self._final_pause_partial_emitted = False
         self._last_partial_ts = 0.0
 
     def is_live_preview_enabled(self) -> bool:
@@ -1008,6 +1011,8 @@ class StreamingSession:
             self._speech_detected_in_active = False
             self._active_has_words = False
             self._last_speech_ts = now
+            self._last_speech_sample = 0
+            self._final_pause_partial_emitted = False
             self._last_partial_ts = now
         self._thread = threading.Thread(target=self._loop, name="PTaterStreamWorker", daemon=True)
         self._thread.start()
@@ -1049,9 +1054,16 @@ class StreamingSession:
             except Exception:
                 pass
 
-    def _commit_slice(self, end_sample: int, *, overlap_tail: bool = False) -> None:
+    def _commit_slice(
+        self,
+        end_sample: int,
+        *,
+        overlap_tail: bool = False,
+        keep_speech_active: bool = True,
+    ) -> None:
         with self._live_lock:
             start_sample = self._active_start_sample
+            last_speech_sample = self._last_speech_sample
         audio_slice, actual_end = self._recorder.get_audio_slice(start_sample, end_sample)
         offset_s = start_sample / float(SAMPLE_RATE)
         prompt = self._recent_prompt()
@@ -1070,14 +1082,21 @@ class StreamingSession:
                 else:
                     self._committed_words.extend(words)
             if overlap_tail and actual_end > int(SAMPLE_RATE * self.CHUNK_OVERLAP_S):
-                self._active_start_sample = max(
-                    self._active_start_sample, actual_end - int(SAMPLE_RATE * self.CHUNK_OVERLAP_S)
-                )
-                self._speech_detected_in_active = True
+                if last_speech_sample > start_sample:
+                    anchor_end = min(actual_end, max(start_sample, last_speech_sample + int(SAMPLE_RATE * 0.35)))
+                else:
+                    anchor_end = actual_end
+                min_forward = min(actual_end, start_sample + int(SAMPLE_RATE * 2.0))
+                new_start = max(min_forward, anchor_end - int(SAMPLE_RATE * self.CHUNK_OVERLAP_S))
+                self._active_start_sample = min(actual_end, new_start)
+                self._speech_detected_in_active = bool(keep_speech_active)
                 self._last_speech_ts = time.monotonic()
+                if not keep_speech_active:
+                    self._final_pause_partial_emitted = True
             else:
                 self._active_start_sample = actual_end
                 self._speech_detected_in_active = False
+                self._final_pause_partial_emitted = True
             self._active_has_words = False
         self._emit_preview([])
 
@@ -1091,16 +1110,18 @@ class StreamingSession:
             now = time.monotonic()
             rms = self._recorder.get_recent_rms(int(SAMPLE_RATE * 0.16))
             with self._live_lock:
+                total = self._recorder.total_samples
                 if rms >= self.SILENCE_RMS_THRESHOLD:
                     self._speech_detected_in_active = True
                     self._last_speech_ts = now
+                    self._last_speech_sample = total
+                    self._final_pause_partial_emitted = False
 
                 if not getattr(self._engine, "is_loaded", True):
                     # Keep sample 0 intact while cold ASR load warms in background so zero speech is dropped.
                     self._last_partial_ts = 0.0
                     continue
 
-                total = self._recorder.total_samples
                 active_start = self._active_start_sample
                 active_samples = total - active_start
                 active_s = active_samples / float(SAMPLE_RATE)
@@ -1109,6 +1130,8 @@ class StreamingSession:
                 speech_active = self._speech_detected_in_active
                 has_committed = bool(self._committed_words)
                 last_partial_ts = self._last_partial_ts
+                last_speech_sample = self._last_speech_sample
+                pause_partial_done = self._final_pause_partial_emitted
 
             if not live_on:
                 if hasattr(self._engine, "transcribe_full_audio"):
@@ -1116,13 +1139,13 @@ class StreamingSession:
                 if speech_active and active_s >= self.MAX_ACTIVE_CHUNK_S:
                     if self._stop_event.is_set():
                         break
-                    self._commit_slice(total, overlap_tail=True)
+                    self._commit_slice(total, overlap_tail=True, keep_speech_active=True)
                 continue
 
             if not speech_active:
                 # Trim leading dead silence only once live transcription is actively catching up.
                 keep_samples = int(SAMPLE_RATE * 0.4)
-                if active_samples > keep_samples and has_committed:
+                if active_samples > keep_samples and has_committed and last_speech_sample <= active_start:
                     with self._live_lock:
                         self._active_start_sample = max(self._active_start_sample, total - keep_samples)
                 continue
@@ -1130,17 +1153,45 @@ class StreamingSession:
             if active_s >= self.MAX_ACTIVE_CHUNK_S:
                 if self._stop_event.is_set():
                     break
-                self._commit_slice(total, overlap_tail=True)
+                self._commit_slice(total, overlap_tail=True, keep_speech_active=True)
                 with self._live_lock:
                     self._last_partial_ts = time.monotonic()
                 continue
 
-            if silence_s >= self.SEAL_AFTER_SILENCE_S and active_s >= 0.45:
+            if silence_s >= self.SEAL_AFTER_SILENCE_S and active_s >= 6.0:
                 if self._stop_event.is_set():
                     break
-                self._commit_slice(total, overlap_tail=False)
+                has_meaningful_speech = last_speech_sample > (active_start + int(SAMPLE_RATE * 1.5))
+                self._commit_slice(
+                    total,
+                    overlap_tail=has_meaningful_speech,
+                    keep_speech_active=False,
+                )
                 with self._live_lock:
                     self._last_partial_ts = time.monotonic()
+                continue
+
+            if silence_s >= self.PAUSE_IDLE_AFTER_S:
+                if pause_partial_done or active_s < 0.45:
+                    continue
+                with self._live_lock:
+                    self._last_partial_ts = now
+                    self._final_pause_partial_emitted = True
+                    slice_start = self._active_start_sample
+                audio_slice, _ = self._recorder.get_audio_slice(slice_start, total)
+                offset_s = slice_start / float(SAMPLE_RATE)
+                t_inf = time.monotonic()
+                partial_words = self._engine.transcribe_segment(
+                    audio_slice,
+                    time_offset_s=offset_s,
+                    initial_prompt=self._recent_prompt(),
+                    fast_partial=True,
+                )
+                last_partial_infer_s = time.monotonic() - t_inf
+                with self._live_lock:
+                    if partial_words:
+                        self._active_has_words = True
+                self._emit_preview(partial_words)
                 continue
 
             effective_interval = max(self.PARTIAL_INTERVAL_S, last_partial_infer_s * 2.0)
