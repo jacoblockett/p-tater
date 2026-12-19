@@ -1405,3 +1405,131 @@ def test_retry_instruction_stays_in_system_prompt_and_leak_is_blocked() -> None:
     )
     assert leaked_punct.ok is False
     assert "prompt_leak" in leaked_punct.notes
+
+
+def test_domain_brief_glossary_gate_and_prompt_formatting() -> None:
+    import json
+    from unittest.mock import patch
+
+    from ptater.lookback import (
+        FullContextCleanerEngine,
+        format_cleanup_user_message,
+        validate_and_apply_reconcile_patches,
+    )
+
+    msg = format_cleanup_user_message(
+        "Check the lucid icon and violin project.",
+        vocabulary=["Votlin (user's software project)"],
+        domain_topic="Web chat UI review",
+        domain_terms=["Lucide", "tooltip", "action icons"],
+    )
+    assert "[Inferred Domain Context" in msg
+    assert "Web chat UI review" in msg
+    assert "Lucide, tooltip, action icons" in msg
+    assert "Learned glossary (only map a phonetic mishear when BOTH the sound and sentence context match the hint):" in msg
+    assert "Votlin (user's software project)" in msg
+
+    eng = FullContextCleanerEngine(ctx_size=8192)
+    eng._server.port = 1
+    http_calls = {"count": 0}
+    resp_body = {"value": b"{}"}
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return resp_body["value"]
+
+    class _FakeConn:
+        def __init__(self, *_a, **_kw) -> None:
+            http_calls["count"] += 1
+
+        def request(self, *_a, **_kw) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    sample = " ".join(["review"] * 30)
+    with patch.object(type(eng._server), "is_loaded", new=True), patch("http.client.HTTPConnection", _FakeConn):
+        resp_body["value"] = json.dumps(
+            {"content": json.dumps({"topic": "React chat UI", "terms": ["Lucide", "tooltip", "lucide"]})}
+        ).encode("utf-8")
+        topic, terms = eng.infer_domain_brief(sample)
+        assert topic == "React chat UI"
+        assert terms == ["Lucide", "tooltip"]
+
+        resp_body["value"] = b"not json"
+        assert eng.infer_domain_brief(sample) == ("", [])
+
+        calls_before = http_calls["count"]
+        assert eng.extract_glossary_candidates("Just a quick casual update today.", "Just a quick casual update today.") == []
+        assert http_calls["count"] == calls_before
+
+        resp_body["value"] = json.dumps(
+            {"content": json.dumps({"entries": [{"term": "Votlin", "hint": "user's software project"}]})}
+        ).encode("utf-8")
+        extracted = eng.extract_glossary_candidates(
+            "My project is called Votlin and it is spelled V O T L I N.",
+            "My project is called Votlin.",
+        )
+        assert http_calls["count"] == calls_before + 1
+        assert extracted == [("Votlin", "user's software project")]
+
+    patched, applied, rejected = validate_and_apply_reconcile_patches(
+        "The lucid icon and action lines feel fast in the violin repo.",
+        [
+            {"find": "lucid", "replace": "Lucide"},
+            {"find": "action lines", "replace": "action icons"},
+            {"find": "fast", "replace": "Lucide"},
+            {"find": "violin", "replace": "Votlin"},
+        ],
+        vocabulary=["Votlin (user's software project)"],
+        domain_terms=["Lucide", "action icons"],
+    )
+    assert "Lucide" in patched
+    assert "action icons" in patched
+    assert "Votlin" in patched
+    assert "feel fast in" in patched
+    assert ("lucid", "Lucide") in applied
+    assert ("action lines", "action icons") in applied
+    assert ("violin", "Votlin") in applied
+    assert any(r[0] == "fast" and r[1] == "Lucide" for r in rejected)
+
+    from ptater.targeting import DictationContext
+
+    patched_guard, applied_guard, rejected_guard = validate_and_apply_reconcile_patches(
+        "Say public reply, then insert documentation article. Or insert feedback post.",
+        [
+            {"find": "insert documentation article.", "replace": "insert documentation."},
+            {"find": "insert feedback post.", "replace": "insert feedback."},
+            {"find": "public reply,", "replace": "public message,"},
+        ],
+        context=DictationContext(app_name="Antigravity", window_title="Message input in Antigravity"),
+    )
+    assert applied_guard == []
+    assert patched_guard == "Say public reply, then insert documentation article. Or insert feedback post."
+    assert any(r[0] == "insert documentation article." and r[2] == "pure_insertion_or_deletion" for r in rejected_guard)
+    assert any(r[0] == "insert feedback post." and r[2] == "pure_insertion_or_deletion" for r in rejected_guard)
+    assert any(r[0] == "public reply," and "blocked_non_phonetic" in r[2] for r in rejected_guard)
+
+    spaced_out, spaced_app, _ = validate_and_apply_reconcile_patches(
+        "Check lucid. Because icons matter.",
+        [{"find": "lucid. ", "replace": "Lucide."}],
+        domain_terms=["Lucide"],
+    )
+    assert spaced_out == "Check Lucide. Because icons matter."
+    assert ("lucid. ", "Lucide.") in spaced_app
+
+    long_find = "a few more pixels to the left and a lot more pixels right here"
+    filler = " ".join(["context"] * 80)
+    long_out, long_app, long_rej = validate_and_apply_reconcile_patches(
+        f"{filler} Adjust {long_find}.",
+        [{"find": long_find, "replace": "more pixels left and right"}],
+    )
+    assert long_app == []
+    assert long_find in long_out
+    assert any(r[0] == long_find and r[2] == "span_too_long" for r in long_rej)
