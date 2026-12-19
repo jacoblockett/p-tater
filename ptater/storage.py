@@ -105,6 +105,39 @@ class HistoryStore:
             ).fetchall()
         return [TranscriptEntry(**dict(row)) for row in rows]
 
+    def count_entries(self) -> int:
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT COUNT(*) FROM transcripts").fetchone()
+        return int(row[0]) if row else 0
+
+    def search_entries(self, query: str = "", limit: int = 500) -> list[TranscriptEntry]:
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            return self.list_recent(limit=limit)
+        escaped = (
+            cleaned_query
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, duration_s, target_app, target_label,
+                       mode, raw_text, cleaned_text, guardrail_notes
+                FROM transcripts
+                WHERE cleaned_text LIKE ? ESCAPE '\\'
+                   OR raw_text LIKE ? ESCAPE '\\'
+                   OR target_app LIKE ? ESCAPE '\\'
+                   OR target_label LIKE ? ESCAPE '\\'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (pattern, pattern, pattern, pattern, int(limit)),
+            ).fetchall()
+        return [TranscriptEntry(**dict(row)) for row in rows]
+
     def delete_entry(self, entry_id: int) -> None:
         with closing(self._connect()) as conn, conn:
             conn.execute("DELETE FROM transcripts WHERE id = ?", (int(entry_id),))
