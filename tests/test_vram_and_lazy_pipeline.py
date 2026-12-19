@@ -1533,3 +1533,87 @@ def test_domain_brief_glossary_gate_and_prompt_formatting() -> None:
     assert long_app == []
     assert long_find in long_out
     assert any(r[0] == long_find and r[2] == "span_too_long" for r in long_rej)
+
+
+def test_verifier_blocks_ungrounded_acronyms_and_silent_clause_drops() -> None:
+    from ptater.lookback import verify_cleaned_transcript
+    from ptater.phonetic import PhoneticCandidate
+
+    # "the spell kit" -> "the SDK" must be rejected as ungrounded_term.
+    bad_sdk = verify_cleaned_transcript(
+        "I am not very familiar with the spell kit yet in this project.",
+        "I am not very familiar with the SDK yet in this project.",
+    )
+    assert bad_sdk.ok is False
+    assert any(n == "ungrounded_term:SDK" for n in bad_sdk.notes)
+
+    # "spell kits" -> "SQL kits" must be rejected as ungrounded_term.
+    bad_sql = verify_cleaned_transcript(
+        "I do not know if we are using spell kits here for the pages.",
+        "I do not know if we are using SQL kits here for the pages.",
+    )
+    assert bad_sql.ok is False
+    assert any(n == "ungrounded_term:SQL" for n in bad_sql.notes)
+
+    # Invented "Node.js" inserted 24 words before plain "node" must be blocked by tighter local_win.
+    spacer = " ".join(["just", "checking", "the", "initial", "setup", "for", "this", "app", "before", "we", "move", "forward", "with", "testing", "everything", "locally", "and", "checking", "results", "here", "for", "the", "first", "time"])
+    bad_node = verify_cleaned_transcript(
+        f"Can you tell me why we wouldn't be using {spacer} into a node layer?",
+        f"Can you tell me why we wouldn't be using Node.js? {spacer} into a Node layer.",
+    )
+    assert bad_node.ok is False
+    assert any(n.startswith("ungrounded_term:Node") for n in bad_node.notes)
+
+    # Phonetically + candidate-grounded "the spell kit" -> "SvelteKit" must pass.
+    ok_svelte = verify_cleaned_transcript(
+        "I am not very familiar with the spell kit yet in this project.",
+        "I am not very familiar with SvelteKit yet in this project.",
+        phonetic_candidates=[PhoneticCandidate("spell kit", "SvelteKit", "web framework", 0.91, "lexicon")],
+    )
+    assert ok_svelte.ok is True
+    assert "SvelteKit" in ok_svelte.text
+
+    # Silent non-retraction deletion of a >=12-word clause with >=7 distinct content words must be rejected.
+    raw_drop = (
+        "We need to build the real database schema now. "
+        "Please make sure separate backend migration scripts run cleanly before deploying staging clusters tomorrow morning. "
+        "Either way let us start visualizing real data inside the admin dashboard."
+    )
+    clean_drop = (
+        "We need to build the real database schema now. "
+        "Either way, let us start visualizing real data inside the admin dashboard."
+    )
+    bad_drop = verify_cleaned_transcript(raw_drop, clean_drop)
+    assert bad_drop.ok is False
+    assert "dropped_clause" in bad_drop.notes
+
+    # Reconcile must block glue-only insertions (e.g. "a" / "and").
+    from ptater.lookback import validate_and_apply_reconcile_patches
+
+    glue_out, glue_app, glue_rej = validate_and_apply_reconcile_patches(
+        "It should be first-class citizen, not a second-class one.",
+        [{"find": "first-class citizen, not a second-class one.", "replace": "a first-class citizen, and not a second-class one."}],
+    )
+    assert glue_app == []
+    assert glue_out == "It should be first-class citizen, not a second-class one."
+    assert len(glue_rej) == 1
+
+    # Spaced single-character codes assembled into uppercase IDs must pass ungrounded_term.
+    ok_codes = verify_cleaned_transcript(
+        "My order ID is B L Y X 4 9 and the team code is X Y Z.",
+        "My order ID is BLYX49, and the team code is XYZ.",
+    )
+    assert ok_codes.ok is True
+
+    # Explicit retraction deletion must STILL pass.
+    raw_retract = (
+        "On the calendar drawer we need a wide scroll bar and maybe swap the footer badge color. "
+        "Actually scratch that, forget I said anything about the footer badge color. "
+        "Anyway the margin needs a few more pixels."
+    )
+    clean_retract = (
+        "On the calendar drawer, we need a wide scroll bar. "
+        "Anyway, the margin needs a few more pixels."
+    )
+    ok_retract = verify_cleaned_transcript(raw_retract, clean_retract)
+    assert ok_retract.ok is True
