@@ -750,6 +750,12 @@ def verify_cleaned_transcript(
     if "—" in out and "em dash" not in raw_low and "em-dash" not in raw_low and "—" not in raw_clean:
         out = _EM_DASH_RE.sub(", ", out)
 
+    # WHY: Normalize curly/smart quotes emitted by the LLM when raw input uses straight
+    # ASCII quotes so adjacent rolling blocks never mix apostrophe or quote styles.
+    for smart_q, ascii_q in (("\u2019", "'"), ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"')):
+        if smart_q in out and smart_q not in raw_clean:
+            out = out.replace(smart_q, ascii_q)
+
     is_terminal_ctx = bool(context is not None and getattr(context, "is_terminal", False))
     if out and out[-1].isalnum() and not is_terminal_ctx:
         out = out + "."
@@ -797,6 +803,51 @@ def verify_cleaned_transcript(
     ]
     merged_domain = list(domain_terms or ()) + extra_cand_terms
     ctx_terms = _collect_context_terms(context, vocabulary, merged_domain)
+    phonetic_cand_spans: list[tuple[set[str], set[str]]] = []
+    for cand in phonetic_candidates or ():
+        c_term = str(getattr(cand, "term", "") or "").strip()
+        c_span = str(getattr(cand, "span", "") or "").strip()
+        if not c_term or not c_span:
+            continue
+        t_keys = {
+            k
+            for k in (
+                [_NON_ALNUM_RE.sub("", tok) for tok in _ALNUM_SEQ_RE.findall(c_term.lower())]
+                + [_NON_ALNUM_RE.sub("", c_term.lower())]
+            )
+            if len(k) >= 2
+        }
+        s_keys = {
+            _NON_ALNUM_RE.sub("", tok)
+            for tok in _ALNUM_SEQ_RE.findall(c_span.lower())
+            if len(_NON_ALNUM_RE.sub("", tok)) >= 2
+        }
+        if t_keys and s_keys:
+            phonetic_cand_spans.append((t_keys, s_keys))
+
+    def _is_grounded_ctx_term(
+        ct_compact: str,
+        r_slice_vals: list[str],
+        r_join_val: str,
+        local_win_vals: set[str],
+    ) -> bool:
+        # WHY: Active window/app title and glossary terms must NEVER unconditionally
+        # authorize replacing unrelated spoken words (e.g. "activate this project" ->
+        # "activate the Antigravity application" in ID 116). Require phonetic similarity
+        # to the replaced raw span or a matched phonetic candidate span in local context.
+        if ct_compact not in ctx_terms:
+            return False
+        if r_join_val and phonetic_similarity(r_join_val, ct_compact) >= 0.48:
+            return True
+        if any(phonetic_similarity(rt, ct_compact) >= 0.48 for rt in r_slice_vals):
+            return True
+        local_compact = {_NON_ALNUM_RE.sub("", t) for t in local_win_vals if _NON_ALNUM_RE.sub("", t)}
+        r_compact = {_NON_ALNUM_RE.sub("", t) for t in r_slice_vals if _NON_ALNUM_RE.sub("", t)}
+        for t_keys, s_keys in phonetic_cand_spans:
+            if ct_compact in t_keys and (s_keys & r_compact or s_keys & local_compact):
+                return True
+        return False
+
     raw_norm_set = set(raw_norm)
     raw_compact_set = {_NON_ALNUM_RE.sub("", t) for t in raw_norm if _NON_ALNUM_RE.sub("", t)}
     run_chars: list[str] = []
@@ -824,8 +875,13 @@ def verify_cleaned_transcript(
             continue
 
         if tag == "delete":
+            # WHY: Previously required >=12 deleted tokens, >=7 unique content words, and
+            # ±40/±35 forgiveness windows, letting entire sentences vanish (e.g. ID 116's
+            # "I tried to spell the word that failed that starts with an s."). Checking
+            # spans >=9 tokens with >=5 content words, >=4 truly lost, and ±18/±20 windows
+            # catches dropped clauses while avoiding false rejects on short false starts.
             d_slice = raw_norm[i1:i2]
-            if len(d_slice) >= 12:
+            if len(d_slice) >= 9:
                 content_del = list(
                     dict.fromkeys(
                         t
@@ -836,15 +892,15 @@ def verify_cleaned_transcript(
                         and len(t) >= 2
                     )
                 )
-                if len(content_del) >= 7:
-                    ctx_window = " ".join(raw_norm[i1 : min(len(raw_norm), i2 + 8)])
+                if len(content_del) >= 5:
+                    ctx_window = " ".join(raw_norm[max(0, i1 - 4) : min(len(raw_norm), i2 + 8)])
                     if not _RETRACTION_CUE_RE.search(ctx_window) and not _INLINE_RETRACT_RE.search(ctx_window):
-                        nearby_raw = set(raw_norm[max(0, i1 - 40) : i1]) | set(
-                            raw_norm[i2 : min(len(raw_norm), i2 + 40)]
+                        nearby_raw = set(raw_norm[max(0, i1 - 18) : i1]) | set(
+                            raw_norm[i2 : min(len(raw_norm), i2 + 18)]
                         )
-                        near_clean = set(clean_norm[max(0, j1 - 35) : min(len(clean_norm), j2 + 35)])
+                        near_clean = set(clean_norm[max(0, j1 - 20) : min(len(clean_norm), j2 + 20)])
                         truly_lost = [t for t in content_del if t not in near_clean and t not in nearby_raw]
-                        if len(truly_lost) >= 6:
+                        if len(truly_lost) >= 4:
                             return VerificationResult(
                                 ok=False,
                                 text=raw_clean,
@@ -863,7 +919,9 @@ def verify_cleaned_transcript(
             ct_compact = _NON_ALNUM_RE.sub("", ct)
             if not ct_compact or ct in raw_norm_set or ct_compact in raw_compact_set:
                 continue
-            if ct in ctx_terms or ct_compact in ctx_terms or ct in local_win:
+            if ct in local_win:
+                continue
+            if _is_grounded_ctx_term(ct_compact, r_slice, r_join, local_win):
                 continue
             surf_hits = surface_by_norm.get(ct) or []
             suspect_surf = next(
@@ -891,7 +949,7 @@ def verify_cleaned_transcript(
                 t
                 for t in c_slice
                 if t not in _GLUE_WORDS
-                and t not in ctx_terms
+                and not _is_grounded_ctx_term(_NON_ALNUM_RE.sub("", t), r_slice, r_join, local_win)
                 and t not in local_win
                 and not _NUM_ONLY_RE.fullmatch(t)
             ]
@@ -908,7 +966,12 @@ def verify_cleaned_transcript(
         if len(r_slice) <= 2 and len(c_slice) <= 2 and all(t in _GLUE_WORDS for t in c_slice):
             continue
         for ct in c_slice:
-            if ct in _GLUE_WORDS or ct in ctx_terms or ct in local_win:
+            ct_compact = _NON_ALNUM_RE.sub("", ct)
+            if (
+                ct in _GLUE_WORDS
+                or _is_grounded_ctx_term(ct_compact, r_slice, r_join, local_win)
+                or ct in local_win
+            ):
                 continue
             if _NUM_ONLY_RE.fullmatch(ct) and any(_NUM_ONLY_RE.fullmatch(rt) for rt in r_slice):
                 continue
