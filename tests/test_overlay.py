@@ -729,41 +729,93 @@ def test_stream_transparent_snapshots_have_zero_background_fill():
         ov.close()
 
 
-def test_orb_processing_peak_is_tight_and_unclipped():
+def test_orb_processing_spinner_grows_shrinks_and_breathes_cleanly():
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
-    from ptater.ui.overlay import _OrbWindow
+    from ptater.ui.overlay import _OrbWindow, compute_processing_spinner_state
+
+    # Verify spinner kinematics: dot -> meets tail -> dot, C1 continuous, 2s darken / 2s lighten
+    tail0, span0, dim0 = compute_processing_spinner_state(0.0)
+    assert abs(span0 - 10.0) < 1e-6
+    assert abs(dim0 - 0.0) < 1e-6
+
+    _tail_mid, span_mid, _dim_mid = compute_processing_spinner_state(0.725)
+    assert abs(span_mid - 290.0) < 1e-3
+
+    tail_before, span_before, _ = compute_processing_spinner_state(1.449)
+    tail_after, span_after, _ = compute_processing_spinner_state(1.451)
+    tail_diff = min(abs(tail_after - tail_before), 360.0 - abs(tail_after - tail_before))
+    assert tail_diff < 5.0
+    assert abs(span_after - span_before) < 2.0
+    assert abs(span_after - 10.0) < 2.0
+
+    _, _, dim_peak = compute_processing_spinner_state(2.0)
+    _, _, dim_reset = compute_processing_spinner_state(4.0)
+    assert abs(dim_peak - 1.0) < 1e-6
+    assert abs(dim_reset - 0.0) < 1e-6
 
     app = _qt_app()
     orb = _OrbWindow(icon_path=Path(__file__).resolve().parent.parent / "assets" / "potato.png")
     try:
-        orb._processing = True
-        orb._spin_angle = 0.0
-        orb._proc_angle = 0.0  # pointing right (+x)
-        buf = QImage(orb.width(), orb.height(), QImage.Format.Format_ARGB32_Premultiplied)
-        buf.fill(Qt.GlobalColor.transparent)
-        orb.render(buf)
-        app.processEvents()
-
         cx, cy = int(orb.ORB_CX), int(orb.ORB_CY)
-        # Right edge (+x) extends out to ~24-25px (peak crest), while perpendicular (+y/-y) stay crisp ~20-21px
-        def max_opaque_radius(dx: int, dy: int) -> int:
+        r = int(round(orb.ORB_RADIUS))
+
+        def render_at(elapsed_s: float) -> QImage:
+            orb._processing = True
+            orb._proc_elapsed_s = elapsed_s
+            img = QImage(orb.width(), orb.height(), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+            orb.render(img)
+            return img
+
+        def max_opaque_radius(img: QImage, dx: int, dy: int) -> int:
             farthest = 0
             for d in range(1, 34):
                 x, y = cx + dx * d, cy + dy * d
-                if 0 <= x < buf.width() and 0 <= y < buf.height():
-                    if buf.pixelColor(x, y).alpha() >= 180:
+                if 0 <= x < img.width() and 0 <= y < img.height():
+                    if img.pixelColor(x, y).alpha() >= 180:
                         farthest = d
             return farthest
 
-        r_peak = max_opaque_radius(1, 0)
-        r_top = max_opaque_radius(0, -1)
-        r_bot = max_opaque_radius(0, 1)
-        r_opp = max_opaque_radius(-1, 0)
+        def center_mean_luma(img: QImage) -> float:
+            total = 0.0
+            count = 0
+            for y in range(cy - 8, cy + 9):
+                for x in range(cx - 8, cx + 9):
+                    c = img.pixelColor(x, y)
+                    total += 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()
+                    count += 1
+            return total / max(1, count)
 
-        assert r_peak >= r_opp + 3
-        assert r_top <= r_opp + 1
-        assert r_bot <= r_opp + 1
+        def max_border_red(img: QImage) -> int:
+            best = 0
+            for deg in range(0, 360, 2):
+                rad_a = math.radians(deg)
+                x = int(round(cx + r * math.cos(rad_a)))
+                y = int(round(cy + r * math.sin(rad_a)))
+                c = img.pixelColor(x, y)
+                if c.red() > best:
+                    best = c.red()
+            return best
+
+        import math
+
+        img_bright = render_at(0.0)
+        img_arc = render_at(0.725)
+        img_dark = render_at(2.0)
+
+        # Clean unwarbled circle with no protruding bump
+        for img in (img_bright, img_arc, img_dark):
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                assert max_opaque_radius(img, dx, dy) <= 22
+
+        # Interior breathes darker at t=2.0s than at t=0.0s
+        assert center_mean_luma(img_dark) < center_mean_luma(img_bright) - 8.0
+
+        # Active spinner arc keeps full #D5D5D5 brightness (never dimmed) even at peak interior darken
+        assert max_border_red(img_bright) >= 200
+        assert max_border_red(img_arc) >= 200
+        assert max_border_red(img_dark) >= 200
     finally:
         orb.close()
 

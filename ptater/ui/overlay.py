@@ -421,6 +421,37 @@ class _OverlayHostWindow(QWidget):
             self.show()
 
 
+def compute_processing_spinner_state(elapsed_s: float) -> tuple[float, float, float]:
+    """Compute (tail_deg, span_deg, dim_factor) for the Material-style orb processing spinner.
+
+    The arc orbits clockwise while smoothly expanding from a dot (10 deg) to nearly meeting its
+    tail (290 deg) and shrinking back to a dot every 1.45s. Independently, dim_factor oscillates
+    smoothly from 0.0 -> 1.0 -> 0.0 over 4.0s (2s darken, 2s lighten).
+    """
+    t = max(0.0, float(elapsed_s))
+    cycle_s = 1.45
+    min_span = 10.0
+    max_extra = 280.0
+    base_spin_deg = t * 140.0
+    cycle_idx = int(t // cycle_s)
+    u = (t % cycle_s) / cycle_s
+
+    def _ease(x: float) -> float:
+        return x * x * (3.0 - 2.0 * x)
+
+    if u < 0.5:
+        head_local = min_span + max_extra * _ease(u * 2.0)
+        tail_local = 0.0
+    else:
+        head_local = min_span + max_extra
+        tail_local = max_extra * _ease((u - 0.5) * 2.0)
+
+    tail_deg = (base_spin_deg + (cycle_idx * max_extra) + tail_local) % 360.0
+    span_deg = head_local - tail_local
+    dim_factor = 0.5 - 0.5 * math.cos(math.tau * (t / 4.0))
+    return (tail_deg, span_deg, dim_factor)
+
+
 class _OrbWindow(QWidget):
     """40px circular potato orb whose own border warbles with live voice FFT bands."""
 
@@ -481,6 +512,8 @@ class _OrbWindow(QWidget):
         self._spin_boost = 0.0
         self._processing = False
         self._proc_angle = 0.0
+        self._proc_elapsed_s = 0.0
+        self._proc_last_tick_ts = 0.0
         self._exiting = False
         self._was_idle_flat = False
 
@@ -597,6 +630,8 @@ class _OrbWindow(QWidget):
         self._spin_boost = 0.0
         self._processing = False
         self._proc_angle = 0.0
+        self._proc_elapsed_s = 0.0
+        self._proc_last_tick_ts = 0.0
         self._exiting = False
         self._hovered = False
         self._sat_progress = 0.0
@@ -613,10 +648,12 @@ class _OrbWindow(QWidget):
         self._notify_host()
 
     def start_processing(self) -> None:
-        """Switch the orb into a calm orbiting single-peak processing state."""
+        """Switch the orb into a calm circular orbiting arc spinner with slow interior breathing."""
         self.collapse_satellites(lock_s=0.0)
         self._processing = True
         self._proc_angle = 0.0
+        self._proc_elapsed_s = 0.0
+        self._proc_last_tick_ts = time.monotonic()
         self._target_bands = [0.0] * 32
         self._smooth_bands = [0.0] * 32
         self._target_energy = 0.0
@@ -636,6 +673,8 @@ class _OrbWindow(QWidget):
         self._sat_anim.stop()
         self._tip_anim.stop()
         self._processing = False
+        self._proc_elapsed_s = 0.0
+        self._proc_last_tick_ts = 0.0
         self._exiting = False
         self._hovered = False
         self._sat_progress = 0.0
@@ -655,6 +694,8 @@ class _OrbWindow(QWidget):
         self._sat_anim.stop()
         self._tip_anim.stop()
         self._processing = False
+        self._proc_elapsed_s = 0.0
+        self._proc_last_tick_ts = 0.0
         self._hovered = False
         self._sat_progress = 0.0
         self._retract_lock_until = 0.0
@@ -722,7 +763,11 @@ class _OrbWindow(QWidget):
 
     def _tick_wire(self) -> None:
         if self._processing:
-            self._proc_angle = (self._proc_angle + 0.105) % math.tau
+            now = time.monotonic()
+            dt = max(0.008, min(0.05, now - self._proc_last_tick_ts)) if self._proc_last_tick_ts > 0.0 else 0.016
+            self._proc_last_tick_ts = now
+            self._proc_elapsed_s += dt
+            self._proc_angle = (self._proc_angle + dt * 2.5) % math.tau
             self.update()
             return
         for i in range(32):
@@ -953,33 +998,71 @@ class _OrbWindow(QWidget):
             is_circle=True,
         )
 
+        if self._processing:
+            circle_rect = QRectF(cx - r, cy - r, r * 2.0, r * 2.0)
+            circle_path = QPainterPath()
+            circle_path.addEllipse(circle_rect)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(BG_SURFACE))
+            painter.drawPath(circle_path)
+
+            tail_deg, span_deg, dim_factor = compute_processing_spinner_state(self._proc_elapsed_s)
+            icon_opacity = max(0.0, min(1.0, 1.0 - 0.40 * dim_factor))
+
+            svg_pix = self._get_svg_pixmap(self.devicePixelRatioF() or 1.0)
+            if svg_pix is not None:
+                painter.save()
+                painter.setClipPath(circle_path)
+                painter.setOpacity(icon_opacity)
+                painter.drawPixmap(QRectF(cx - 19.0, cy - 19.0, 38.0, 38.0), svg_pix, QRectF(svg_pix.rect()))
+                painter.restore()
+            elif self._pixmap is not None:
+                ir = self.ICON_RADIUS
+                clip = QPainterPath()
+                clip.addEllipse(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0))
+                painter.save()
+                painter.setClipPath(clip)
+                painter.setOpacity(icon_opacity)
+                painter.drawPixmap(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0).toRect(), self._pixmap)
+                painter.restore()
+
+            # Restore full opacity so the border and spinner arc are never affected by interior darkening.
+            painter.setOpacity(1.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(BORDER_MAIN), 1.0))
+            painter.drawEllipse(circle_rect)
+
+            arc_pen = QPen(QColor(TEXT_PRIMARY), 1.65)
+            arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(arc_pen)
+            qt_start = int(round((90.0 - tail_deg) * 16.0))
+            qt_span = -int(round(span_deg * 16.0))
+            painter.drawArc(circle_rect, qt_start, qt_span)
+
+            self._paint_embedded_tooltip(painter)
+            return
+
         # Build continuous closed voice-frequency wire path folded symmetrically and spinning smoothly
-        pts = 128 if self._processing else 64
+        pts = 64
         b16 = [max(self._smooth_bands[2 * i], self._smooth_bands[2 * i + 1]) for i in range(16)]
         ring16 = b16 + list(reversed(b16)) + b16 + list(reversed(b16))
         ring_pts: list[QPointF] = []
         for k in range(pts):
             theta = (k / float(pts)) * math.tau + self._spin_angle
-            if self._processing:
-                diff = math.atan2(
-                    math.sin(theta - self._proc_angle),
-                    math.cos(theta - self._proc_angle),
-                )
-                disp = 4.2 * math.exp(-0.5 * (diff / 0.13) ** 2)
+            env = (
+                0.22 * ring16[(k - 1) % pts]
+                + 0.56 * ring16[k]
+                + 0.22 * ring16[(k + 1) % pts]
+            )
+            if env <= 0.0:
+                disp = 0.0
             else:
-                env = (
-                    0.22 * ring16[(k - 1) % pts]
-                    + 0.56 * ring16[k]
-                    + 0.22 * ring16[(k + 1) % pts]
+                wave = (
+                    math.sin(self._phase * 2.2 + k * 0.45) * 0.65
+                    + math.cos(self._phase * 3.3 - k * 0.75) * 0.35
                 )
-                if env <= 0.0:
-                    disp = 0.0
-                else:
-                    wave = (
-                        math.sin(self._phase * 2.2 + k * 0.45) * 0.65
-                        + math.cos(self._phase * 3.3 - k * 0.75) * 0.35
-                    )
-                    disp = max(-2.4, min(7.5, env * (2.6 + 4.9 * wave)))
+                disp = max(-2.4, min(7.5, env * (2.6 + 4.9 * wave)))
             rad = r + disp
             ring_pts.append(QPointF(cx + rad * math.cos(theta), cy + rad * math.sin(theta)))
 
@@ -1017,12 +1100,8 @@ class _OrbWindow(QWidget):
             painter.drawPixmap(QRectF(cx - ir, cy - ir, ir * 2.0, ir * 2.0).toRect(), self._pixmap)
             painter.restore()
 
-        if self._processing:
-            border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), 0.35)
-            border_w = 1.25
-        else:
-            border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), self._energy)
-            border_w = 1.0 + 0.55 * self._energy
+        border_col = _lerp_color(QColor(BORDER_MAIN), QColor(TEXT_PRIMARY), self._energy)
+        border_w = 1.0 + 0.55 * self._energy
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(border_col, border_w))
         painter.drawPath(wire_path)
