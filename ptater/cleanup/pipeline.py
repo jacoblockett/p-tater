@@ -61,6 +61,22 @@ from ptater.vram_guard import GpuCleanupTier, detect_gpu_cleanup_tier
 
 _LOG = logging.getLogger("ptater")
 _SEAM_PUNCT_STRIP = ".,;:!?\"'()"
+_ABBREV_ENDS: frozenset[str] = frozenset(
+    {"etc.", "e.g.", "i.e.", "vs.", "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof."}
+)
+# WHY: Words that cannot cleanly end a rolling cleanup block without severing a
+# clause or noun phrase mid-thought (seen in ID 116: "access to. Some..." and
+# "able to. do that...").
+_HANGING_END_WORDS: frozenset[str] = frozenset(
+    {
+        "to", "be", "of", "in", "for", "with", "on", "at", "by", "from", "into",
+        "that", "which", "who", "whom", "whose", "where", "when",
+        "and", "or", "but", "so", "if", "as", "than",
+        "the", "a", "an", "my", "your", "our", "their", "this", "these", "those",
+        "is", "are", "was", "were", "have", "has", "had",
+        "will", "would", "can", "could", "should", "not", "just", "very",
+    }
+)
 
 
 @dataclass
@@ -160,13 +176,35 @@ def _sync_cross_block_terms(
     return out
 
 
+def _has_broken_seam(chunks: list[str]) -> bool:
+    """Detect severed mid-sentence seams across adjacent rolling cleanup blocks."""
+    for i in range(len(chunks) - 1):
+        left = (chunks[i] or "").strip()
+        right = (chunks[i + 1] or "").strip()
+        if not left or not right:
+            continue
+        left_tok = left.split()[-1]
+        left_core = _NON_ALNUM_RE.sub("", left_tok.lower())
+        if left_tok.endswith(".") and left_core in _HANGING_END_WORDS:
+            return True
+        if right[0].islower():
+            return True
+    return False
+
+
 def _reconcile_reason(
     raw_text: str,
     cleaned_chunks: list[str],
     phonetic_candidates: list[Any] | tuple[Any, ...] | None,
     session_terms: list[str] | tuple[str, ...] | None,
 ) -> str:
-    """Decide whether a full-document LLM reconcile pass is warranted."""
+    """Decide whether a full-document LLM reconcile pass is warranted.
+
+    WHY: Skipping global reconcile on clean multi-block transcripts saves ~3.5s on Stop
+    without losing quality. We still run it whenever a real cross-block signal exists:
+    explicit letter-by-letter spelling, a retraction near the start of a later block,
+    or a severed mid-sentence seam detected across adjacent blocks.
+    """
     del phonetic_candidates, session_terms
     if len(cleaned_chunks) < 2:
         return ""
@@ -176,6 +214,8 @@ def _reconcile_reason(
         head = " ".join(ch.split()[:25])
         if _RETRACTION_CUE_RE.search(head):
             return "cross_block_retraction"
+    if _has_broken_seam(cleaned_chunks):
+        return "broken_seam"
     return ""
 
 
@@ -790,6 +830,13 @@ class CleanupPipeline:
             return []
 
 
+def _is_sentence_end_token(text: str) -> bool:
+    stripped = (text or "").strip().rstrip("\"'”’)")
+    if not stripped or not stripped.endswith((".", "?", "!")):
+        return False
+    return stripped.lower() not in _ABBREV_ENDS
+
+
 def _choose_block_end(
     words: list[Any],
     start_idx: int,
@@ -797,7 +844,18 @@ def _choose_block_end(
     min_words: int,
     max_words: int,
 ) -> int | None:
-    """Pick a clean settled block end preferring a natural pause >= 0.55s or sentence boundary."""
+    """Pick a cohesive rolling block end that avoids mid-sentence cuts.
+
+    WHY: Shrinking blocks or cutting on a 0.55s thinking pause severed sentences across
+    seams (e.g., "access to. Some..." and "able to. do that...") and starved the LLM of
+    surrounding context. Priority order:
+      1. Completed sentence ending in ./?//! (non-abbreviation) WITH pause >= 0.45s.
+      2. Completed sentence ending in ./?//! (non-abbreviation) regardless of pause.
+      3. Only when no sentence punctuation exists in window: long pause >= 1.2s NOT
+         ending on a hanging preposition, conjunction, article, or auxiliary.
+      4. Hard safety cap at max_words + 40, nudged back up to 15 words to avoid
+         ending on a hanging word. Otherwise wait for a clean sentence boundary.
+    """
     available = settled_end_idx - start_idx
     if available < min_words:
         return None
@@ -807,29 +865,56 @@ def _choose_block_end(
     for k in range(high, low - 1, -1):
         if k <= 0 or k >= len(words):
             continue
+        prev_txt = str(getattr(words[k - 1], "text", "") or "")
+        if not _is_sentence_end_token(prev_txt):
+            continue
         prev_end = float(getattr(words[k - 1], "end_s", 0.0) or 0.0)
         cur_start = float(getattr(words[k], "start_s", prev_end) or prev_end)
-        if (cur_start - prev_end) >= 0.55:
+        if (cur_start - prev_end) >= 0.45:
             return k
 
     for k in range(high, low - 1, -1):
         if k <= 0 or k > len(words):
             continue
-        prev_txt = str(getattr(words[k - 1], "text", "") or "").rstrip()
-        if prev_txt.endswith((".", "?", "!")):
+        prev_txt = str(getattr(words[k - 1], "text", "") or "")
+        if _is_sentence_end_token(prev_txt):
             return k
 
-    if available >= max_words:
-        return high
+    for k in range(high, low - 1, -1):
+        if k <= 0 or k >= len(words):
+            continue
+        prev_txt = str(getattr(words[k - 1], "text", "") or "").rstrip()
+        prev_core = _NON_ALNUM_RE.sub("", prev_txt.lower())
+        if prev_core in _HANGING_END_WORDS:
+            continue
+        prev_end = float(getattr(words[k - 1], "end_s", 0.0) or 0.0)
+        cur_start = float(getattr(words[k], "start_s", prev_end) or prev_end)
+        if (cur_start - prev_end) >= 1.2:
+            return k
+
+    if available >= max_words + 40:
+        cut = high
+        floor = max(low, cut - 15)
+        for k in range(cut, floor - 1, -1):
+            prev_txt = str(getattr(words[k - 1], "text", "") or "").rstrip()
+            prev_core = _NON_ALNUM_RE.sub("", prev_txt.lower())
+            if prev_core not in _HANGING_END_WORDS:
+                return k
+        return cut
     return None
 
 
 class RollingCleanupSession:
-    """Cleans settled transcript blocks in background behind a 7s trail, with conditional reconcile on stop."""
+    """Cleans settled transcript blocks in background behind an 18s trail, with conditional reconcile on stop."""
 
-    SETTLED_TRAIL_S = 7.0
-    MIN_BLOCK_WORDS = 75
-    MAX_BLOCK_WORDS = 135
+    # WHY: 18s trail absorbs ASR overlap stitching and immediate self-corrections while
+    # keeping the final Stop tail much smaller than v1.3.1's 45s trail.
+    SETTLED_TRAIL_S = 18.0
+    # WHY: Restored near v1.3.1's 200-280 words. 75-135 word blocks fragmented 90s-5m
+    # recordings into 3x-5x more tiny chunks, losing topic thread, dropping clauses, and
+    # multiplying seams. Dictations under ~200 words now stay single-pass with zero seams.
+    MIN_BLOCK_WORDS = 180
+    MAX_BLOCK_WORDS = 260
 
     def __init__(
         self,

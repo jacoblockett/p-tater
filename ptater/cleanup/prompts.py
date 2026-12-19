@@ -125,8 +125,12 @@ _GLOSSARY_LEARN_CUE_RE = re.compile(
     r"(?:\b[A-Z](?:[\s-]+[A-Z]){2,}\b|\b(?:spelled|spelt|spelling|called|named|library|framework|pronounced)\b)",
     re.IGNORECASE,
 )
+# WHY: Exclude bare "spelt" from explicit spelling cues; ASR frequently transcribes
+# "Svelte" as "spelt", which previously false-triggered a ~3.8s global LLM reconcile
+# that overwrote unrelated words. Explicit spelled-out letters and "spelled"/"spelling"/
+# "pronounced" still trigger reconcile when needed.
 _EXPLICIT_SPELLING_RE = re.compile(
-    r"(?:\b[A-Z](?:[\s-]+[A-Z]){2,}\b|\b(?:spelled|spelt|spelling|pronounced)\b)",
+    r"(?:\b[A-Z](?:[\s-]+[A-Z]){2,}\b|\b(?:spelled|spelling|pronounced)\b)",
     re.IGNORECASE,
 )
 _RETRACTION_CUE_RE = re.compile(

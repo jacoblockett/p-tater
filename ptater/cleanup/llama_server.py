@@ -36,6 +36,8 @@ _LLAMA_KEEP_EXES = {"llama-server.exe", "llama-server"}
 
 DEFAULT_LOOKBACK_REPO = "bartowski/Qwen2.5-14B-Instruct-GGUF"
 DEFAULT_LOOKBACK_GGUF = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
+# WHY: Benchmarked on RTX 3090 Ti (none: 79.4 tok/s vs ngram-simple: 79.1, ngram-mod: 75.9,
+# ngram-map-k: 76.3). Speculative decoding added overhead without beating plain greedy decode.
 DEFAULT_SPEC_TYPE = "none"
 
 
@@ -346,6 +348,10 @@ class LlamaServerProcess:
         use_fast_flags: bool = True,
         ctx_size: int | None = None,
     ) -> list[str]:
+        # WHY: These flags (-fa on, -ctk/-ctv q8_0, -np 1) are zero-quality-risk speed
+        # wins: single-slot preserves prompt KV cache across sequential blocks, and
+        # Flash Attention + Q8 KV cache speed up inference and reduce VRAM footprint
+        # without altering block boundaries or transcript fidelity.
         eff_ctx = self.ctx_size if ctx_size is None else int(ctx_size)
         cmd = [
             str(exe),
