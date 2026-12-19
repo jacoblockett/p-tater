@@ -14,6 +14,8 @@ from ptater.asr_worker import SubprocessASREngine, SubprocessParakeetEngine
 from ptater.cleanup.llama_server import LlamaServerProcess
 from ptater.cleanup.pipeline import (
     CleanupPipeline,
+    RollingCleanupSession,
+    _choose_block_end,
     _join_cleaned_blocks,
     _reconcile_reason,
     _sync_cross_block_terms,
@@ -22,6 +24,7 @@ from ptater.cleanup.verifier import _is_tech_style_term, verify_cleaned_transcri
 from ptater.cleaner import PurposeBuiltCleaner
 from ptater.metrics import DictationMetrics, MetricsStore, format_metrics_log_line
 from ptater.phonetic import PhoneticCandidate
+from ptater.targeting import DictationContext
 from ptater.transcriber import StreamingSession, WhisperEngine, WordSpan
 
 
@@ -260,3 +263,102 @@ def test_verifier_allows_retracted_profanity_but_blocks_censorship() -> None:
     )
     assert censored.ok is False
     assert "profanity_censored" in censored.notes
+
+
+def test_choose_block_end_prefers_sentence_over_thinking_pause_and_avoids_hanging_words() -> None:
+    # Build 260 words with a sentence boundary at index 195 and a 0.65s mid-sentence pause at index 230 after "to".
+    words: list[WordSpan] = []
+    t = 0.0
+    for i in range(260):
+        if i == 194:
+            tok = "cleanly."
+        elif i == 229:
+            tok = "to"
+        else:
+            tok = f"w{i}"
+        words.append(WordSpan(tok, t, t + 0.25))
+        t += 0.9 if i == 229 else 0.3
+    assert _choose_block_end(words, 0, len(words), 180, 260) == 195
+
+    # Without sentence punctuation or long >=1.2s pause, wait before safety cap instead of cutting mid-sentence.
+    no_punct_words: list[WordSpan] = []
+    t = 0.0
+    for i in range(260):
+        tok = "to" if i == 229 else f"w{i}"
+        no_punct_words.append(WordSpan(tok, t, t + 0.25))
+        t += 0.9 if i == 229 else 0.3
+    assert _choose_block_end(no_punct_words, 0, len(no_punct_words), 180, 260) is None
+
+    # Past safety cap (max_words + 40 = 300), nudge back off a hanging word.
+    cap_words: list[WordSpan] = []
+    t = 0.0
+    for i in range(300):
+        tok = "to" if i == 259 else f"w{i}"
+        cap_words.append(WordSpan(tok, t, t + 0.25))
+        t += 0.3
+    assert _choose_block_end(cap_words, 0, len(cap_words), 180, 260) == 259
+
+
+def test_reconcile_reason_ignores_bare_spelt_and_catches_broken_seam() -> None:
+    assert _reconcile_reason(
+        "I tried to say spelt and spelt kit in the sentence.",
+        ["I tried to say spelt and spelt kit.", "That is the whole idea."],
+        [],
+        [],
+    ) == ""
+    assert _reconcile_reason(
+        "normal text here",
+        ["We need to be able to.", "Do that in a clean way."],
+        [],
+        [],
+    ) == "broken_seam"
+    assert _reconcile_reason(
+        "normal text here",
+        ["We need to fix this.", "right now before shipping."],
+        [],
+        [],
+    ) == "broken_seam"
+
+
+def test_verifier_catches_id116_dropped_sentence_and_ungrounded_context_overwrite() -> None:
+    raw = (
+        "When I look at the transcript, it looks like even just me trying to spell out a word "
+        "just completely denied its existence. I don't know if that's going to end up in the "
+        "final cleanup, but it disappeared in the live transcription anyway. Um, I tried to spell "
+        "the word that failed that starts with an s. Anyway, the point is I don't want that word "
+        "to switch to the technical term."
+    )
+    dropped = (
+        "When I look at the transcript, it looks like even just me trying to spell out a word "
+        "completely denied its existence. I don't know if that's going to end up in the final "
+        "cleanup, but it disappeared in the live transcription anyway. Anyway, the point is I "
+        "don't want that word to switch to the technical term."
+    )
+    res_drop = verify_cleaned_transcript(raw, dropped)
+    assert res_drop.ok is False
+    assert "dropped_clause" in res_drop.notes
+
+    ctx = DictationContext(app_name="Antigravity", window_title="p-tater - Antigravity")
+    bad_ctx = verify_cleaned_transcript(
+        "I hit control twice to activate this project and check the window title.",
+        "I hit control twice to activate the Antigravity application and check the window title.",
+        context=ctx,
+    )
+    assert bad_ctx.ok is False
+    assert "ungrounded_term:Antigravity" in bad_ctx.notes
+
+    good_ctx = verify_cleaned_transcript(
+        "I am working with the anti-gravity application right now.",
+        "I am working with the Antigravity application right now.",
+        context=ctx,
+    )
+    assert good_ctx.ok is True
+
+    # Curly apostrophes normalized to straight ASCII quotes when raw input is straight ASCII.
+    norm_q = verify_cleaned_transcript(
+        "I don't think it's going to break the build today.",
+        "I don\u2019t think it\u2019s going to break the build today.",
+    )
+    assert norm_q.ok is True
+    assert "\u2019" not in norm_q.text
+    assert "don't" in norm_q.text and "it's" in norm_q.text

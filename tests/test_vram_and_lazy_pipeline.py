@@ -871,7 +871,7 @@ def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     assert "rolling:" not in res_short.guardrail_notes
     assert len(stub_eng.reconcile_calls) == 0
 
-    # 2. 7s trail protection: even 100 words ending within last 7s won't trigger background clean
+    # 2. 18s trail protection: even 100 words ending within last 18s won't trigger background clean
     trail_words = [WordSpan(f"t{i}", i * 0.06, i * 0.06 + 0.05) for i in range(100)]
     trail_sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
     trail_sess.on_committed_words(trail_words)
