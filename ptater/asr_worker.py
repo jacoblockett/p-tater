@@ -11,6 +11,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -18,11 +19,38 @@ from typing import Any, Callable
 import numpy as np
 
 from ptater.audio import SAMPLE_RATE
+from ptater.config import get_app_data_dir
 from ptater.cuda_env import configure_cuda_dlls
 
 _LOG = logging.getLogger("ptater")
 _HEADER_STRUCT = struct.Struct(">II")
 _TOKEN_ENV = "PTATER_ASR_TOKEN"
+
+
+def _configure_worker_logging() -> None:
+    """Attach rotating file handler inside the ASR subprocess so warnings reach ptater.log."""
+    if _LOG.handlers:
+        return
+    try:
+        from logging.handlers import RotatingFileHandler
+
+        log_path = get_app_data_dir() / "ptater.log"
+        handler = RotatingFileHandler(log_path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [asr] %(message)s"))
+        _LOG.addHandler(handler)
+        _LOG.setLevel(logging.INFO)
+    except Exception:
+        pass
+
+
+def _read_stderr_tail(path: Path | None, max_chars: int = 400) -> str:
+    if path is None or not path.is_file():
+        return ""
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace").strip()
+        return data[-max_chars:] if len(data) > max_chars else data
+    except OSError:
+        return ""
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -86,6 +114,7 @@ def _decode_words(raw_words: Any) -> list:
 
 def run_asr_worker(port: int, engine_kind: str, model_name: str) -> int:
     """Entry point for the dedicated ASR subprocess communicating over loopback TCP."""
+    _configure_worker_logging()
     configure_cuda_dlls()
     expected_token = os.environ.get(_TOKEN_ENV, "")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -236,6 +265,8 @@ class SubprocessASREngine:
         self._terminate_worker_locked()
         token = secrets.token_hex(16)
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stderr_path: Path | None = None
+        stderr_fh = None
         try:
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", 0))
@@ -247,10 +278,14 @@ class SubprocessASREngine:
             env["PYTHONNOUSERSITE"] = "1"
             env[_TOKEN_ENV] = token
 
+            fd, tmp_name = tempfile.mkstemp(prefix="ptater_asr_err_", suffix=".log")
+            stderr_path = Path(tmp_name)
+            stderr_fh = os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+
             kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
+                "stderr": stderr_fh,
                 "env": env,
             }
             if os.name == "nt":
@@ -270,10 +305,26 @@ class SubprocessASREngine:
             conn.settimeout(120.0)
             self._proc = proc
             self._sock = conn
-        except Exception:
+        except Exception as exc:
+            if stderr_fh is not None:
+                try:
+                    stderr_fh.close()
+                except Exception:
+                    pass
+                stderr_fh = None
+            err_tail = _read_stderr_tail(stderr_path)
+            if err_tail:
+                _LOG.warning("ASR worker spawn failed (%s): %s", exc, err_tail)
             self._terminate_worker_locked()
             raise
         finally:
+            if stderr_fh is not None:
+                try:
+                    stderr_fh.close()
+                except Exception:
+                    pass
+            if stderr_path is not None:
+                stderr_path.unlink(missing_ok=True)
             try:
                 srv.close()
             except Exception:
@@ -318,6 +369,12 @@ class SubprocessASREngine:
                     self._loaded = True
                     self._device = str(resp.get("device") or self._device)
                     self.last_used_ts = time.monotonic()
+                    _LOG.info(
+                        "ASR worker ready: engine=%s model=%s device=%s",
+                        self.engine_kind,
+                        self.model_name,
+                        self._device,
+                    )
 
     def unload(self) -> None:
         with self._gen_lock:

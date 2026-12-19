@@ -14,8 +14,11 @@ from pathlib import Path, PurePosixPath
 import site
 import sys
 import tempfile
-import urllib.request
 import zipfile
+
+from ptater.http_utils import sha256_file as _sha256_file
+from ptater.http_utils import stream_download as _stream_download
+import urllib.request
 
 _LOG = logging.getLogger("ptater")
 
@@ -480,21 +483,7 @@ def _default_fetch_json(url: str) -> dict[str, object]:
 
 
 def _default_download_file(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
-    with urllib.request.urlopen(req, timeout=180.0) as resp, dest.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest().lower()
+    _stream_download(url, dest, user_agent=_user_agent(), timeout=180.0)
 
 
 def _matches_target_binary(basename: str, targets: tuple[str, ...]) -> bool:

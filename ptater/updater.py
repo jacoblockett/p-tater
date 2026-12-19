@@ -20,6 +20,8 @@ import zipfile
 
 from ptater import __runtime_version__, __version__
 from ptater.config import get_app_data_dir
+from ptater.http_utils import sha256_file as _sha256_file
+from ptater.http_utils import stream_download as _stream_download
 
 _LOG = logging.getLogger("ptater")
 
@@ -125,14 +127,6 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest().lower()
-
-
 def _validate_https_github_url(url: str) -> None:
     parsed = urlparse(str(url or ""))
     if parsed.scheme.lower() != "https":
@@ -162,13 +156,7 @@ def _default_fetch_json(url: str) -> dict[str, Any]:
 
 def _default_download_file(url: str, dest: Path) -> None:
     _validate_https_github_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
-    with urllib.request.urlopen(req, timeout=120.0) as resp, dest.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
+    _stream_download(url, dest, user_agent=_user_agent(), timeout=120.0)
 
 
 def get_rolled_back_version(app_data_dir: Path | None = None) -> str | None:
