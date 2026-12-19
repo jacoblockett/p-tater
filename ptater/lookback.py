@@ -179,6 +179,41 @@ _PATCH_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+RECONCILE_SYSTEM_PROMPT = (
+    "You are a precision global transcript reconciler reviewing a full cleaned transcript assembled from sequential blocks.\n"
+    "Emit ONLY a JSON object listing minimal exact search-and-replace edits needed for document-wide consistency.\n"
+    "Fix ONLY:\n"
+    "1. Retroactive spelling or proper-term clarifications (e.g. speaker later spells out 'K-E-S-T-R-E-L, Kestrel', so replace earlier misheard occurrences like 'kestril' or 'kes trail' with 'Kestrel').\n"
+    "2. Block-boundary seam glitches (broken mid-sentence period/capitalization between consecutive clauses, or duplicated words right across a seam).\n"
+    "3. Explicit late retractions that unambiguously correct an earlier specific value or name.\n"
+    "Strict rules:\n"
+    "- Output {\"edits\": []} if the transcript is already consistent.\n"
+    "- NEVER paraphrase, rewrite style, summarize, swap ordinary words for synonyms, or censor/soften profanity.\n"
+    "- Keep 'find' as an EXACT verbatim substring (1 to 16 words, exact casing and punctuation).\n"
+    "- Never use em dashes."
+)
+
+_RECONCILE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "find": {"type": "string", "minLength": 1},
+                    "replace": {"type": "string", "minLength": 1},
+                },
+                "required": ["find", "replace"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["edits"],
+    "additionalProperties": False,
+}
+
 _PROFANITY_ROOTS: frozenset[str] = frozenset(
     {
         "fuck",
@@ -448,6 +483,219 @@ def validate_and_apply_patches(
 
         if not matched_any and not any(r[0] == find for r in rejected):
             rejected.append((find, replace, "match_count=0"))
+
+    if not accepted_spans:
+        return text, [], rejected
+
+    accepted_spans.sort(key=lambda item: item[0])
+    out_parts: list[str] = []
+    cursor = 0
+    applied: list[tuple[str, str]] = []
+    for start, end, find, replace in accepted_spans:
+        out_parts.append(text[cursor:start])
+        out_parts.append(replace)
+        cursor = end
+        applied.append((find, replace))
+    out_parts.append(text[cursor:])
+    return "".join(out_parts), applied, rejected
+
+
+def _is_valid_reconcile_edit(
+    find: str,
+    replace: str,
+    *,
+    full_text: str,
+    ctx_terms: set[str],
+    vocab_compact: set[str],
+) -> tuple[bool, str]:
+    if not find or not replace:
+        return False, "empty"
+    if find == replace:
+        return False, "noop"
+    if "\n" in replace and "\n" not in find:
+        return False, "newline_not_allowed"
+
+    f_words = find.split()
+    r_words = replace.split()
+    if len(f_words) > 24 or len(find) > 240:
+        return False, "span_too_long"
+    if not r_words:
+        return False, "empty_replacement"
+
+    if _profanity_tokens(find) != _profanity_tokens(replace):
+        return False, "profanity_changed"
+
+    if '"' in find and '"' not in replace:
+        if "quote" in find.lower():
+            return True, "ok_unquote_restore"
+        return False, "blocked_quote_strip"
+
+    if _is_spoken_quote_edit(find, replace):
+        return True, "ok_quote"
+
+    f_compact = re.sub(r"[^a-z0-9]", "", find.lower())
+    r_compact = re.sub(r"[^a-z0-9]", "", replace.lower())
+    if f_compact and f_compact == r_compact:
+        return True, "ok_seam_or_format"
+
+    # Trim matching leading/trailing words to isolate the changed core
+    f_toks = [t for t in re.split(r"\s+", find.strip()) if t]
+    r_toks = [t for t in re.split(r"\s+", replace.strip()) if t]
+    lo = 0
+    while lo < len(f_toks) and lo < len(r_toks) and f_toks[lo] == r_toks[lo]:
+        lo += 1
+    f_rem = f_toks[lo:]
+    r_rem = r_toks[lo:]
+    while f_rem and r_rem and f_rem[-1] == r_rem[-1]:
+        f_rem.pop()
+        r_rem.pop()
+
+    # Seam duplicate removal (e.g. "the the" -> "the", "we need to we need to" -> "we need to")
+    f_rem_norm = [re.sub(r"[^a-z0-9']", "", t.lower()) for t in f_toks if re.sub(r"[^a-z0-9']", "", t.lower())]
+    r_rem_norm = [re.sub(r"[^a-z0-9']", "", t.lower()) for t in r_toks if re.sub(r"[^a-z0-9']", "", t.lower())]
+    if r_rem_norm and set(f_rem_norm) <= set(r_rem_norm) and len(f_rem_norm) > len(r_rem_norm):
+        return True, "ok_seam_dedup"
+
+    if not f_rem or not r_rem:
+        return False, "pure_insertion_or_deletion"
+
+    f_join = _normalize_digit_and_percent_words(f_rem)
+    r_join = _normalize_digit_and_percent_words(r_rem)
+    f_alnum = re.sub(r"[^a-z0-9%]", "", f_join)
+    r_alnum = re.sub(r"[^a-z0-9%]", "", r_join)
+    if f_alnum and f_alnum == r_alnum:
+        return True, "ok_seam_or_format"
+
+    if _is_homophone_pair(f_alnum, r_alnum):
+        return True, "ok_homophone"
+
+    ratio = difflib.SequenceMatcher(None, f_alnum, r_alnum).ratio() if (f_alnum and r_alnum) else 0.0
+    if ratio >= 0.62:
+        return True, "ok_close_spelling"
+
+    ph_f = _phonetic_skeleton(re.sub(r"[^a-z]", "", f_alnum))
+    ph_r = _phonetic_skeleton(re.sub(r"[^a-z]", "", r_alnum))
+    if ph_f and ph_r and (ph_f == ph_r or difflib.SequenceMatcher(None, ph_f, ph_r).ratio() >= 0.72) and ratio >= 0.45:
+        return True, "ok_phonetic"
+
+    # In-document proper/tech term clarification (e.g. later spelled out "K-E-S-T-R-E-L, Kestrel")
+    f_tok_set = {re.sub(r"[^a-z0-9]", "", t.lower()) for t in f_rem}
+    novel_r = [t for t in r_rem if re.sub(r"[^a-z0-9]", "", t.lower()) not in f_tok_set]
+    outside_text = full_text.replace(find, " ")
+    if novel_r:
+        all_supported = True
+        for raw_rt in novel_r:
+            rt_clean = raw_rt.strip(".,;:!?\"'()")
+            rt_alnum = re.sub(r"[^a-z0-9]", "", rt_clean.lower())
+            if not rt_alnum or rt_alnum in _GLUE_WORDS:
+                continue
+            if rt_alnum in vocab_compact or rt_alnum in ctx_terms:
+                continue
+            if _token_looks_similar(f_alnum, rt_alnum):
+                continue
+            is_distinct_term = bool(
+                rt_clean
+                and (rt_clean[0].isupper() or _is_tech_style_term(rt_clean))
+                and re.search(rf"(?<![A-Za-z0-9]){re.escape(rt_clean)}(?![A-Za-z0-9])", outside_text)
+            )
+            if is_distinct_term:
+                continue
+            all_supported = False
+            break
+        if all_supported:
+            return True, "ok_in_doc_term"
+
+    return False, f"blocked_non_phonetic_rewrite(ratio={ratio:.2f})"
+
+
+def validate_and_apply_reconcile_patches(
+    text: str,
+    raw_edits: list[dict[str, Any]],
+    *,
+    context: Any | None = None,
+    vocabulary: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, list[tuple[str, str]], list[tuple[str, str, str]]]:
+    """Validate global reconciliation patches allowing multi-match term fixes and seam repairs."""
+    if not text or not raw_edits:
+        return text, [], []
+
+    vocab_compact = {
+        re.sub(r"[^a-z0-9]", "", str(v).lower())
+        for v in (vocabulary or [])
+        if str(v).strip()
+    }
+    ctx_terms = _collect_context_terms(context, vocabulary)
+    total_words = max(1, len(text.split()))
+    total_chars = max(1, len(text))
+
+    accepted_spans: list[tuple[int, int, str, str]] = []
+    rejected: list[tuple[str, str, str]] = []
+    cum_deleted_words = 0
+    cum_deleted_chars = 0
+
+    for item in raw_edits[:20]:
+        if not isinstance(item, dict):
+            continue
+        find = str(item.get("find") or "")
+        replace = str(item.get("replace") or "")
+        ok, reason = _is_valid_reconcile_edit(
+            find,
+            replace,
+            full_text=text,
+            ctx_terms=ctx_terms,
+            vocab_compact=vocab_compact,
+        )
+        if not ok:
+            rejected.append((find, replace, reason))
+            continue
+
+        matches = [m for m in re.finditer(re.escape(find), text)]
+        if not matches:
+            rejected.append((find, replace, "match_count=0"))
+            continue
+
+        cand_spans: list[tuple[int, int, str, str]] = []
+        for m in matches:
+            start, end = m.start(), m.end()
+            if start > 0 and find[0].isalnum() and text[start - 1].isalnum():
+                rejected.append((find, replace, "mid_word_start"))
+                continue
+            if end < len(text) and find[-1].isalnum() and text[end].isalnum():
+                rejected.append((find, replace, "mid_word_end"))
+                continue
+            if any(not (end <= s or start >= e) for s, e, _, _ in accepted_spans):
+                rejected.append((find, replace, "overlapping_span"))
+                continue
+            if any(not (end <= s or start >= e) for s, e, _, _ in cand_spans):
+                continue
+            cand_spans.append((start, end, find, replace))
+
+        if not cand_spans:
+            if not any(r[0] == find for r in rejected):
+                rejected.append((find, replace, "match_count=0"))
+            continue
+
+        per_match_del_words = max(0, len(find.split()) - len(replace.split()))
+        per_match_del_chars = max(0, len(find) - len(replace))
+        edit_del_words = per_match_del_words * len(cand_spans)
+        edit_del_chars = per_match_del_chars * len(cand_spans)
+
+        if (edit_del_words >= 2 and (edit_del_words / float(total_words)) > 0.15) or (
+            edit_del_chars > max(12, int(total_chars * 0.15))
+        ):
+            rejected.append((find, replace, "single_edit_deletion"))
+            continue
+
+        if (
+            (cum_deleted_words + edit_del_words >= 3 and ((cum_deleted_words + edit_del_words) / float(total_words)) > 0.20)
+            or (cum_deleted_chars + edit_del_chars > max(16, int(total_chars * 0.20)))
+        ):
+            rejected.append((find, replace, "total_deletion_limit"))
+            continue
+
+        accepted_spans.extend(cand_spans)
+        cum_deleted_words += edit_del_words
+        cum_deleted_chars += edit_del_chars
 
     if not accepted_spans:
         return text, [], rejected
@@ -1663,11 +1911,122 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         finally:
             conn.close()
 
+    def _build_reconcile_prompt(self, user_msg: str) -> str:
+        is_qwen3 = "qwen3" in (self.filename or "").lower()
+        assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
+        return (
+            f"<|im_start|>system\n{RECONCILE_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}"
+        )
+
+    def reconcile(
+        self,
+        assembled_text: str,
+        *,
+        context: Any | None = None,
+        vocabulary: list[str] | tuple[str, ...] | None = None,
+        timeout_s: float = 15.0,
+    ) -> LookbackResult:
+        """Run one fast global JSON-patch reconciliation pass over an assembled transcript."""
+        t0 = time.monotonic()
+        if not assembled_text or not assembled_text.strip():
+            return LookbackResult(text=assembled_text, applied_edits=[], rejected_edits=[], elapsed_s=0.0, used_llm=False)
+
+        max_words = int(self._server.ctx_size * 0.62)
+        if max_words > 0 and len(assembled_text.split()) > max_words:
+            _LOG.info(
+                "Skipping global reconcile (%d words exceeds ctx guard %d)",
+                len(assembled_text.split()),
+                max_words,
+            )
+            return LookbackResult(
+                text=assembled_text,
+                applied_edits=[],
+                rejected_edits=[],
+                elapsed_s=time.monotonic() - t0,
+                used_llm=False,
+            )
+
+        if not self.is_loaded and not self.load():
+            return LookbackResult(
+                text=assembled_text,
+                applied_edits=[],
+                rejected_edits=[],
+                elapsed_s=time.monotonic() - t0,
+                used_llm=False,
+            )
+        port = self._server.current_port()
+        if not port:
+            return LookbackResult(
+                text=assembled_text,
+                applied_edits=[],
+                rejected_edits=[],
+                elapsed_s=time.monotonic() - t0,
+                used_llm=False,
+            )
+
+        user_msg = format_cleanup_user_message(
+            assembled_text,
+            context=context,
+            vocabulary=vocabulary,
+        )
+        prompt = self._build_reconcile_prompt(user_msg)
+        payload = json.dumps(
+            {
+                "prompt": prompt,
+                "temperature": 0.0,
+                "n_predict": 450,
+                "stop": ["<|im_end|>", "<|endoftext|>"],
+                "cache_prompt": True,
+                "json_schema": _RECONCILE_SCHEMA,
+            }
+        ).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+        try:
+            conn.request("POST", "/completion", body=payload, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            raw_body = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            data = json.loads(raw_body.decode("utf-8"))
+            self._server.touch()
+            content = _THINK_BLOCK_RE.sub("", str(data.get("content", "") or "")).strip()
+            parsed = json.loads(content)
+            raw_edits = parsed.get("edits") if isinstance(parsed, dict) else []
+            if not isinstance(raw_edits, list):
+                raw_edits = []
+            patched, applied, rejected = validate_and_apply_reconcile_patches(
+                assembled_text,
+                raw_edits,
+                context=context,
+                vocabulary=vocabulary,
+            )
+            return LookbackResult(
+                text=patched,
+                applied_edits=applied,
+                rejected_edits=rejected,
+                elapsed_s=time.monotonic() - t0,
+                used_llm=True,
+            )
+        except Exception as exc:
+            _LOG.warning("Global reconcile inference failed: %s", exc)
+            return LookbackResult(
+                text=assembled_text,
+                applied_edits=[],
+                rejected_edits=[],
+                elapsed_s=time.monotonic() - t0,
+                used_llm=False,
+            )
+        finally:
+            conn.close()
+
     def clean(
         self,
         annotated_text: str,
         *,
         context: Any | None = None,
+        prior_context: str = "",
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 25.0,
     ) -> str:
@@ -1685,7 +2044,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         if not chunks:
             return ""
         out_parts: list[str] = []
-        prior_ctx = ""
+        prior_ctx = prior_context
         for ch in chunks:
             cleaned_ch = self._clean_chunk(
                 ch,
@@ -2049,6 +2408,337 @@ class TwoStageCleanupPipeline:
             text=ver.text,
             guardrail_intervened=False,
             guardrail_notes=f"tier:{self._tier.tier}",
+            elapsed_s=time.monotonic() - t0,
+        )
+
+
+def _words_to_plain_local(words: list[Any]) -> str:
+    parts: list[str] = []
+    for w in words:
+        tok = str(getattr(w, "text", "") or "").strip()
+        if not tok:
+            continue
+        if parts and bool(getattr(w, "attach_prev", False)):
+            parts[-1] += tok
+        else:
+            parts.append(tok)
+    return " ".join(parts)
+
+
+def _norm_word_token(w: Any) -> str:
+    return re.sub(r"\s+", "", str(getattr(w, "text", "") or "").strip().lower())
+
+
+def _choose_block_end(
+    words: list[Any],
+    start_idx: int,
+    settled_end_idx: int,
+    min_words: int,
+    max_words: int,
+) -> int | None:
+    """Pick a clean settled block end preferring a natural pause >= 0.55s or sentence boundary."""
+    available = settled_end_idx - start_idx
+    if available < min_words:
+        return None
+    low = start_idx + min_words
+    high = min(settled_end_idx, start_idx + max_words)
+
+    for k in range(high, low - 1, -1):
+        if k <= 0 or k >= len(words):
+            continue
+        prev_end = float(getattr(words[k - 1], "end_s", 0.0) or 0.0)
+        cur_start = float(getattr(words[k], "start_s", prev_end) or prev_end)
+        if (cur_start - prev_end) >= 0.55:
+            return k
+
+    for k in range(high, low - 1, -1):
+        if k <= 0 or k > len(words):
+            continue
+        prev_txt = str(getattr(words[k - 1], "text", "") or "").rstrip()
+        if prev_txt.endswith((".", "?", "!")):
+            return k
+
+    if available >= max_words:
+        return high
+    return None
+
+
+class RollingCleanupSession:
+    """Cleans settled transcript blocks in background behind a 45s trail, then reconciles globally on stop."""
+
+    SETTLED_TRAIL_S = 45.0
+    MIN_BLOCK_WORDS = 350
+    MAX_BLOCK_WORDS = 550
+
+    def __init__(
+        self,
+        pipeline: TwoStageCleanupPipeline,
+        *,
+        context: Any | None = None,
+        vocabulary: list[str] | tuple[str, ...] | None = None,
+        use_gpu: bool = True,
+    ) -> None:
+        self._pipeline = pipeline
+        self._context = context
+        self._vocabulary = vocabulary
+        self._use_gpu = bool(use_gpu)
+
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._latest_words: list[Any] = []
+        self._cleaned_prefix_tokens: list[str] = []
+        self._cleaned_chunks: list[str] = []
+        self._aborted = False
+        self._finalized = False
+        self._worker: threading.Thread | None = None
+
+    def update_context(self, context: Any | None) -> None:
+        with self._lock:
+            self._context = context
+
+    def _settled_end_index(self, words: list[Any]) -> int:
+        if not words:
+            return 0
+        latest_end_s = float(getattr(words[-1], "end_s", 0.0) or 0.0)
+        cutoff_s = latest_end_s - self.SETTLED_TRAIL_S
+        if cutoff_s <= 0.0:
+            return 0
+        idx = 0
+        for i, w in enumerate(words):
+            if float(getattr(w, "end_s", 0.0) or 0.0) <= cutoff_s:
+                idx = i + 1
+            else:
+                break
+        return idx
+
+    def on_committed_words(self, words: list[Any]) -> None:
+        if (
+            self._cancel_event.is_set()
+            or not self._use_gpu
+            or self._pipeline._legacy_mode
+            or self._pipeline._engine is None
+        ):
+            return
+        snapshot = list(words)
+        if not snapshot:
+            return
+        with self._lock:
+            if self._finalized or self._aborted:
+                return
+            self._latest_words = snapshot
+            if self._worker is not None and self._worker.is_alive():
+                return
+            settled_end = self._settled_end_index(snapshot)
+            start_idx = len(self._cleaned_prefix_tokens)
+            if _choose_block_end(
+                snapshot, start_idx, settled_end, self.MIN_BLOCK_WORDS, self.MAX_BLOCK_WORDS
+            ) is None:
+                return
+            worker = threading.Thread(target=self._worker_loop, name="PTaterRollingClean", daemon=True)
+            self._worker = worker
+            worker.start()
+
+    def _clean_verified_slice(
+        self,
+        slice_words: list[Any],
+        *,
+        context: Any | None,
+        prior_context: str,
+        vocabulary: list[str] | tuple[str, ...] | None,
+    ) -> VerificationResult | None:
+        engine = self._pipeline._engine
+        if engine is None:
+            return None
+        raw_slice = _words_to_plain_local(slice_words)
+        if not raw_slice.strip():
+            return VerificationResult(ok=True, text="", notes=[], drift_ratio=0.0)
+        annotated = build_annotated_transcript(raw_slice, words=slice_words)
+        try:
+            llm_out = engine.clean(
+                annotated,
+                context=context,
+                prior_context=prior_context,
+                vocabulary=vocabulary,
+            )
+        except Exception as exc:
+            _LOG.warning("Rolling cleanup block failed: %s", exc)
+            return None
+
+        ver = verify_cleaned_transcript(raw_slice, llm_out, context=context, vocabulary=vocabulary)
+        if not ver.ok and "punctuation_collapse" in ver.notes:
+            retry_input = (
+                "IMPORTANT: Restore full natural commas, periods, and question marks throughout.\n"
+                + annotated
+            )
+            try:
+                retry_out = engine.clean(
+                    retry_input,
+                    context=context,
+                    prior_context=prior_context,
+                    vocabulary=vocabulary,
+                )
+                ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+            except Exception as exc:
+                _LOG.warning("Rolling punctuation retry failed: %s", exc)
+        return ver
+
+    def _worker_loop(self) -> None:
+        engine = self._pipeline._engine
+        if engine is None:
+            return
+        while not self._cancel_event.is_set():
+            with self._lock:
+                if self._finalized or self._aborted:
+                    return
+                snapshot = self._latest_words
+                start_idx = len(self._cleaned_prefix_tokens)
+                settled_end = self._settled_end_index(snapshot)
+                end_idx = _choose_block_end(
+                    snapshot, start_idx, settled_end, self.MIN_BLOCK_WORDS, self.MAX_BLOCK_WORDS
+                )
+                if end_idx is None:
+                    return
+                slice_words = snapshot[start_idx:end_idx]
+                slice_tokens = [_norm_word_token(w) for w in slice_words]
+                prior_ctx = self._cleaned_chunks[-1][-250:] if self._cleaned_chunks else ""
+                ctx = self._context
+                vocab = self._vocabulary
+
+            if not engine.is_loaded:
+                if not engine.load():
+                    with self._lock:
+                        self._aborted = True
+                    return
+            if self._cancel_event.is_set():
+                return
+
+            ver = self._clean_verified_slice(
+                slice_words,
+                context=ctx,
+                prior_context=prior_ctx,
+                vocabulary=vocab,
+            )
+            if self._cancel_event.is_set():
+                return
+            if ver is None or not ver.ok:
+                _LOG.info(
+                    "Aborting rolling cleanup after block failure (%s); finalize will run clean_final",
+                    ";".join(ver.notes) if ver is not None else "error",
+                )
+                with self._lock:
+                    self._aborted = True
+                return
+
+            with self._lock:
+                if self._finalized or self._aborted:
+                    return
+                self._cleaned_prefix_tokens.extend(slice_tokens)
+                if ver.text.strip():
+                    self._cleaned_chunks.append(ver.text.strip())
+                self._pipeline._last_used_ts = time.monotonic()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+        with self._lock:
+            self._finalized = True
+            self._latest_words = []
+
+    def finalize(
+        self,
+        raw_text: str,
+        *,
+        words: list[Any] | None = None,
+        pause_s: float = 0.85,
+        long_pause_s: float = 1.8,
+        use_gpu: bool = True,
+        context: Any | None = None,
+        vocabulary: list[str] | tuple[str, ...] | None = None,
+    ) -> CleanResult:
+        t0 = time.monotonic()
+        with self._lock:
+            self._finalized = True
+            worker = self._worker
+            eff_ctx = context if context is not None else self._context
+            eff_vocab = vocabulary if vocabulary is not None else self._vocabulary
+
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=30.0)
+
+        with self._lock:
+            aborted = self._aborted
+            prefix_tokens = list(self._cleaned_prefix_tokens)
+            cleaned_chunks = list(self._cleaned_chunks)
+
+        engine = self._pipeline._engine
+        can_use_rolling = (
+            bool(use_gpu)
+            and self._use_gpu
+            and not self._cancel_event.is_set()
+            and not aborted
+            and not self._pipeline._legacy_mode
+            and engine is not None
+            and bool(cleaned_chunks)
+            and bool(words)
+            and len(words) >= len(prefix_tokens)
+        )
+        if can_use_rolling and words is not None:
+            actual_prefix = [_norm_word_token(w) for w in words[: len(prefix_tokens)]]
+            if actual_prefix != prefix_tokens:
+                _LOG.info("Rolling cleanup prefix mismatch; falling back to clean_final")
+                can_use_rolling = False
+
+        if not can_use_rolling or engine is None or words is None:
+            return self._pipeline.clean_final(
+                raw_text,
+                words=words,
+                pause_s=pause_s,
+                long_pause_s=long_pause_s,
+                use_gpu=use_gpu,
+                context=eff_ctx,
+                vocabulary=eff_vocab,
+            )
+
+        notes: list[str] = [f"tier:{self._pipeline.tier_info.tier}", f"rolling:{len(cleaned_chunks)}"]
+        tail_words = words[len(prefix_tokens) :]
+        if tail_words:
+            prior_ctx = cleaned_chunks[-1][-250:] if cleaned_chunks else ""
+            tail_ver = self._clean_verified_slice(
+                tail_words,
+                context=eff_ctx,
+                prior_context=prior_ctx,
+                vocabulary=eff_vocab,
+            )
+            if tail_ver is not None and tail_ver.ok:
+                if tail_ver.text.strip():
+                    cleaned_chunks.append(tail_ver.text.strip())
+            else:
+                tail_raw = _words_to_plain_local(tail_words)
+                spacy_tail = self._pipeline._spacy.clean(
+                    tail_raw, words=tail_words, pause_s=pause_s, long_pause_s=long_pause_s
+                )
+                if spacy_tail.text.strip():
+                    cleaned_chunks.append(spacy_tail.text.strip())
+                notes.append("rolling_tail_spacy")
+
+        assembled = " ".join(ch for ch in cleaned_chunks if ch).strip()
+        reconcile_res = engine.reconcile(
+            assembled,
+            context=eff_ctx,
+            vocabulary=eff_vocab,
+        )
+        if reconcile_res.applied_edits:
+            notes.append(f"reconcile:{len(reconcile_res.applied_edits)}")
+        guardrail_hit = bool(reconcile_res.rejected_edits)
+        if reconcile_res.rejected_edits:
+            notes.append(f"reconcile_rejected:{len(reconcile_res.rejected_edits)}")
+        if "rolling_tail_spacy" in notes:
+            guardrail_hit = True
+
+        self._pipeline._last_used_ts = time.monotonic()
+        return CleanResult(
+            text=reconcile_res.text,
+            guardrail_intervened=guardrail_hit,
+            guardrail_notes=";".join(notes),
             elapsed_s=time.monotonic() - t0,
         )
 

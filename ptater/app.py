@@ -27,7 +27,7 @@ from ptater.config import (
 )
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
-from ptater.lookback import TwoStageCleanupPipeline
+from ptater.lookback import RollingCleanupSession, TwoStageCleanupPipeline
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TERMINAL_PROCESSES,
@@ -178,6 +178,7 @@ class PTaterApp(QObject):
         self._unload_lock = threading.Lock()
         self._recorder: AudioRecorder | None = None
         self._session: StreamingSession | None = None
+        self._rolling_cleanup: RollingCleanupSession | None = None
         self._start_target: TargetSnapshot | None = None
         self._start_context: DictationContext | None = None
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
@@ -590,6 +591,12 @@ class PTaterApp(QObject):
             except Exception:
                 pass
             self._session = None
+        if self._rolling_cleanup is not None:
+            try:
+                self._rolling_cleanup.cancel()
+            except Exception:
+                pass
+            self._rolling_cleanup = None
         if self._recorder is not None:
             try:
                 if self._recorder.is_running:
@@ -674,7 +681,10 @@ class PTaterApp(QObject):
                     try:
                         before_text = read_text_before_caret(target, max_chars=220)
                         if before_text and self._start_target is target:
-                            self._start_context = build_dictation_context(target, before_text)
+                            updated_ctx = build_dictation_context(target, before_text)
+                            self._start_context = updated_ctx
+                            if self._rolling_cleanup is not None:
+                                self._rolling_cleanup.update_context(updated_ctx)
                     except Exception:
                         pass
 
@@ -702,6 +712,20 @@ class PTaterApp(QObject):
                     ).start()
 
             live_visible = not bool(self._config.hide_live_transcription)
+            use_rolling = bool(
+                self._config.cleanup_enabled
+                and self._config.gpu_context_cleanup
+                and self._two_stage.is_hardware_eligible()
+            )
+            self._rolling_cleanup = (
+                RollingCleanupSession(
+                    self._two_stage,
+                    context=self._start_context,
+                    use_gpu=True,
+                )
+                if use_rolling
+                else None
+            )
             self._recorder = AudioRecorder(
                 device=self._config.input_device,
                 on_level=self._sig_audio_level.emit,
@@ -713,6 +737,11 @@ class PTaterApp(QObject):
                 engine=self._whisper,
                 on_partial_styled=self._sig_partial_text.emit,
                 live_preview_enabled=live_visible,
+                on_committed_words=(
+                    self._rolling_cleanup.on_committed_words
+                    if self._rolling_cleanup is not None
+                    else None
+                ),
             )
             self._recorder.start()
             self._session.start()
@@ -743,6 +772,12 @@ class PTaterApp(QObject):
                 except Exception:
                     pass
                 self._session = None
+            if self._rolling_cleanup is not None:
+                try:
+                    self._rolling_cleanup.cancel()
+                except Exception:
+                    pass
+                self._rolling_cleanup = None
             if self._recorder is not None:
                 try:
                     if self._recorder.is_running:
@@ -771,6 +806,8 @@ class PTaterApp(QObject):
 
         session = self._session
         self._session = None
+        rolling = self._rolling_cleanup
+        self._rolling_cleanup = None
         self._recorder = None
         context = self._start_context
         self._start_context = None
@@ -785,17 +822,29 @@ class PTaterApp(QObject):
             try:
                 raw_text, words, duration_s = session.finalize()
                 if not raw_text.strip():
+                    if rolling is not None:
+                        rolling.cancel()
                     self._sig_finalize_done.emit("", "", duration_s, "empty", "")
                     return
                 if cleanup_enabled:
-                    clean_res = self._two_stage.clean_final(
-                        raw_text,
-                        words=words,
-                        pause_s=pause_s,
-                        long_pause_s=long_pause_s,
-                        use_gpu=use_gpu_cleanup,
-                        context=context,
-                    )
+                    if rolling is not None:
+                        clean_res = rolling.finalize(
+                            raw_text,
+                            words=words,
+                            pause_s=pause_s,
+                            long_pause_s=long_pause_s,
+                            use_gpu=use_gpu_cleanup,
+                            context=context,
+                        )
+                    else:
+                        clean_res = self._two_stage.clean_final(
+                            raw_text,
+                            words=words,
+                            pause_s=pause_s,
+                            long_pause_s=long_pause_s,
+                            use_gpu=use_gpu_cleanup,
+                            context=context,
+                        )
                     self._sig_finalize_done.emit(
                         raw_text,
                         clean_res.text,
@@ -804,6 +853,8 @@ class PTaterApp(QObject):
                         clean_res.guardrail_notes,
                     )
                 else:
+                    if rolling is not None:
+                        rolling.cancel()
                     self._sig_finalize_done.emit(raw_text, raw_text, duration_s, "raw", "")
             except Exception as exc:
                 _LOG.exception("Error finalizing dictation")
@@ -816,6 +867,8 @@ class PTaterApp(QObject):
             return
         session = self._session
         self._session = None
+        rolling = self._rolling_cleanup
+        self._rolling_cleanup = None
         self._recorder = None
         release_target_snapshot(self._start_target)
         self._start_target = None
@@ -825,6 +878,8 @@ class PTaterApp(QObject):
         self._overlay.hide(animate=True)
         self._apply_pending_asr_reload()
 
+        if rolling is not None:
+            rolling.cancel()
         if session is not None:
             threading.Thread(target=session.cancel, name="PTaterCancel", daemon=True).start()
 
