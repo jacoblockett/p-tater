@@ -305,6 +305,7 @@ class _VectorPillButton(_InteractiveWidget):
         text: str,
         *,
         primary: bool = False,
+        accent: bool = False,
         height: int = 24,
         font_pt: float = 9.0,
         parent: QWidget | None = None,
@@ -312,6 +313,7 @@ class _VectorPillButton(_InteractiveWidget):
         super().__init__(parent)
         self._text = text
         self._primary = primary
+        self._accent = accent
         self._height = height
         self._font = clean_font(font_pt, QFont.Weight.DemiBold)
         self._base_text = text
@@ -322,6 +324,12 @@ class _VectorPillButton(_InteractiveWidget):
 
         self.setFixedHeight(height)
         self._update_width()
+
+    def set_accent(self, accent: bool) -> None:
+        val = bool(accent)
+        if val != self._accent:
+            self._accent = val
+            self.update()
 
     def setText(self, text: str) -> None:
         self._flash_timer.stop()
@@ -361,7 +369,11 @@ class _VectorPillButton(_InteractiveWidget):
         rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
         radius = rect.height() / 2.0
 
-        if self._primary:
+        if self._accent:
+            bg = QColor("#23A4DE") if self._pressed else (QColor("#5CCCF9") if self._hovered else QColor("#38BDF8"))
+            fg = QColor(BG_SURFACE)
+            painter.setPen(Qt.PenStyle.NoPen)
+        elif self._primary:
             bg = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
             fg = QColor(BG_SURFACE)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -769,40 +781,138 @@ class _CleanComboBox(QComboBox):
         p.drawPath(path)
 
 
+class _DisclosureChevron(QWidget):
+    """Crisp vector chevron indicating collapsed or expanded card state."""
+
+    def __init__(self, expanded: bool = True, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._expanded = bool(expanded)
+        self.setFixedSize(16, 16)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = float(self.width()) / 2.0
+        cy = float(self.height()) / 2.0
+        pen = QPen(QColor(TEXT_MUTED), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        if self._expanded:
+            path.moveTo(cx - 4.0, cy - 2.0)
+            path.lineTo(cx, cy + 2.2)
+            path.lineTo(cx + 4.0, cy - 2.0)
+        else:
+            path.moveTo(cx - 2.0, cy - 4.0)
+            path.lineTo(cx + 2.2, cy)
+            path.lineTo(cx - 2.0, cy + 4.0)
+        p.drawPath(path)
+
+
 class _SectionCard(QFrame):
     """Grouped monochrome settings card with header and clean hairline-separated rows."""
 
-    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        parent: QWidget | None = None,
+        *,
+        collapsible: bool = False,
+        expanded: bool = True,
+        subtitle: str = "",
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("SettingsCard")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._row_count = 0
+        self._collapsible = bool(collapsible)
+        self._expanded = bool(expanded) if self._collapsible else True
         self._entries: dict[QWidget, tuple[QWidget, QWidget | None, QLabel, QLabel | None]] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
         outer.setSpacing(0)
 
-        head = QLabel(title.upper(), self)
+        self._header_widget = QWidget(self)
+        self._header_widget.setStyleSheet("background: transparent; border: none;")
+        hl = QHBoxLayout(self._header_widget)
+        hl.setContentsMargins(0, 0, 0, 6 if (self._expanded or not self._collapsible) else 0)
+        hl.setSpacing(8)
+        self._header_layout = hl
+
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(2)
+        head = QLabel(title.upper(), self._header_widget)
         head.setFont(clean_font(8.0, QFont.Weight.Bold))
         head.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        head.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none; padding-bottom: 8px;")
-        outer.addWidget(head)
+        head.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
+        title_col.addWidget(head)
+        if subtitle:
+            sub = QLabel(subtitle, self._header_widget)
+            sub.setWordWrap(True)
+            sub.setFont(clean_font(8.5))
+            sub.setStyleSheet("color: #626262; background: transparent; border: none;")
+            title_col.addWidget(sub)
+        hl.addLayout(title_col, 1)
 
-        self._rows_layout = QVBoxLayout()
+        self._chevron: _DisclosureChevron | None = None
+        if self._collapsible:
+            self._chevron = _DisclosureChevron(self._expanded, self._header_widget)
+            hl.addWidget(self._chevron, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._header_widget.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._header_widget.mouseReleaseEvent = self._on_header_release  # type: ignore[method-assign]
+
+        outer.addWidget(self._header_widget)
+
+        self._rows_container = QWidget(self)
+        self._rows_container.setStyleSheet("background: transparent; border: none;")
+        self._rows_layout = QVBoxLayout(self._rows_container)
         self._rows_layout.setContentsMargins(0, 0, 0, 0)
         self._rows_layout.setSpacing(0)
-        outer.addLayout(self._rows_layout)
+        self._rows_container.setVisible(self._expanded)
+        outer.addWidget(self._rows_container)
+
+    def _on_header_release(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._header_widget.rect().contains(
+            event.position().toPoint()
+        ):
+            self.set_expanded(not self._expanded)
+            event.accept()
+            return
+        event.ignore()
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        val = bool(expanded) if self._collapsible else True
+        if val == self._expanded:
+            return
+        self._expanded = val
+        self._rows_container.setVisible(self._expanded)
+        if self._chevron is not None:
+            self._chevron.set_expanded(self._expanded)
+        self._header_layout.setContentsMargins(0, 0, 0, 6 if self._expanded else 0)
+        self.updateGeometry()
 
     def add_row(self, title: str, control: QWidget, hint: str = "") -> None:
         line: QWidget | None = None
         if self._row_count > 0:
-            line = QWidget(self)
+            line = QWidget(self._rows_container)
             line.setFixedHeight(1)
             line.setStyleSheet(f"background-color: {ROW_DIVIDER}; border: none;")
             self._rows_layout.addWidget(line)
 
-        row = QWidget(self)
+        row = QWidget(self._rows_container)
         row.setStyleSheet("background: transparent; border: none;")
         rl = QHBoxLayout(row)
         rl.setContentsMargins(0, 7, 0, 7)
@@ -824,7 +934,7 @@ class _SectionCard(QFrame):
             left.addWidget(sub)
         rl.addLayout(left, 1)
 
-        if not isinstance(control, _ToggleSwitch):
+        if not isinstance(control, (_ToggleSwitch, _VectorPillButton)):
             control.setFixedWidth(230)
         rl.addWidget(control, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 

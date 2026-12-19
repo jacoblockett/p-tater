@@ -58,7 +58,6 @@ from ptater.ui.theme import (  # noqa: F401
     _VectorPillButton,
     _clean_font,
 )
-from ptater.vram_guard import detect_gpu_cleanup_tier
 
 _LOG = logging.getLogger("ptater")
 
@@ -487,6 +486,7 @@ class SettingsDialog(QDialog):
     capture_active_changed = Signal(bool)
     check_updates_requested = Signal()
     restart_to_update_requested = Signal()
+    open_history_requested = Signal()
 
     def __init__(
         self,
@@ -510,8 +510,8 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(f"P-Tater Settings v{__version__}")
         if icon_path and icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.resize(580, 740)
-        self.setMinimumSize(520, 520)
+        self.resize(560, 660)
+        self.setMinimumSize(520, 500)
 
         self._build_ui()
         self._apply_styles()
@@ -589,23 +589,39 @@ class SettingsDialog(QDialog):
 
         # Header
         header = QWidget(self)
-        hl = QVBoxLayout(header)
+        hl = QHBoxLayout(header)
         hl.setContentsMargins(24, 18, 24, 14)
-        hl.setSpacing(3)
+        hl.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setContentsMargins(0, 0, 0, 0)
+        title_col.setSpacing(3)
         title = QLabel("Settings", header)
         title.setFont(_clean_font(13.5, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent; border: none;")
-        hl.addWidget(title)
-        sub = QLabel("Hotkey activation, audio cleanup, speech engine, and startup behavior", header)
+        title_col.addWidget(title)
+        sub = QLabel("Updates, hotkey activation, audio, speech engine, and startup", header)
+        sub.setWordWrap(True)
         sub.setFont(_clean_font(9.0))
         sub.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent; border: none;")
-        hl.addWidget(sub)
+        title_col.addWidget(sub)
+        hl.addLayout(title_col, 1)
+
+        self._history_btn = _VectorPillButton(
+            "History",
+            primary=False,
+            height=30,
+            font_pt=9.0,
+            parent=header,
+        )
+        self._history_btn.clicked.connect(self.open_history_requested.emit)
+        hl.addWidget(self._history_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(header)
         root.addWidget(_HairlineDivider(self))
 
         # Scrollable cards body
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
 
         body = QWidget(scroll)
@@ -613,7 +629,30 @@ class SettingsDialog(QDialog):
         bl.setContentsMargins(22, 16, 22, 16)
         bl.setSpacing(12)
 
-        # 1. Hotkey
+        # 1. Updates (top for immediate visibility)
+        self._updates_card = _SectionCard("Updates", body)
+        self._check_updates_btn = _VectorPillButton(
+            "Check for Updates",
+            primary=False,
+            height=30,
+            font_pt=9.0,
+            parent=self._updates_card,
+        )
+        self._check_updates_btn.clicked.connect(self._on_check_updates_clicked)
+        self._updates_card.add_row(
+            "Software Updates",
+            self._check_updates_btn,
+            f"Current version v{__version__}",
+        )
+        self._auto_update = _ToggleSwitch(True, self._updates_card)
+        self._updates_card.add_row(
+            "Automatic Updates",
+            self._auto_update,
+            "Check and download updates quietly when idle",
+        )
+        bl.addWidget(self._updates_card)
+
+        # 2. Hotkey
         self._hotkey_card = _SectionCard("Hotkey", body)
         self._hotkey_mode = _CleanComboBox(self._hotkey_card)
         self._hotkey_mode.addItem("Double Tap", "double_tap")
@@ -636,8 +675,8 @@ class SettingsDialog(QDialog):
         self._hotkey_card.add_row("Double-Tap Window", self._double_tap_ms, "Maximum gap between taps")
         bl.addWidget(self._hotkey_card)
 
-        # 2. Audio & Noise Cancellation
-        audio_card = _SectionCard("Audio & Noise Cancellation", body)
+        # 3. Audio & Display
+        audio_card = _SectionCard("Audio & Display", body)
         self._mic_combo = _CleanComboBox(audio_card)
         audio_card.add_row("Microphone", self._mic_combo)
 
@@ -649,48 +688,19 @@ class SettingsDialog(QDialog):
         audio_card.add_row(
             "Noise Cancellation",
             self._noise_combo,
-            "Local DeepFilterNet3 CPU speech isolation",
+            "Reduces background noise while you speak",
+        )
+
+        self._hide_live_transcription = _ToggleSwitch(False, audio_card)
+        audio_card.add_row(
+            "Hide Live Transcription",
+            self._hide_live_transcription,
+            "Show only the audio orb while speaking; toggle anytime on hover",
         )
         bl.addWidget(audio_card)
 
-        # 3. Cleanup & Timing
-        self._cleanup_card = _SectionCard("Cleanup & Timing", body)
-        self._cleanup_enabled = _ToggleSwitch(True, self._cleanup_card)
-        self._cleanup_enabled.toggled.connect(self._apply_cleanup_ui)
-        self._cleanup_card.add_row(
-            "Stage 2 Verbatim Cleanup",
-            self._cleanup_enabled,
-            "Removes filler words, stutters, and restores punctuation",
-        )
-
-        self._gpu_context_cleanup = _ToggleSwitch(True, self._cleanup_card)
-        tier = detect_gpu_cleanup_tier()
-        if tier.tier != "cpu":
-            ctx_hint = f"Uses {tier.label} for full-context punctuation, backtrack, and term cleanup"
-        else:
-            ctx_hint = "Uses fast local CPU cleanup (6GB+ CUDA or Vulkan GPU enables local LLM cleanup)"
-        self._cleanup_card.add_row(
-            "Context Cleanup",
-            self._gpu_context_cleanup,
-            ctx_hint,
-        )
-
-        self._hide_live_transcription = _ToggleSwitch(False, self._cleanup_card)
-        self._cleanup_card.add_row(
-            "Hide Live Transcription",
-            self._hide_live_transcription,
-            "Show only the audio orb while speaking; toggle anytime from orb hover",
-        )
-
-        self._pause_s = _StepperControl(0.30, 3.00, 0.05, decimals=2, suffix=" s", parent=self._cleanup_card)
-        self._cleanup_card.add_row("Sentence Pause Cue", self._pause_s)
-
-        self._long_pause_s = _StepperControl(0.80, 6.00, 0.10, decimals=2, suffix=" s", parent=self._cleanup_card)
-        self._cleanup_card.add_row("Long Pause Break", self._long_pause_s)
-        bl.addWidget(self._cleanup_card)
-
-        # 4. Model & Startup
-        self._model_card = _SectionCard("Model & Startup", body)
+        # 4. Speech Engine & Startup
+        self._model_card = _SectionCard("Speech Engine & Startup", body)
         self._asr_engine = _CleanComboBox(self._model_card)
         self._asr_engine.addItem("Parakeet TDT 0.6B (Fast, English)", "parakeet")
         self._asr_engine.addItem("Whisper (Multilingual)", "whisper")
@@ -712,42 +722,49 @@ class SettingsDialog(QDialog):
         self._model_card.add_row(
             "Unload AI Models After Idle",
             self._idle_unload_min,
-            "Frees GPU model memory automatically when idle or launching games",
+            "Frees GPU memory automatically when idle or launching games",
         )
 
         self._preload_whisper = _ToggleSwitch(False, self._model_card)
         self._model_card.add_row(
             "Preload Speech Model at Startup",
             self._preload_whisper,
-            "Off keeps 0 GB VRAM when idle and loads lazily on hotkey",
+            "Keeps speech recognition ready immediately at launch",
         )
 
         self._start_with_windows = _ToggleSwitch(False, self._model_card)
         self._model_card.add_row("Launch at Sign-In", self._start_with_windows)
         bl.addWidget(self._model_card)
 
-        # 5. Updates
-        self._updates_card = _SectionCard("Updates", body)
-        self._auto_update = _ToggleSwitch(True, self._updates_card)
-        self._updates_card.add_row(
-            "Automatic Updates",
-            self._auto_update,
-            "Check and download updates quietly when idle",
+        # 5. Advanced (collapsed by default)
+        self._cleanup_card = _SectionCard(
+            "Advanced",
+            body,
+            collapsible=True,
+            expanded=False,
+            subtitle="Developer cleanup and pause timing overrides",
         )
-        self._check_updates_btn = _VectorPillButton(
-            "Check for Updates",
-            primary=False,
-            height=30,
-            font_pt=9.0,
-            parent=self._updates_card,
+        self._cleanup_enabled = _ToggleSwitch(True, self._cleanup_card)
+        self._cleanup_enabled.toggled.connect(self._apply_cleanup_ui)
+        self._cleanup_card.add_row(
+            "Verbatim Cleanup",
+            self._cleanup_enabled,
+            "Removes filler words, stutters, and restores punctuation",
         )
-        self._check_updates_btn.clicked.connect(self._on_check_updates_clicked)
-        self._updates_card.add_row(
-            "Software Updates",
-            self._check_updates_btn,
-            f"Current version v{__version__}",
+
+        self._gpu_context_cleanup = _ToggleSwitch(True, self._cleanup_card)
+        self._cleanup_card.add_row(
+            "AI Context Cleanup",
+            self._gpu_context_cleanup,
+            "Uses local GPU cleanup when available, or fast CPU cleanup otherwise",
         )
-        bl.addWidget(self._updates_card)
+
+        self._pause_s = _StepperControl(0.30, 3.00, 0.05, decimals=2, suffix=" s", parent=self._cleanup_card)
+        self._cleanup_card.add_row("Sentence Pause Cue", self._pause_s)
+
+        self._long_pause_s = _StepperControl(0.80, 6.00, 0.10, decimals=2, suffix=" s", parent=self._cleanup_card)
+        self._cleanup_card.add_row("Long Pause Break", self._long_pause_s)
+        bl.addWidget(self._cleanup_card)
         bl.addStretch(1)
 
         scroll.setWidget(body)
@@ -822,14 +839,17 @@ class SettingsDialog(QDialog):
         if ready_version:
             self._update_ready_version = ready_version
             self._check_updates_btn.setText("Restart to Update")
+            self._check_updates_btn.set_accent(True)
             self._check_updates_btn.setEnabled(True)
         elif checking:
             self._update_ready_version = None
             self._check_updates_btn.setText("Checking...")
+            self._check_updates_btn.set_accent(False)
             self._check_updates_btn.setEnabled(False)
         else:
             self._update_ready_version = None
             self._check_updates_btn.setText("Check for Updates")
+            self._check_updates_btn.set_accent(False)
             self._check_updates_btn.setEnabled(True)
 
     def _on_asr_engine_changed(self) -> None:
