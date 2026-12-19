@@ -957,6 +957,8 @@ class StreamingSession:
     SEAL_AFTER_SILENCE_S = 10.0
     MAX_ACTIVE_CHUNK_S = 24.0
     CHUNK_OVERLAP_S = 3.5
+    HIDDEN_BG_CHUNK_S = 45.0
+    HIDDEN_BG_OVERLAP_S = 4.5
     PAUSE_IDLE_AFTER_S = 1.2
     PARTIAL_INTERVAL_S = 0.55
 
@@ -967,11 +969,13 @@ class StreamingSession:
         on_partial: Callable[[str, str], None] | None = None,
         on_partial_styled: Callable[[str, str, int], None] | None = None,
         live_preview_enabled: bool = True,
+        on_committed_words: Callable[[list[WordSpan]], None] | None = None,
     ) -> None:
         self._recorder = recorder
         self._engine = engine
         self._on_partial = on_partial
         self._on_partial_styled = on_partial_styled
+        self._on_committed_words = on_committed_words
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1060,10 +1064,12 @@ class StreamingSession:
         *,
         overlap_tail: bool = False,
         keep_speech_active: bool = True,
+        overlap_s: float | None = None,
     ) -> None:
         with self._live_lock:
             start_sample = self._active_start_sample
             last_speech_sample = self._last_speech_sample
+        effective_overlap_s = self.CHUNK_OVERLAP_S if overlap_s is None else float(overlap_s)
         audio_slice, actual_end = self._recorder.get_audio_slice(start_sample, end_sample)
         offset_s = start_sample / float(SAMPLE_RATE)
         prompt = self._recent_prompt()
@@ -1075,19 +1081,21 @@ class StreamingSession:
                 initial_prompt=prompt,
                 fast_partial=False,
             )
+        committed_copy: list[WordSpan] | None = None
         with self._live_lock:
             if words:
                 if self._committed_words and offset_s < self._committed_words[-1].end_s:
                     self._committed_words = stitch_overlapping_words(self._committed_words, words, offset_s)
                 else:
                     self._committed_words.extend(words)
-            if overlap_tail and actual_end > int(SAMPLE_RATE * self.CHUNK_OVERLAP_S):
+                committed_copy = list(self._committed_words)
+            if overlap_tail and actual_end > int(SAMPLE_RATE * effective_overlap_s):
                 if last_speech_sample > start_sample:
                     anchor_end = min(actual_end, max(start_sample, last_speech_sample + int(SAMPLE_RATE * 0.35)))
                 else:
                     anchor_end = actual_end
                 min_forward = min(actual_end, start_sample + int(SAMPLE_RATE * 2.0))
-                new_start = max(min_forward, anchor_end - int(SAMPLE_RATE * self.CHUNK_OVERLAP_S))
+                new_start = max(min_forward, anchor_end - int(SAMPLE_RATE * effective_overlap_s))
                 self._active_start_sample = min(actual_end, new_start)
                 self._speech_detected_in_active = bool(keep_speech_active)
                 self._last_speech_ts = time.monotonic()
@@ -1098,6 +1106,11 @@ class StreamingSession:
                 self._speech_detected_in_active = False
                 self._final_pause_partial_emitted = True
             self._active_has_words = False
+        if committed_copy is not None and self._on_committed_words is not None:
+            try:
+                self._on_committed_words(committed_copy)
+            except Exception:
+                pass
         self._emit_preview([])
 
     def _loop(self) -> None:
@@ -1135,6 +1148,15 @@ class StreamingSession:
 
             if not live_on:
                 if hasattr(self._engine, "transcribe_full_audio"):
+                    if speech_active and active_s >= self.HIDDEN_BG_CHUNK_S:
+                        if self._stop_event.is_set():
+                            break
+                        self._commit_slice(
+                            total,
+                            overlap_tail=True,
+                            keep_speech_active=True,
+                            overlap_s=self.HIDDEN_BG_OVERLAP_S,
+                        )
                     continue
                 if speech_active and active_s >= self.MAX_ACTIVE_CHUNK_S:
                     if self._stop_event.is_set():
