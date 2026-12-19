@@ -53,7 +53,7 @@ CLEANUP_SYSTEM_PROMPT = (
     "4. NEVER paraphrase, summarize, formalize, swap ordinary words for synonyms, drop meaningful content words (like 'graph' or 'and see'), or censor/soften profanity.\n"
     "5. Strip EVERY hesitation (um, uh, er, erm, hmm, while preserving affirmative 'Mm-hmm.') and remove spoken filler padding ('you know', 'I mean', filler 'like') aggressively whenever the sentence reads more cleanly without it, keeping only meaningful uses.\n"
     "6. Collapse ALL immediate stutters, repeated words/phrases, and abandoned false starts, keeping ONLY the speaker's final intended phrasing. When the speaker backtracks ('not X, Y', 'actually wait no, ...') or explicitly retracts a throwaway remark ('never mind, forget that', 'scratch that', 'ignore what I just said'), DELETE BOTH the retracted remark AND the retraction phrase completely.\n"
-    "7. Fix clear phonetic ASR mishears and context-wrong homophones proven by surrounding sentences or read-only Active Context (software, library, and CLI names, UI terms, homophones). When the speaker spells a word letter by letter (e.g. 'B-L-Y-X' or 'B L Y X'), assemble those exact spelled letters into the target word and remove the spoken letter sequence. Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
+    "7. Fix clear phonetic ASR mishears and context-wrong homophones proven by surrounding sentences, read-only Active Context, Inferred Domain Context, or Learned Glossary (software, library, and CLI names, UI terms, homophones). When surrounding cues show the speaker is clarifying how to spell a word or name (e.g. 'spelled B-L-Y-X' or space-separated letters like 'L U C I D E lucid'), assemble those EXACT spoken letters in exact order without dropping or altering any letter into the target word (e.g. 'Lucide') and remove the spoken letter sequence and duplicate misheard word. Conversely, when the speaker is dictating an intentional ID, SKU, acronym, or reference code rather than spelling a word, preserve it as an uppercase letter or alphanumeric code. Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
     "8. Separate paragraphs with an actual blank line to break multi-topic dictations into clean, scannable paragraphs roughly every 80 to 160 words whenever the speaker shifts to a new feature, UI section, or point. Keep short single-topic dictations as one paragraph. Never use em dashes (use commas, colons, or periods instead).\n"
     "\nExamples:\n"
     "Input:\nTranscript:\n"
@@ -193,16 +193,108 @@ _PATCH_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+DOMAIN_PRIME_SYSTEM_PROMPT = (
+    "You are a predictive terminology analyst for spoken dictation transcripts.\n"
+    "Given a transcript excerpt (and optional read-only Active Context), identify the specific topic/domain "
+    "and predict 8 to 14 high-signal canonical domain terms that speech-to-text frequently mishears in this exact ecosystem: "
+    "popular libraries, frameworks, CLI tools, canonical UI/system states and controls that collide with homophones, "
+    "and the true canonical spelling of any phonetically misheard proper noun or library spotted in the excerpt.\n"
+    "Strict rules:\n"
+    "- Output ONLY valid JSON matching the schema.\n"
+    "- Keep 'topic' concise (under 120 chars).\n"
+    "- NEVER copy ordinary English phrases from the excerpt (such as 'first-class citizen', 'default data', 'recommended way', 'screen edge').\n"
+    "- NEVER copy unverified lowercase ASR mishears verbatim (such as 'lucid icon library'); emit their true canonical spelling instead.\n"
+    "- Include only concrete canonical domain terms (2 to 48 chars each), zero generic filler words."
+)
+
+_DOMAIN_PRIME_FEWSHOT_U = (
+    "Transcript:\n"
+    "we checked the pod logs in cube control and the helm chart failed during the roll out on our staging cluster"
+)
+_DOMAIN_PRIME_FEWSHOT_A = json.dumps(
+    {
+        "topic": "Kubernetes deployment and cluster debugging",
+        "terms": [
+            "kubectl",
+            "Helm",
+            "Kubernetes",
+            "kubeconfig",
+            "ingress",
+            "ConfigMap",
+            "DaemonSet",
+            "StatefulSet",
+            "rollout",
+            "stdout",
+            "stderr",
+            "YAML",
+        ],
+    }
+)
+
+_DOMAIN_PRIME_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "topic": {"type": "string", "minLength": 1, "maxLength": 120},
+        "terms": {
+            "type": "array",
+            "maxItems": 15,
+            "items": {"type": "string", "minLength": 2, "maxLength": 48},
+        },
+    },
+    "required": ["topic", "terms"],
+    "additionalProperties": False,
+}
+
+GLOSSARY_EXTRACT_SYSTEM_PROMPT = (
+    "You extract newly clarified custom terms from spoken dictation so the app remembers their spelling.\n"
+    "From the raw transcript and cleaned transcript, extract ONLY genuinely niche proper nouns, custom project/brand names, "
+    "or technical libraries that the speaker explicitly spelled out letter by letter OR explicitly named/clarified in this recording.\n"
+    "For each term, provide a concise 3 to 7 word context hint describing what it is in this conversation.\n"
+    "Strict rules:\n"
+    "- Output ONLY valid JSON matching the schema.\n"
+    "- When the raw transcript contains a letter-by-letter spelling (such as 'L U C I D E' or 'K-E-S-T-R-E-L'), assemble those exact spoken letters in order with canonical capitalization ('Lucide', 'Kestrel') and NEVER revert to an ordinary English look-alike word ('lucid').\n"
+    "- NEVER extract ordinary lowercase English words, generic UI nouns (such as button, tooltip, modal, chat, icon, window, menu), or unverified ASR mishears (like 'lucid' for 'Lucide' or 'violin' for 'Votlin').\n"
+    "- Extract only canonical proper nouns, custom project/brand names, or technical libraries.\n"
+    "- Return {\"entries\": []} if the speaker did not clarify any niche proper term."
+)
+
+_GLOSSARY_EXTRACT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "entries": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "term": {"type": "string", "minLength": 2, "maxLength": 48},
+                    "hint": {"type": "string", "minLength": 3, "maxLength": 80},
+                },
+                "required": ["term", "hint"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["entries"],
+    "additionalProperties": False,
+}
+
+_GLOSSARY_LEARN_CUE_RE = re.compile(
+    r"(?:\b[A-Z](?:[\s-]+[A-Z]){2,}\b|\b(?:spelled|spelling|called|named|library|framework|pronounced)\b)",
+    re.IGNORECASE,
+)
+
 RECONCILE_SYSTEM_PROMPT = (
     "You are a precision global transcript reconciler reviewing a full cleaned transcript assembled from sequential blocks.\n"
     "Emit ONLY a JSON object with minimal exact search-and-replace edits for:\n"
     "1. Retroactive spelling or proper-name clarifications where the speaker spells or clarifies a term later.\n"
-    "2. Cross-block context-provable ASR homophones, wrong-word slips, and software, UI, or library name mishears proven by surrounding sentences or Active Context.\n"
+    "2. Context-provable ASR homophones, wrong-word slips, and domain/library/UI terms cross-checked against surrounding sentences, Inferred Domain Context, and Learned Glossary.\n"
     "3. Broken mid-phrase periods, mis-split clause boundaries, block-boundary seam glitches, and duplicated words across a seam.\n"
     "4. Leftover standalone hesitation fillers, discourse fillers such as you know, or immediate word stutters.\n"
     "5. Missed explicit retractions where the speaker tells you to forget or disregard an immediately preceding remark, replacing both the retracted remark and retraction phrase with an empty string.\n"
     "Strict rules:\n"
     "- Keep 'find' SHORT (1 to 8 words, except explicit retraction deletions; NEVER rewrite whole sentences).\n"
+    "- NEVER rewrite grammar, voice (active/passive), or button labels, and NEVER drop valid clauses.\n"
     "- Every 'find' MUST appear verbatim in the user's final Transcript and MUST differ from 'replace'.\n"
     "- Never invent strings not present in the Transcript. Never censor profanity. Never use em dashes.\n"
     '- Output {"edits": []} if no genuine errors exist.'
@@ -460,12 +552,15 @@ def _is_valid_surgical_edit(
     # Trim matching leading/trailing words to isolate the changed core
     f_toks = [t for t in re.split(r"\s+", find.strip()) if t]
     r_toks = [t for t in re.split(r"\s+", replace.strip()) if t]
+    def _tok_key(tok: str) -> str:
+        return re.sub(r"[^a-z0-9']", "", tok.lower())
+
     lo = 0
-    while lo < len(f_toks) and lo < len(r_toks) and f_toks[lo] == r_toks[lo]:
+    while lo < len(f_toks) and lo < len(r_toks) and _tok_key(f_toks[lo]) == _tok_key(r_toks[lo]):
         lo += 1
     f_rem = f_toks[lo:]
     r_rem = r_toks[lo:]
-    while f_rem and r_rem and f_rem[-1] == r_rem[-1]:
+    while f_rem and r_rem and _tok_key(f_rem[-1]) == _tok_key(r_rem[-1]):
         f_rem.pop()
         r_rem.pop()
 
@@ -590,7 +685,15 @@ def validate_and_apply_patches(
                     applied.append((find, replace))
                     continue
         else:
-            out_parts.append(replace)
+            if (
+                find.endswith(" ")
+                and not replace.endswith((" ", "\n"))
+                and end < len(text)
+                and not text[end].isspace()
+            ):
+                out_parts.append(replace + " ")
+            else:
+                out_parts.append(replace)
         cursor = end
         applied.append((find, replace))
     out_parts.append(text[cursor:])
@@ -604,6 +707,25 @@ def validate_and_apply_patches(
     return patched_out, applied, rejected
 
 
+def _vocab_base_term(entry: str) -> str:
+    text = str(entry or "").strip()
+    if " (" in text and text.endswith(")"):
+        return text.split(" (", 1)[0].strip()
+    return text
+
+
+def _collect_domain_compact(domain_terms: list[str] | tuple[str, ...] | None) -> set[str]:
+    compact: set[str] = set()
+    for term in domain_terms or ():
+        for tok in re.findall(r"[A-Za-z0-9]+", str(term).lower()):
+            if len(tok) >= 2:
+                compact.add(tok)
+        joined = re.sub(r"[^a-z0-9]", "", str(term).lower())
+        if len(joined) >= 2:
+            compact.add(joined)
+    return compact
+
+
 def _is_valid_reconcile_edit(
     find: str,
     replace: str,
@@ -611,6 +733,7 @@ def _is_valid_reconcile_edit(
     full_text: str,
     ctx_terms: set[str],
     vocab_compact: set[str],
+    domain_compact: set[str] | None = None,
 ) -> tuple[bool, str]:
     if not find:
         return False, "empty"
@@ -621,9 +744,9 @@ def _is_valid_reconcile_edit(
 
     f_words = find.split()
     r_words = replace.split()
-    is_retraction_del = not r_words and bool(_RETRACTION_CUE_RE.search(find))
-    max_words = 45 if is_retraction_del else 24
-    max_chars = 360 if is_retraction_del else 240
+    has_retraction = bool(_RETRACTION_CUE_RE.search(find))
+    max_words = 45 if has_retraction else 12
+    max_chars = 360 if has_retraction else 120
     if len(f_words) > max_words or len(find) > max_chars:
         return False, "span_too_long"
 
@@ -655,12 +778,15 @@ def _is_valid_reconcile_edit(
     # Trim matching leading/trailing words to isolate the changed core
     f_toks = [t for t in re.split(r"\s+", find.strip()) if t]
     r_toks = [t for t in re.split(r"\s+", replace.strip()) if t]
+    def _tok_key(tok: str) -> str:
+        return re.sub(r"[^a-z0-9']", "", tok.lower())
+
     lo = 0
-    while lo < len(f_toks) and lo < len(r_toks) and f_toks[lo] == r_toks[lo]:
+    while lo < len(f_toks) and lo < len(r_toks) and _tok_key(f_toks[lo]) == _tok_key(r_toks[lo]):
         lo += 1
     f_rem = f_toks[lo:]
     r_rem = r_toks[lo:]
-    while f_rem and r_rem and f_rem[-1] == r_rem[-1]:
+    while f_rem and r_rem and _tok_key(f_rem[-1]) == _tok_key(r_rem[-1]):
         f_rem.pop()
         r_rem.pop()
 
@@ -721,9 +847,11 @@ def _is_valid_reconcile_edit(
             rt_alnum = re.sub(r"[^a-z0-9]", "", rt_clean.lower())
             if not rt_alnum or rt_alnum in _GLUE_WORDS:
                 continue
-            if rt_alnum in vocab_compact or rt_alnum in ctx_terms:
+            if (rt_alnum in vocab_compact or rt_alnum in ctx_terms) and ratio >= 0.45:
                 continue
             if _token_looks_similar(f_alnum, rt_alnum):
+                continue
+            if domain_compact and rt_alnum in domain_compact and ratio >= 0.45:
                 continue
             is_distinct_term = bool(
                 rt_clean
@@ -757,16 +885,18 @@ def validate_and_apply_reconcile_patches(
     *,
     context: Any | None = None,
     vocabulary: list[str] | tuple[str, ...] | None = None,
+    domain_terms: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[str, list[tuple[str, str]], list[tuple[str, str, str]]]:
     """Validate global reconciliation patches allowing multi-match term fixes and seam repairs."""
     if not text or not raw_edits:
         return text, [], []
 
     vocab_compact = {
-        re.sub(r"[^a-z0-9]", "", str(v).lower())
+        re.sub(r"[^a-z0-9]", "", _vocab_base_term(str(v)).lower())
         for v in (vocabulary or [])
-        if str(v).strip()
+        if _vocab_base_term(str(v))
     }
+    domain_compact = _collect_domain_compact(domain_terms)
     ctx_terms = _collect_context_terms(context, vocabulary)
     total_words = max(1, len(text.split()))
     total_chars = max(1, len(text))
@@ -800,6 +930,7 @@ def validate_and_apply_reconcile_patches(
             full_text=text,
             ctx_terms=ctx_terms,
             vocab_compact=vocab_compact,
+            domain_compact=domain_compact,
         )
         if not ok:
             rejected.append((find, replace, reason))
@@ -875,7 +1006,15 @@ def validate_and_apply_reconcile_patches(
                     applied.append((find, replace))
                     continue
         else:
-            out_parts.append(replace)
+            if (
+                find.endswith(" ")
+                and not replace.endswith((" ", "\n"))
+                and end < len(text)
+                and not text[end].isspace()
+            ):
+                out_parts.append(replace + " ")
+            else:
+                out_parts.append(replace)
         cursor = end
         applied.append((find, replace))
     out_parts.append(text[cursor:])
@@ -1733,8 +1872,10 @@ def format_cleanup_user_message(
     context: Any | None = None,
     prior_context: str = "",
     vocabulary: list[str] | tuple[str, ...] | None = None,
+    domain_topic: str = "",
+    domain_terms: list[str] | tuple[str, ...] | None = None,
 ) -> str:
-    """Serialize read-only active window/caret context, custom vocab, and annotated transcript."""
+    """Serialize read-only active window/caret context, domain brief, glossary, and annotated transcript."""
     sections: list[str] = []
     if context is not None:
         ctx_lines: list[str] = []
@@ -1755,10 +1896,30 @@ def format_cleanup_user_message(
                 "[Active Context (read-only reference, never copy into output)]\n" + "\n".join(ctx_lines)
             )
 
+    clean_topic = str(domain_topic or "").strip()
+    clean_dterms = [str(t).strip() for t in (domain_terms or ()) if str(t).strip()][:20]
+    if clean_topic or clean_dterms:
+        d_lines: list[str] = []
+        if clean_topic:
+            d_lines.append(f"Topic: {clean_topic}")
+        if clean_dterms:
+            d_lines.append("Likely domain terms: " + ", ".join(clean_dterms))
+        sections.append(
+            "[Inferred Domain Context (read-only reference for resolving phonetic mishears only; never inject unrelated terms)]\n"
+            + "\n".join(d_lines)
+        )
+
     if vocabulary:
         cleaned_v = [str(v).strip() for v in vocabulary if str(v).strip()]
         if cleaned_v:
-            sections.append("Custom vocabulary: " + ", ".join(cleaned_v[:40]))
+            has_hints = any(" (" in v and v.endswith(")") for v in cleaned_v)
+            if has_hints:
+                sections.append(
+                    "Learned glossary (only map a phonetic mishear when BOTH the sound and sentence context match the hint): "
+                    + ", ".join(cleaned_v[:40])
+                )
+            else:
+                sections.append("Custom vocabulary: " + ", ".join(cleaned_v[:40]))
 
     if prior_context and prior_context.strip():
         sections.append(f"Prior chunk (read-only continuity): {prior_context.strip()[-250:]}")
@@ -1841,13 +2002,20 @@ def _normalize_for_alignment(text: str) -> list[str]:
 def _collect_context_terms(
     context: Any | None,
     vocabulary: list[str] | tuple[str, ...] | None,
+    domain_terms: list[str] | tuple[str, ...] | None = None,
 ) -> set[str]:
     terms: set[str] = set()
     if vocabulary:
         for v in vocabulary:
-            al = re.sub(r"[^a-z0-9]", "", str(v).lower())
+            base = _vocab_base_term(str(v))
+            al = re.sub(r"[^a-z0-9]", "", base.lower())
             if al:
                 terms.add(al)
+            for tok in re.findall(r"[A-Za-z0-9]+", base.lower()):
+                if len(tok) >= 2:
+                    terms.add(tok)
+    if domain_terms:
+        terms.update(_collect_domain_compact(domain_terms))
     if context is not None:
         for field_name in ("app_name", "window_title", "control_name", "text_before_caret"):
             val = str(getattr(context, field_name, "") or "")
@@ -1889,6 +2057,7 @@ def verify_cleaned_transcript(
     *,
     context: Any | None = None,
     vocabulary: list[str] | tuple[str, ...] | None = None,
+    domain_terms: list[str] | tuple[str, ...] | None = None,
 ) -> VerificationResult:
     """Audit full-context LLM output against raw ASR words to block drift, censoring, and chatter."""
     raw_clean = (raw_text or "").strip()
@@ -1959,7 +2128,7 @@ def verify_cleaned_transcript(
             if euphs and (euphs & (clean_tok_set - raw_tok_set)) and root not in clean_prof:
                 return VerificationResult(ok=False, text=raw_clean, notes=["profanity_censored"], drift_ratio=1.0)
 
-    ctx_terms = _collect_context_terms(context, vocabulary)
+    ctx_terms = _collect_context_terms(context, vocabulary, domain_terms)
     sm = difflib.SequenceMatcher(None, raw_norm, clean_norm, autojunk=False)
     unjustified = 0
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -2055,6 +2224,160 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             f"<|im_start|>assistant\n{assistant_prefix}"
         )
 
+    def infer_domain_brief(
+        self,
+        sample_text: str,
+        *,
+        context: Any | None = None,
+        timeout_s: float = 8.0,
+    ) -> tuple[str, list[str]]:
+        """Infer a concise topic and high-probability domain term list for phonetic disambiguation."""
+        words = (sample_text or "").split()
+        if len(words) < 25:
+            return "", []
+        if not self.is_loaded and not self.load():
+            return "", []
+        port = self._server.current_port()
+        if not port:
+            return "", []
+
+        if len(words) > 550:
+            excerpt = " ".join(words[:250] + ["..."] + words[-300:])
+        else:
+            excerpt = " ".join(words)
+        user_msg = format_cleanup_user_message(excerpt, context=context)
+        is_qwen3 = "qwen3" in (self.filename or "").lower()
+        assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
+        prompt = (
+            f"<|im_start|>system\n{DOMAIN_PRIME_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{_DOMAIN_PRIME_FEWSHOT_U}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}{_DOMAIN_PRIME_FEWSHOT_A}<|im_end|>\n"
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}"
+        )
+        payload = json.dumps(
+            {
+                "prompt": prompt,
+                "temperature": 0.0,
+                "repeat_penalty": 1.08,
+                "n_predict": 180,
+                "stop": ["<|im_end|>", "<|endoftext|>"],
+                "cache_prompt": True,
+                "json_schema": _DOMAIN_PRIME_SCHEMA,
+            }
+        ).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+        try:
+            conn.request("POST", "/completion", body=payload, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            raw_body = resp.read()
+            if resp.status != 200:
+                return "", []
+            data = json.loads(raw_body.decode("utf-8"))
+            self._server.touch()
+            content = _THINK_BLOCK_RE.sub("", str(data.get("content", "") or "")).strip()
+            parsed = json.loads(content)
+            if not isinstance(parsed, dict):
+                return "", []
+            topic = " ".join(str(parsed.get("topic") or "").split()).strip()[:120]
+            raw_terms = parsed.get("terms")
+            terms: list[str] = []
+            seen: set[str] = set()
+            if isinstance(raw_terms, list):
+                for item in raw_terms:
+                    t = " ".join(str(item or "").split()).strip()
+                    key = t.lower()
+                    if 2 <= len(t) <= 48 and key not in seen:
+                        seen.add(key)
+                        terms.append(t)
+                        if len(terms) >= 15:
+                            break
+            return topic, terms
+        except Exception as exc:
+            _LOG.warning("Domain brief inference skipped: %s", exc)
+            return "", []
+        finally:
+            conn.close()
+
+    def extract_glossary_candidates(
+        self,
+        raw_text: str,
+        cleaned_text: str,
+        *,
+        context: Any | None = None,
+        timeout_s: float = 10.0,
+    ) -> list[tuple[str, str]]:
+        """Extract newly spelled or explicitly clarified niche proper terms with short context hints."""
+        if not raw_text or not _GLOSSARY_LEARN_CUE_RE.search(raw_text):
+            return []
+        if not self.is_loaded:
+            return []
+        port = self._server.current_port()
+        if not port:
+            return []
+
+        raw_excerpt = " ".join(raw_text.split()[:1200])
+        clean_excerpt = " ".join((cleaned_text or "").split()[:1200])
+        ctx_block = ""
+        if context is not None:
+            app = str(getattr(context, "app_name", "") or "").strip()
+            win = str(getattr(context, "window_title", "") or "").strip()
+            if app or win:
+                ctx_block = f"Active Context: App={app} Window={win}\n\n"
+        user_msg = f"{ctx_block}Raw transcript:\n{raw_excerpt}\n\nCleaned transcript:\n{clean_excerpt}"
+        is_qwen3 = "qwen3" in (self.filename or "").lower()
+        assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
+        prompt = (
+            f"<|im_start|>system\n{GLOSSARY_EXTRACT_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            f"<|im_start|>assistant\n{assistant_prefix}"
+        )
+        payload = json.dumps(
+            {
+                "prompt": prompt,
+                "temperature": 0.0,
+                "repeat_penalty": 1.08,
+                "n_predict": 200,
+                "stop": ["<|im_end|>", "<|endoftext|>"],
+                "cache_prompt": True,
+                "json_schema": _GLOSSARY_EXTRACT_SCHEMA,
+            }
+        ).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+        try:
+            conn.request("POST", "/completion", body=payload, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            raw_body = resp.read()
+            if resp.status != 200:
+                return []
+            data = json.loads(raw_body.decode("utf-8"))
+            self._server.touch()
+            content = _THINK_BLOCK_RE.sub("", str(data.get("content", "") or "")).strip()
+            parsed = json.loads(content)
+            raw_entries = parsed.get("entries") if isinstance(parsed, dict) else []
+            if not isinstance(raw_entries, list):
+                return []
+            out: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            for item in raw_entries[:5]:
+                if not isinstance(item, dict):
+                    continue
+                term = " ".join(str(item.get("term") or "").split()).strip()
+                hint = " ".join(str(item.get("hint") or "").split()).strip()
+                if not term or not hint:
+                    continue
+                tl = term.lower()
+                if tl in _GLUE_WORDS or tl in _PROFANITY_ROOTS or tl in seen:
+                    continue
+                seen.add(tl)
+                out.append((term, hint))
+            return out
+        except Exception as exc:
+            _LOG.warning("Glossary extraction skipped: %s", exc)
+            return []
+        finally:
+            conn.close()
+
     def _clean_chunk(
         self,
         annotated_chunk: str,
@@ -2065,12 +2388,16 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 25.0,
         extra_instruction: str = "",
+        domain_topic: str = "",
+        domain_terms: list[str] | tuple[str, ...] | None = None,
     ) -> str:
         user_msg = format_cleanup_user_message(
             annotated_chunk,
             context=context,
             prior_context=prior_context,
             vocabulary=vocabulary,
+            domain_topic=domain_topic,
+            domain_terms=domain_terms,
         )
         prompt = self._build_prompt(user_msg, extra_instruction=extra_instruction)
         in_words = max(1, len(annotated_chunk.split()))
@@ -2120,6 +2447,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         prior_context: str = "",
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 25.0,
+        domain_topic: str = "",
+        domain_terms: list[str] | tuple[str, ...] | None = None,
     ) -> str:
         """Run a focused Pass 2 copy-edit on punctuated >=60w blocks with over-trim and profanity guards."""
         p1_words = p1_text.split()
@@ -2130,6 +2459,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             context=context,
             prior_context=prior_context,
             vocabulary=vocabulary,
+            domain_topic=domain_topic,
+            domain_terms=domain_terms,
         )
         is_qwen3 = "qwen3" in (self.filename or "").lower()
         assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
@@ -2165,7 +2496,9 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
 
         if not p2_out:
             return p1_text
-        ver2 = verify_cleaned_transcript(raw_chunk, p2_out, context=context, vocabulary=vocabulary)
+        ver2 = verify_cleaned_transcript(
+            raw_chunk, p2_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+        )
         if not ver2.ok:
             return p1_text
         has_retract = bool(_RETRACTION_CUE_RE.search(p1_text))
@@ -2183,6 +2516,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         context: Any | None = None,
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 15.0,
+        domain_topic: str = "",
+        domain_terms: list[str] | tuple[str, ...] | None = None,
     ) -> LookbackResult:
         """Run one fast global JSON-patch reconciliation pass over an assembled transcript."""
         t0 = time.monotonic()
@@ -2226,6 +2561,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             assembled_text,
             context=context,
             vocabulary=vocabulary,
+            domain_topic=domain_topic,
+            domain_terms=domain_terms,
         )
         prompt = self._build_reconcile_prompt(user_msg)
         payload = json.dumps(
@@ -2255,6 +2592,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
                 raw_edits,
                 context=context,
                 vocabulary=vocabulary,
+                domain_terms=domain_terms,
             )
             return LookbackResult(
                 text=patched,
@@ -2285,6 +2623,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         timeout_s: float = 25.0,
         allow_polish: bool = True,
         extra_instruction: str = "",
+        domain_topic: str = "",
+        domain_terms: list[str] | tuple[str, ...] | None = None,
     ) -> str:
         """Clean a full pause-annotated transcript, chunking only above ~280 words."""
         if not annotated_text or not annotated_text.strip():
@@ -2310,6 +2650,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
                 vocabulary=vocabulary,
                 timeout_s=timeout_s,
                 extra_instruction=extra_instruction,
+                domain_topic=domain_topic,
+                domain_terms=domain_terms,
             )
             if cleaned_ch:
                 polished_ch = (
@@ -2321,6 +2663,8 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
                         prior_context=prior_ctx,
                         vocabulary=vocabulary,
                         timeout_s=timeout_s,
+                        domain_topic=domain_topic,
+                        domain_terms=domain_terms,
                     )
                     if allow_polish
                     else cleaned_ch
@@ -2638,8 +2982,24 @@ class TwoStageCleanupPipeline:
             )
 
         annotated = build_annotated_transcript(raw_text, words=words)
+        domain_topic = ""
+        domain_terms: list[str] = []
+        if len(raw_text.split()) >= 80 and hasattr(self._engine, "infer_domain_brief"):
+            try:
+                domain_topic, domain_terms = self._engine.infer_domain_brief(raw_text, context=context)
+            except Exception as exc:
+                _LOG.warning("Domain brief failed in clean_final: %s", exc)
         try:
-            llm_out = self._engine.clean(annotated, context=context, vocabulary=vocabulary)
+            if domain_topic or domain_terms:
+                llm_out = self._engine.clean(
+                    annotated,
+                    context=context,
+                    vocabulary=vocabulary,
+                    domain_topic=domain_topic,
+                    domain_terms=domain_terms,
+                )
+            else:
+                llm_out = self._engine.clean(annotated, context=context, vocabulary=vocabulary)
         except Exception as exc:
             _LOG.warning("Full-context cleanup LLM failed, falling back to spaCy: %s", exc)
             spacy_res = self._spacy.clean(raw_text, words=words, pause_s=pause_s, long_pause_s=long_pause_s)
@@ -2650,22 +3010,38 @@ class TwoStageCleanupPipeline:
                 elapsed_s=time.monotonic() - t0,
             )
 
-        ver = verify_cleaned_transcript(raw_text, llm_out, context=context, vocabulary=vocabulary)
+        ver = verify_cleaned_transcript(
+            raw_text, llm_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+        )
         if not ver.ok and "punctuation_collapse" in ver.notes:
             _LOG.info("Retrying cleanup once after punctuation_collapse")
             extra_msg = "IMPORTANT: Restore full natural commas, periods, and question marks throughout."
             try:
-                retry_out = self._engine.clean(
-                    annotated,
-                    context=context,
-                    vocabulary=vocabulary,
-                    extra_instruction=extra_msg,
+                if domain_topic or domain_terms:
+                    retry_out = self._engine.clean(
+                        annotated,
+                        context=context,
+                        vocabulary=vocabulary,
+                        extra_instruction=extra_msg,
+                        domain_topic=domain_topic,
+                        domain_terms=domain_terms,
+                    )
+                else:
+                    retry_out = self._engine.clean(
+                        annotated,
+                        context=context,
+                        vocabulary=vocabulary,
+                        extra_instruction=extra_msg,
+                    )
+                ver = verify_cleaned_transcript(
+                    raw_text, retry_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
                 )
-                ver = verify_cleaned_transcript(raw_text, retry_out, context=context, vocabulary=vocabulary)
             except TypeError:
                 try:
                     retry_out = self._engine.clean(annotated, context=context, vocabulary=vocabulary)
-                    ver = verify_cleaned_transcript(raw_text, retry_out, context=context, vocabulary=vocabulary)
+                    ver = verify_cleaned_transcript(
+                        raw_text, retry_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+                    )
                 except Exception as exc:
                     _LOG.warning("Punctuation retry failed: %s", exc)
             except Exception as exc:
@@ -2688,6 +3064,25 @@ class TwoStageCleanupPipeline:
             guardrail_notes=f"tier:{self._tier.tier}",
             elapsed_s=time.monotonic() - t0,
         )
+
+    def learn_glossary_terms(
+        self,
+        raw_text: str,
+        cleaned_text: str,
+        *,
+        context: Any | None = None,
+    ) -> list[tuple[str, str]]:
+        """Extract newly clarified contextual glossary terms when the GPU cleanup engine is already warm."""
+        if self._legacy_mode or self._engine is None or not self._engine.is_loaded:
+            return []
+        extractor = getattr(self._engine, "extract_glossary_candidates", None)
+        if not callable(extractor):
+            return []
+        try:
+            return list(extractor(raw_text, cleaned_text, context=context))
+        except Exception as exc:
+            _LOG.warning("Glossary learning skipped: %s", exc)
+            return []
 
 
 def _words_to_plain_local(words: list[Any]) -> str:
@@ -2766,6 +3161,8 @@ class RollingCleanupSession:
         self._latest_words: list[Any] = []
         self._cleaned_prefix_tokens: list[str] = []
         self._cleaned_chunks: list[str] = []
+        self._domain_topic = ""
+        self._domain_terms: list[str] = []
         self._spacy_block_fallbacks = 0
         self._aborted = False
         self._finalized = False
@@ -2824,6 +3221,8 @@ class RollingCleanupSession:
         context: Any | None,
         prior_context: str,
         vocabulary: list[str] | tuple[str, ...] | None,
+        domain_topic: str = "",
+        domain_terms: list[str] | tuple[str, ...] | None = None,
     ) -> VerificationResult | None:
         engine = self._pipeline._engine
         if engine is None:
@@ -2833,28 +3232,53 @@ class RollingCleanupSession:
             return VerificationResult(ok=True, text="", notes=[], drift_ratio=0.0)
         annotated = build_annotated_transcript(raw_slice, words=slice_words)
         try:
-            llm_out = engine.clean(
-                annotated,
-                context=context,
-                prior_context=prior_context,
-                vocabulary=vocabulary,
-            )
-        except Exception as exc:
-            _LOG.warning("Rolling cleanup block failed: %s", exc)
-            return None
-
-        ver = verify_cleaned_transcript(raw_slice, llm_out, context=context, vocabulary=vocabulary)
-        if not ver.ok and "punctuation_collapse" in ver.notes:
-            extra_msg = "IMPORTANT: Restore full natural commas, periods, and question marks throughout."
-            try:
-                retry_out = engine.clean(
+            if domain_topic or domain_terms:
+                llm_out = engine.clean(
                     annotated,
                     context=context,
                     prior_context=prior_context,
                     vocabulary=vocabulary,
-                    extra_instruction=extra_msg,
+                    domain_topic=domain_topic,
+                    domain_terms=domain_terms,
                 )
-                ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+            else:
+                llm_out = engine.clean(
+                    annotated,
+                    context=context,
+                    prior_context=prior_context,
+                    vocabulary=vocabulary,
+                )
+        except Exception as exc:
+            _LOG.warning("Rolling cleanup block failed: %s", exc)
+            return None
+
+        ver = verify_cleaned_transcript(
+            raw_slice, llm_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+        )
+        if not ver.ok and "punctuation_collapse" in ver.notes:
+            extra_msg = "IMPORTANT: Restore full natural commas, periods, and question marks throughout."
+            try:
+                if domain_topic or domain_terms:
+                    retry_out = engine.clean(
+                        annotated,
+                        context=context,
+                        prior_context=prior_context,
+                        vocabulary=vocabulary,
+                        extra_instruction=extra_msg,
+                        domain_topic=domain_topic,
+                        domain_terms=domain_terms,
+                    )
+                else:
+                    retry_out = engine.clean(
+                        annotated,
+                        context=context,
+                        prior_context=prior_context,
+                        vocabulary=vocabulary,
+                        extra_instruction=extra_msg,
+                    )
+                ver = verify_cleaned_transcript(
+                    raw_slice, retry_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+                )
             except TypeError:
                 try:
                     retry_out = engine.clean(
@@ -2863,7 +3287,9 @@ class RollingCleanupSession:
                         prior_context=prior_context,
                         vocabulary=vocabulary,
                     )
-                    ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+                    ver = verify_cleaned_transcript(
+                        raw_slice, retry_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+                    )
                 except Exception as exc:
                     _LOG.warning("Rolling punctuation retry failed: %s", exc)
             except Exception as exc:
@@ -2871,15 +3297,29 @@ class RollingCleanupSession:
         elif not ver.ok:
             extra_msg = "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."
             try:
-                retry_out = engine.clean(
-                    annotated,
-                    context=context,
-                    prior_context=prior_context,
-                    vocabulary=vocabulary,
-                    allow_polish=False,
-                    extra_instruction=extra_msg,
+                if domain_topic or domain_terms:
+                    retry_out = engine.clean(
+                        annotated,
+                        context=context,
+                        prior_context=prior_context,
+                        vocabulary=vocabulary,
+                        allow_polish=False,
+                        extra_instruction=extra_msg,
+                        domain_topic=domain_topic,
+                        domain_terms=domain_terms,
+                    )
+                else:
+                    retry_out = engine.clean(
+                        annotated,
+                        context=context,
+                        prior_context=prior_context,
+                        vocabulary=vocabulary,
+                        allow_polish=False,
+                        extra_instruction=extra_msg,
+                    )
+                ver = verify_cleaned_transcript(
+                    raw_slice, retry_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
                 )
-                ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
             except TypeError:
                 try:
                     retry_out = engine.clean(
@@ -2888,7 +3328,9 @@ class RollingCleanupSession:
                         prior_context=prior_context,
                         vocabulary=vocabulary,
                     )
-                    ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+                    ver = verify_cleaned_transcript(
+                        raw_slice, retry_out, context=context, vocabulary=vocabulary, domain_terms=domain_terms
+                    )
                 except Exception as exc:
                     _LOG.warning("Rolling faithfulness retry failed: %s", exc)
             except Exception as exc:
@@ -2919,6 +3361,8 @@ class RollingCleanupSession:
                     prior_ctx = self._cleaned_chunks[-1][-250:] if self._cleaned_chunks else ""
                     ctx = self._context
                     vocab = self._vocabulary
+                    d_topic = self._domain_topic
+                    d_terms = list(self._domain_terms)
 
                 if not engine.is_loaded:
                     if not engine.load():
@@ -2933,6 +3377,8 @@ class RollingCleanupSession:
                     context=ctx,
                     prior_context=prior_ctx,
                     vocabulary=vocab,
+                    domain_topic=d_topic,
+                    domain_terms=d_terms,
                 )
                 if self._cancel_event.is_set():
                     return
@@ -2954,15 +3400,42 @@ class RollingCleanupSession:
                     block_text = spacy_blk.text.strip()
                     used_spacy_fallback = True
 
+                chunk_count_after = 0
                 with self._lock:
                     if self._cancel_event.is_set() or self._aborted:
                         return
                     self._cleaned_prefix_tokens.extend(slice_tokens)
                     if block_text:
                         self._cleaned_chunks.append(block_text)
+                    chunk_count_after = len(self._cleaned_chunks)
                     if used_spacy_fallback:
                         self._spacy_block_fallbacks += 1
                     self._pipeline._last_used_ts = time.monotonic()
+
+                if (
+                    chunk_count_after in (1, 3)
+                    and not self._cancel_event.is_set()
+                    and hasattr(engine, "infer_domain_brief")
+                ):
+                    with self._lock:
+                        prime_sample = " ".join(self._cleaned_chunks[:3])
+                    try:
+                        topic_new, terms_new = engine.infer_domain_brief(prime_sample, context=ctx)
+                        if topic_new or terms_new:
+                            with self._lock:
+                                if topic_new:
+                                    self._domain_topic = topic_new
+                                merged = list(self._domain_terms)
+                                seen_t = {t.lower() for t in merged}
+                                for t in terms_new:
+                                    if t.lower() not in seen_t:
+                                        seen_t.add(t.lower())
+                                        merged.append(t)
+                                        if len(merged) >= 15:
+                                            break
+                                self._domain_terms = merged
+                    except Exception as exc:
+                        _LOG.warning("Rolling domain priming failed: %s", exc)
         finally:
             with self._lock:
                 if self._worker is threading.current_thread():
@@ -3000,6 +3473,8 @@ class RollingCleanupSession:
             prefix_tokens = list(self._cleaned_prefix_tokens)
             cleaned_chunks = list(self._cleaned_chunks)
             spacy_block_fallbacks = self._spacy_block_fallbacks
+            d_topic = self._domain_topic
+            d_terms = list(self._domain_terms)
 
         engine = self._pipeline._engine
         can_use_rolling = (
@@ -3041,6 +3516,8 @@ class RollingCleanupSession:
                 context=eff_ctx,
                 prior_context=prior_ctx,
                 vocabulary=eff_vocab,
+                domain_topic=d_topic,
+                domain_terms=d_terms,
             )
             if tail_ver is not None and tail_ver.ok:
                 if tail_ver.text.strip():
@@ -3055,11 +3532,27 @@ class RollingCleanupSession:
                 notes.append("rolling_tail_spacy")
 
         assembled = " ".join(ch for ch in cleaned_chunks if ch).strip()
-        reconcile_res = engine.reconcile(
-            assembled,
-            context=eff_ctx,
-            vocabulary=eff_vocab,
-        )
+        if d_topic or d_terms:
+            try:
+                reconcile_res = engine.reconcile(
+                    assembled,
+                    context=eff_ctx,
+                    vocabulary=eff_vocab,
+                    domain_topic=d_topic,
+                    domain_terms=d_terms,
+                )
+            except TypeError:
+                reconcile_res = engine.reconcile(
+                    assembled,
+                    context=eff_ctx,
+                    vocabulary=eff_vocab,
+                )
+        else:
+            reconcile_res = engine.reconcile(
+                assembled,
+                context=eff_ctx,
+                vocabulary=eff_vocab,
+            )
         if reconcile_res.applied_edits:
             notes.append(f"reconcile:{len(reconcile_res.applied_edits)}")
         guardrail_hit = bool(reconcile_res.rejected_edits) or (spacy_block_fallbacks > 0)
