@@ -62,6 +62,7 @@ from ptater.ui.theme import (  # noqa: F401
 _LOG = logging.getLogger("ptater")
 
 RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APPROVED_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 RUN_VALUE_NAME = "P-Tater"
 
 
@@ -71,21 +72,52 @@ def _linux_autostart_file() -> Path:
     return base / "autostart" / "p-tater.desktop"
 
 
-def set_autostart(enabled: bool, project_root: Path) -> None:
+def is_windows_startup_disabled_by_os() -> bool:
+    """Return True when Windows Startup Apps explicitly disabled the P-Tater Run entry."""
+    if sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _reg_type = winreg.QueryValueEx(key, RUN_VALUE_NAME)
+        if isinstance(val, (bytes, bytearray)) and len(val) > 0:
+            return val[0] not in (0x02, 0x06)
+    except OSError:
+        return False
+    return False
+
+
+def is_autostart_enabled() -> bool:
+    """Return True when OS-level autostart is registered and not disabled by Startup Apps."""
+    if sys.platform == "win32":
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+                val, _reg_type = winreg.QueryValueEx(key, RUN_VALUE_NAME)
+            if not isinstance(val, str) or not val.strip():
+                return False
+        except OSError:
+            return False
+        return not is_windows_startup_disabled_by_os()
+    if sys.platform.startswith("linux"):
+        return _linux_autostart_file().is_file()
+    return False
+
+
+def _windows_startup_command(project_root: Path) -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}"'
+    exe_path = project_root / "P-Tater.exe"
+    if exe_path.is_file():
+        return f'"{exe_path}"'
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    runner = pyw if pyw.is_file() else Path(sys.executable)
+    return f'"{runner}" -m ptater'
+
+
+def set_autostart(enabled: bool, project_root: Path, *, clear_startup_disabled: bool = False) -> None:
     """Register or remove sign-in autostart for Windows (HKCU Run) or Linux (XDG desktop file)."""
     if sys.platform == "win32":
-        if getattr(sys, "frozen", False):
-            cmd = f'"{Path(sys.executable)}"'
-        else:
-            exe_path = project_root / "P-Tater.exe"
-            if exe_path.is_file():
-                cmd = f'"{exe_path}"'
-            else:
-                pyw = Path(sys.executable).with_name("pythonw.exe")
-                runner = pyw if pyw.is_file() else Path(sys.executable)
-                cmd = f'"{runner}" -m ptater'
-
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        cmd = _windows_startup_command(project_root)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
                 winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
             else:
@@ -93,6 +125,11 @@ def set_autostart(enabled: bool, project_root: Path) -> None:
                     winreg.DeleteValue(key, RUN_VALUE_NAME)
                 except FileNotFoundError:
                     pass
+        if enabled and clear_startup_disabled and is_windows_startup_disabled_by_os():
+            with winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER, STARTUP_APPROVED_REG_PATH, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(key, RUN_VALUE_NAME, 0, winreg.REG_BINARY, bytes([0x02] + [0x00] * 11))
         return
 
     if sys.platform.startswith("linux"):
@@ -132,6 +169,19 @@ def set_autostart(enabled: bool, project_root: Path) -> None:
             ),
             encoding="utf-8",
         )
+
+
+def reconcile_autostart(config: AppConfig, project_root: Path, save_fn=None) -> bool:
+    """Repair missing/stale OS startup registration or adopt installer-enabled startup."""
+    if config.start_with_windows:
+        set_autostart(True, project_root, clear_startup_disabled=False)
+        return True
+    if is_autostart_enabled():
+        config.start_with_windows = True
+        if save_fn is not None:
+            save_fn(config)
+        return True
+    return False
 
 
 set_windows_startup = set_autostart
@@ -733,7 +783,15 @@ class SettingsDialog(QDialog):
         )
 
         self._start_with_windows = _ToggleSwitch(False, self._model_card)
-        self._model_card.add_row("Launch at Sign-In", self._start_with_windows)
+        startup_title = "Start at Windows Startup" if sys.platform == "win32" else "Start at Sign-In"
+        startup_hint = (
+            "Automatically open P-Tater in the system tray when Windows starts"
+            if sys.platform == "win32"
+            else "Automatically open P-Tater in the system tray when you sign in"
+        )
+        self._startup_default_title = startup_title
+        self._startup_default_hint = startup_hint
+        self._model_card.add_row(startup_title, self._start_with_windows, startup_hint)
         bl.addWidget(self._model_card)
 
         # 5. Advanced (collapsed by default)
@@ -920,6 +978,18 @@ class SettingsDialog(QDialog):
         self._whisper_model.setText(self._config.whisper_model)
         self._preload_whisper.setChecked(self._config.preload_whisper)
         self._start_with_windows.setChecked(self._config.start_with_windows)
+        if self._config.start_with_windows and is_windows_startup_disabled_by_os():
+            self._model_card.set_row_text(
+                self._start_with_windows,
+                self._startup_default_title,
+                "Disabled in Windows Startup Apps; save to re-enable",
+            )
+        else:
+            self._model_card.set_row_text(
+                self._start_with_windows,
+                self._startup_default_title,
+                self._startup_default_hint,
+            )
         self._auto_update.setChecked(self._config.auto_update)
 
     def _on_save(self) -> None:
@@ -947,9 +1017,13 @@ class SettingsDialog(QDialog):
         self._config.auto_update = bool(self._auto_update.isChecked())
 
         try:
-            set_autostart(self._config.start_with_windows, self._project_root)
+            set_autostart(
+                self._config.start_with_windows,
+                self._project_root,
+                clear_startup_disabled=True,
+            )
         except Exception as exc:
-            _LOG.warning("Failed to update launch-at-sign-in setting: %s", exc)
+            _LOG.warning("Failed to update startup setting: %s", exc)
             self._config.start_with_windows = not self._config.start_with_windows
             self._start_with_windows.setChecked(self._config.start_with_windows)
 

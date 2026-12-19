@@ -51,7 +51,7 @@ from ptater.targeting import (
 from ptater.transcriber import StreamingSession, WhisperEngine, create_asr_engine
 from ptater.ui.history_dialog import HistoryDialog
 from ptater.ui.overlay import FloatingOverlay
-from ptater.ui.settings_dialog import SettingsDialog
+from ptater.ui.settings_dialog import SettingsDialog, reconcile_autostart
 from ptater.updater import (
     StagedUpdate,
     check_for_update,
@@ -625,7 +625,18 @@ class PTaterApp(QObject):
 
         threading.Thread(target=preload_worker, name="PTaterPreloadModels", daemon=True).start()
 
+    def _ensure_tray_visible(self) -> None:
+        if not self._shutting_down and not self._tray.isVisible():
+            self._tray.show()
+
+    def _reconcile_autostart(self) -> None:
+        try:
+            reconcile_autostart(self._config, self._project_root, save_fn=save_config)
+        except Exception as exc:
+            _LOG.warning("Failed to reconcile startup setting: %s", exc)
+
     def start(self) -> None:
+        self._reconcile_autostart()
         self._hotkey.start()
         hotkey_err = getattr(self._hotkey, "last_error", None)
         if hotkey_err:
@@ -641,7 +652,9 @@ class PTaterApp(QObject):
             self._update_tray_visuals()
 
         self._update_timer.start()
+        QTimer.singleShot(2_500, self._ensure_tray_visible)
         QTimer.singleShot(5_000, mark_boot_healthy)
+        QTimer.singleShot(8_000, self._ensure_tray_visible)
         QTimer.singleShot(15_000, self._maybe_auto_check_updates)
 
     def _maybe_auto_check_updates(self) -> None:
