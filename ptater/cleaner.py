@@ -545,7 +545,7 @@ class PurposeBuiltCleaner:
                         or last_kept_tok.lower_ in _INCOMPLETE_END_WORDS
                     )
                     if incomplete and tok.lower_ in _PIVOT_CUES:
-                        out_pieces[-1] = prev_piece.rstrip(",;:") + "—"
+                        out_pieces[-1] = prev_piece.rstrip(",;:") + ","
                     elif not incomplete and tok.lower_ in _SENTENCE_START_SUBJECTS and tok.dep_ in {"nsubj", "nsubjpass", "expl"}:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "."
                         last_was_sentence_end = True
@@ -566,7 +566,7 @@ class PurposeBuiltCleaner:
                 attach_next_no_space = False
                 saw_stripped_ellipsis = False
                 if text_val == "--":
-                    text_val = "—"
+                    text_val = ","
 
                 if not out_pieces:
                     continue

@@ -1585,6 +1585,7 @@ class _StreamWindow(QWidget):
         self._updating_raw_scroll = False
         self._last_raw_text = ""
         self._last_committed_len = -1
+        self._last_formatted_committed_len = -1
         self._last_elapsed_label = ""
         self._avail_geo = QRect(0, 0, 1920, 1040)
         self._all_screens: list[QRect] = [QRect(0, 0, 1920, 1040)]
@@ -2069,6 +2070,7 @@ class _StreamWindow(QWidget):
         self._follow_raw_bottom = True
         self._last_raw_text = ""
         self._last_committed_len = -1
+        self._last_formatted_committed_len = -1
         self._avail_geo = avail_geo
         self._all_screens = list(all_screens) if all_screens else [avail_geo]
         self._orb_center = (orb_cx, orb_cy)
@@ -2135,24 +2137,42 @@ class _StreamWindow(QWidget):
             return tail, max(0, min(len(tail), int(committed_len) - tail_start))
         return tail, None
 
-    def _apply_raw_two_tone_formatting(self, total_len: int, committed_len: int) -> None:
+    def _apply_raw_two_tone_formatting(
+        self,
+        total_len: int,
+        committed_len: int,
+        *,
+        full_reset: bool = False,
+    ) -> None:
         if committed_len < 0 or total_len <= 0:
             return
         split = max(0, min(total_len, int(committed_len)))
+        prev_split = 0 if full_reset or self._last_formatted_committed_len < 0 else min(
+            self._last_formatted_committed_len, total_len
+        )
         doc = self._raw_drawer.document()
-        settled_fmt = QTextCharFormat()
-        settled_fmt.setForeground(QColor(TEXT_PRIMARY))
-        draft_fmt = QTextCharFormat()
-        draft_fmt.setForeground(QColor("#848484"))
         cur = QTextCursor(doc)
-        if split > 0:
-            cur.setPosition(0)
+        if split > prev_split:
+            settled_fmt = QTextCharFormat()
+            settled_fmt.setForeground(QColor(TEXT_PRIMARY))
+            cur.setPosition(prev_split)
             cur.setPosition(split, QTextCursor.MoveMode.KeepAnchor)
             cur.setCharFormat(settled_fmt)
-        if split < total_len:
+        elif split < prev_split:
+            draft_fmt = QTextCharFormat()
+            draft_fmt.setForeground(QColor("#848484"))
             cur.setPosition(split)
-            cur.setPosition(total_len, QTextCursor.MoveMode.KeepAnchor)
+            cur.setPosition(prev_split, QTextCursor.MoveMode.KeepAnchor)
             cur.setCharFormat(draft_fmt)
+        if split < total_len:
+            draft_start = split if (full_reset or self._last_formatted_committed_len < 0) else max(split, prev_split)
+            if draft_start < total_len:
+                draft_fmt = QTextCharFormat()
+                draft_fmt.setForeground(QColor("#848484"))
+                cur.setPosition(draft_start)
+                cur.setPosition(total_len, QTextCursor.MoveMode.KeepAnchor)
+                cur.setCharFormat(draft_fmt)
+        self._last_formatted_committed_len = split
 
     def update_live_transcript(
         self,
@@ -2182,6 +2202,7 @@ class _StreamWindow(QWidget):
             text_changed = full_raw != prev_text
             self._last_raw_text = full_raw
             self._last_committed_len = committed_len
+            appended = False
             if text_changed:
                 if prev_text and full_raw.startswith(prev_text):
                     delta = full_raw[len(prev_text) :]
@@ -2189,11 +2210,17 @@ class _StreamWindow(QWidget):
                         append_cur = QTextCursor(self._raw_drawer.document())
                         append_cur.movePosition(QTextCursor.MoveOperation.End)
                         append_cur.insertText(delta)
+                    appended = True
                 else:
                     self._raw_drawer.setPlainText(full_raw)
+                    self._last_formatted_committed_len = -1
 
             if committed_len >= 0:
-                self._apply_raw_two_tone_formatting(len(full_raw), committed_len)
+                self._apply_raw_two_tone_formatting(
+                    len(full_raw),
+                    committed_len,
+                    full_reset=(text_changed and not appended),
+                )
 
             if has_sel:
                 new_len = len(full_raw)

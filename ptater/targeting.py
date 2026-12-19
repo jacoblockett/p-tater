@@ -649,85 +649,12 @@ def capture_focused_target() -> TargetSnapshot | None:
     )
 
 
-def read_char_before_caret(snapshot: TargetSnapshot | None = None) -> str:
-    """Return the single character immediately before the focused caret via bounded UIA TextPattern."""
-    if sys.platform.startswith("linux"):
-        from ptater import platform_linux
-
-        return platform_linux.read_char_before_caret(snapshot)
-    if os.name != "nt":
-        return ""
-    _zw_chars = "\u200b\u200c\u200d\ufeff"
-
-    def _query_char(uia) -> str:
-        uia_mod = _UIA_WORKER._uia_mod
-        if uia_mod is None:
-            return ""
-        elem = snapshot.uia_element if (snapshot and snapshot.uia_element is not None) else None
-        if elem is None and uia is not None:
-            elem = uia.GetFocusedElement()
-        if elem is None:
-            return ""
-        try:
-            # If the element exposes an empty ValuePattern, it is an empty input box;
-            # never walk backwards across DOM boundaries into prior chat messages or placeholders.
-            try:
-                val_unk = elem.GetCurrentPattern(10002)
-                if val_unk is not None:
-                    val_pat = val_unk.QueryInterface(uia_mod.IUIAutomationValuePattern)
-                    val_text = str(val_pat.CurrentValue or "").strip(_zw_chars)
-                    if val_text == "":
-                        return ""
-            except Exception:
-                pass
-
-            pat_unk = elem.GetCurrentPattern(10014)
-            if pat_unk is None:
-                return ""
-            text_pat = pat_unk.QueryInterface(uia_mod.IUIAutomationTextPattern)
-            doc_rng = text_pat.DocumentRange
-            if doc_rng is not None:
-                doc_prefix = str(doc_rng.GetText(4) or "").strip(_zw_chars)
-                if doc_prefix == "":
-                    return ""
-
-            sel = text_pat.GetSelection()
-            if sel is None or int(sel.Length) <= 0:
-                return ""
-            first = sel.GetElement(0)
-            if doc_rng is not None and int(first.CompareEndpoints(0, doc_rng, 0)) <= 0:
-                return ""
-
-            rng = first.Clone()
-            # Collapse range end to start so we only inspect immediately before the caret/selection.
-            rng.MoveEndpointByRange(1, first, 0)
-            moved = int(rng.MoveEndpointByUnit(0, 0, -1))
-            if moved < 0:
-                txt = str(rng.GetText(1) or "")
-                ch = txt[-1] if txt else ""
-                if not ch or ch in _zw_chars or ord(ch) < 32:
-                    return ""
-                return ch
-        except Exception:
-            pass
-        return ""
-
-    res = _UIA_WORKER.call(_query_char, timeout_s=0.14)
-    return str(res or "")
-
-
-def read_text_before_caret(snapshot: TargetSnapshot | None = None, max_chars: int = 220) -> str:
-    """Return up to max_chars of text immediately before the focused caret via bounded UIA TextPattern."""
+def _read_caret_text_uia(snapshot: TargetSnapshot | None, max_chars: int) -> str:
+    """Read up to max_chars immediately before the focused caret via bounded UIA TextPattern."""
     cap = max(1, min(1000, int(max_chars)))
-    if sys.platform.startswith("linux"):
-        from ptater import platform_linux
-
-        return platform_linux.read_text_before_caret(snapshot, max_chars=cap)
-    if os.name != "nt":
-        return ""
     _zw_chars = "\u200b\u200c\u200d\ufeff"
 
-    def _query_text(uia) -> str:
+    def _query(uia) -> str:
         uia_mod = _UIA_WORKER._uia_mod
         if uia_mod is None:
             return ""
@@ -770,13 +697,41 @@ def read_text_before_caret(snapshot: TargetSnapshot | None = None, max_chars: in
             moved = int(rng.MoveEndpointByUnit(0, 0, -cap))
             if moved < 0:
                 raw = str(rng.GetText(cap) or "")
+                if cap == 1:
+                    ch = raw[-1] if raw else ""
+                    if not ch or ch in _zw_chars or ord(ch) < 32:
+                        return ""
+                    return ch
                 return _sanitize_context_field(raw, cap, keep_tail=True)
         except Exception:
             pass
         return ""
 
-    res = _UIA_WORKER.call(_query_text, timeout_s=0.14)
+    res = _UIA_WORKER.call(_query, timeout_s=0.14)
     return str(res or "")
+
+
+def read_char_before_caret(snapshot: TargetSnapshot | None = None) -> str:
+    """Return the single character immediately before the focused caret via bounded UIA TextPattern."""
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.read_char_before_caret(snapshot)
+    if os.name != "nt":
+        return ""
+    return _read_caret_text_uia(snapshot, 1)
+
+
+def read_text_before_caret(snapshot: TargetSnapshot | None = None, max_chars: int = 220) -> str:
+    """Return up to max_chars of text immediately before the focused caret via bounded UIA TextPattern."""
+    cap = max(1, min(1000, int(max_chars)))
+    if sys.platform.startswith("linux"):
+        from ptater import platform_linux
+
+        return platform_linux.read_text_before_caret(snapshot, max_chars=cap)
+    if os.name != "nt":
+        return ""
+    return _read_caret_text_uia(snapshot, cap)
 
 
 def is_target_alive(snapshot: TargetSnapshot | None) -> bool:

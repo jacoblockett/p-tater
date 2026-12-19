@@ -28,7 +28,8 @@ from ptater.config import (
 from ptater.denoiser import NOISE_SUPPRESSION_LEVELS, NoiseSuppressor, normalize_suppression_level
 from ptater.glossary import ContextualGlossaryStore
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
-from ptater.lookback import RollingCleanupSession, TwoStageCleanupPipeline
+from ptater.lookback import CleanupTelemetry, RollingCleanupSession, TwoStageCleanupPipeline
+from ptater.metrics import DictationMetrics, record_dictation_metrics
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TERMINAL_PROCESSES,
@@ -267,6 +268,11 @@ def _make_tray_icon(
     return icon
 
 
+def _is_whisper_engine(engine: object) -> bool:
+    """Return True whether the active engine (direct or subprocess-wrapped) is Whisper."""
+    return getattr(engine, "engine_kind", None) == "whisper" or isinstance(engine, WhisperEngine)
+
+
 class PTaterApp(QObject):
     """Coordinates global hotkey, audio stream, Whisper, spaCy cleaner, UIA targeting, and UI."""
 
@@ -314,6 +320,7 @@ class PTaterApp(QObject):
         self._start_target: TargetSnapshot | None = None
         self._start_context: DictationContext | None = None
         self._last_finalize_context: DictationContext | None = None
+        self._pending_metrics: dict[str, object] | None = None
         self._shutting_down = False
         self._pending_delivery: tuple[str, TargetSnapshot | None, TargetSnapshot | None] | None = None
         self._tray_icons: dict[tuple[str | None, str | None], QIcon] = {}
@@ -1003,15 +1010,25 @@ class PTaterApp(QObject):
         )
         pause_s = self._config.pause_threshold_s
         long_pause_s = self._config.long_pause_threshold_s
+        stop_ts = time.monotonic()
+        asr_engine_kind = getattr(self._whisper, "engine_kind", None) or (
+            "whisper" if _is_whisper_engine(self._whisper) else "parakeet"
+        )
+        asr_model_name = str(getattr(self._whisper, "model_name", "") or "")
+        live_preview_on = not bool(self._config.hide_live_transcription)
 
         def worker() -> None:
             try:
                 raw_text, words, duration_s = session.finalize()
+                asr_stats = dict(getattr(session, "last_finalize_stats", None) or {})
+                asr_device = str(getattr(self._whisper, "device", "") or "")
                 if not raw_text.strip():
                     if rolling is not None:
                         rolling.cancel()
+                    self._pending_metrics = None
                     self._sig_finalize_done.emit("", "", duration_s, "empty", "")
                     return
+                cleanup_tel: CleanupTelemetry | None = None
                 if cleanup_enabled:
                     if rolling is not None:
                         clean_res = rolling.finalize(
@@ -1023,6 +1040,7 @@ class PTaterApp(QObject):
                             context=context,
                             vocabulary=vocab_entries,
                         )
+                        cleanup_tel = getattr(rolling, "last_telemetry", None)
                     else:
                         clean_res = self._two_stage.clean_final(
                             raw_text,
@@ -1033,6 +1051,23 @@ class PTaterApp(QObject):
                             context=context,
                             vocabulary=vocab_entries,
                         )
+                        cleanup_tel = getattr(self._two_stage, "last_telemetry", None)
+                    self._pending_metrics = {
+                        "stop_ts": stop_ts,
+                        "duration_s": duration_s,
+                        "raw_words": len(raw_text.split()),
+                        "clean_words": len(clean_res.text.split()),
+                        "mode": "cleaned",
+                        "asr_engine": asr_engine_kind,
+                        "asr_model": asr_model_name,
+                        "asr_device": asr_device,
+                        "live_preview": live_preview_on,
+                        "cleanup_tier": self._two_stage.tier_info.tier,
+                        "cleanup_model": str(getattr(self._two_stage.tier_info, "filename", "") or ""),
+                        "asr_stats": asr_stats,
+                        "cleanup_tel": cleanup_tel,
+                        "guardrail_notes": clean_res.guardrail_notes,
+                    }
                     self._sig_finalize_done.emit(
                         raw_text,
                         clean_res.text,
@@ -1043,9 +1078,26 @@ class PTaterApp(QObject):
                 else:
                     if rolling is not None:
                         rolling.cancel()
+                    self._pending_metrics = {
+                        "stop_ts": stop_ts,
+                        "duration_s": duration_s,
+                        "raw_words": len(raw_text.split()),
+                        "clean_words": len(raw_text.split()),
+                        "mode": "raw",
+                        "asr_engine": asr_engine_kind,
+                        "asr_model": asr_model_name,
+                        "asr_device": asr_device,
+                        "live_preview": live_preview_on,
+                        "cleanup_tier": "off",
+                        "cleanup_model": "",
+                        "asr_stats": asr_stats,
+                        "cleanup_tel": None,
+                        "guardrail_notes": "",
+                    }
                     self._sig_finalize_done.emit(raw_text, raw_text, duration_s, "raw", "")
             except Exception as exc:
                 _LOG.exception("Error finalizing dictation")
+                self._pending_metrics = None
                 self._sig_finalize_error.emit(str(exc))
 
         threading.Thread(target=worker, name="PTaterFinalize", daemon=True).start()
@@ -1117,11 +1169,13 @@ class PTaterApp(QObject):
         fallback_duration_ms: int = 850,
         resolve_current_if_dead: bool = False,
         release_targets: tuple[TargetSnapshot | None, ...] = (),
+        metrics_ctx: dict[str, object] | None = None,
     ) -> None:
         excluded_hwnds = self._overlay.window_handles() if resolve_current_if_dead else set()
 
         def worker() -> None:
             extra_target: TargetSnapshot | None = None
+            t_deliver = time.monotonic()
             try:
                 active_target = target
                 if resolve_current_if_dead and (active_target is None or not is_target_alive(active_target)):
@@ -1144,6 +1198,8 @@ class PTaterApp(QObject):
                 write_clipboard_text(text)
                 self._sig_delivery_done.emit(fallback_msg, 1600)
             finally:
+                if metrics_ctx is not None:
+                    self._emit_metrics(metrics_ctx, delivery_ms=(time.monotonic() - t_deliver) * 1000.0)
                 seen: set[int] = set()
                 for snap in (*release_targets, target, extra_target):
                     if snap is not None and id(snap) not in seen:
@@ -1151,6 +1207,58 @@ class PTaterApp(QObject):
                         release_target_snapshot(snap)
 
         threading.Thread(target=worker, name="PTaterDeliver", daemon=True).start()
+
+    @staticmethod
+    def _emit_metrics(ctx: dict[str, object], *, delivery_ms: float = 0.0) -> None:
+        try:
+            stop_ts = float(ctx.get("stop_ts") or 0.0)
+            total_ms = (time.monotonic() - stop_ts) * 1000.0 if stop_ts > 0.0 else 0.0
+            asr_stats = ctx.get("asr_stats")
+            if not isinstance(asr_stats, dict):
+                asr_stats = {}
+            tel = ctx.get("cleanup_tel")
+            if not isinstance(tel, CleanupTelemetry):
+                tel = CleanupTelemetry()
+            record_dictation_metrics(
+                DictationMetrics(
+                    duration_s=round(float(ctx.get("duration_s") or 0.0), 3),
+                    raw_words=int(ctx.get("raw_words") or 0),
+                    clean_words=int(ctx.get("clean_words") or 0),
+                    mode=str(ctx.get("mode") or ""),
+                    asr_engine=str(ctx.get("asr_engine") or ""),
+                    asr_model=str(ctx.get("asr_model") or ""),
+                    asr_device=str(ctx.get("asr_device") or ""),
+                    live_preview=bool(ctx.get("live_preview", False)),
+                    cleanup_tier=str(ctx.get("cleanup_tier") or ""),
+                    cleanup_model=str(ctx.get("cleanup_model") or ""),
+                    llama_fast_flags=bool(tel.fast_flags),
+                    asr_join_ms=round(float(asr_stats.get("join_ms") or 0.0), 2),
+                    asr_tail_ms=round(float(asr_stats.get("tail_ms") or 0.0), 2),
+                    asr_total_ms=round(float(asr_stats.get("total_ms") or 0.0), 2),
+                    asr_used_full_audio=bool(asr_stats.get("used_full_audio", False)),
+                    rolling_blocks=int(tel.rolling_blocks),
+                    rolling_join_ms=round(float(tel.rolling_join_ms), 2),
+                    tail_words=int(tel.tail_words),
+                    cleanup_tail_ms=round(float(tel.cleanup_tail_ms), 2),
+                    reconcile_ran=bool(tel.reconcile_ran),
+                    reconcile_reason=str(tel.reconcile_reason),
+                    reconcile_ms=round(float(tel.reconcile_ms), 2),
+                    cleanup_retries=int(tel.retries),
+                    cleanup_total_ms=round(float(tel.total_ms), 2),
+                    llama_calls=int(tel.llama_calls),
+                    llama_prompt_tokens=int(tel.prompt_tokens),
+                    llama_cached_tokens=int(tel.cached_tokens),
+                    llama_predicted_tokens=int(tel.predicted_tokens),
+                    llama_prompt_ms=round(float(tel.prompt_ms), 2),
+                    llama_predicted_ms=round(float(tel.predicted_ms), 2),
+                    llama_tok_per_s=round(float(tel.tok_per_s), 2),
+                    delivery_ms=round(float(delivery_ms), 2),
+                    total_stop_to_paste_ms=round(float(total_ms), 2),
+                    guardrail_notes=str(ctx.get("guardrail_notes") or ""),
+                )
+            )
+        except Exception:
+            _LOG.exception("Failed emitting dictation metrics")
 
     def _maybe_learn_glossary(
         self,
@@ -1190,6 +1298,8 @@ class PTaterApp(QObject):
         self._start_target = None
         learn_ctx = self._last_finalize_context
         self._last_finalize_context = None
+        metrics_ctx = self._pending_metrics
+        self._pending_metrics = None
         self._state = "idle"
         self._update_tray_visuals()
         if self._any_gpu_loaded():
@@ -1237,6 +1347,7 @@ class PTaterApp(QObject):
                     need_refocus=not same_spot,
                     success_msg=f"Pasted to {start_target.display_label}",
                     release_targets=(start_target, current_target),
+                    metrics_ctx=metrics_ctx,
                 )
                 return
 
@@ -1250,9 +1361,12 @@ class PTaterApp(QObject):
                     need_refocus=False,
                     success_msg=f"Pasted to {current_target.display_label}",
                     release_targets=(start_target, current_target),
+                    metrics_ctx=metrics_ctx,
                 )
                 return
 
+            if metrics_ctx is not None:
+                self._emit_metrics(metrics_ctx, delivery_ms=0.0)
             curr_label = current_target.display_label if current_target else "Current Input"
             orig_label = start_target.display_label if start_target else "Original Input"
             handed_to_delivery = True
@@ -1378,10 +1492,7 @@ class PTaterApp(QObject):
         self._pending_asr_reload = False
         want_whisper = normalize_asr_engine(self._config.asr_engine) == "whisper"
         want_model = self._config.whisper_model if want_whisper else self._config.parakeet_model
-        current_is_whisper = (
-            getattr(self._whisper, "engine_kind", None) == "whisper"
-            or isinstance(self._whisper, WhisperEngine)
-        )
+        current_is_whisper = _is_whisper_engine(self._whisper)
         if want_whisper == current_is_whisper and self._whisper.model_name == want_model:
             return
         old_engine = self._whisper
@@ -1413,7 +1524,7 @@ class PTaterApp(QObject):
         )
         want_whisper = normalize_asr_engine(self._config.asr_engine) == "whisper"
         want_model = self._config.whisper_model if want_whisper else self._config.parakeet_model
-        current_is_whisper = isinstance(self._whisper, WhisperEngine)
+        current_is_whisper = _is_whisper_engine(self._whisper)
         if want_whisper != current_is_whisper or self._whisper.model_name != want_model:
             self._pending_asr_reload = True
             if self._state == "idle":
