@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -135,6 +136,9 @@ class _InteractiveWidget(QWidget):
         super().hideEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        if not self.isEnabled():
+            event.ignore()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._pressed = True
             if self._clear_hover_on_press:
@@ -148,6 +152,9 @@ class _InteractiveWidget(QWidget):
         was_pressed = self._pressed
         self._pressed = False
         self.update()
+        if not self.isEnabled():
+            event.ignore()
+            return
         if (
             was_pressed
             and event.button() == Qt.MouseButton.LeftButton
@@ -306,6 +313,7 @@ class _VectorPillButton(_InteractiveWidget):
         *,
         primary: bool = False,
         accent: bool = False,
+        subtle_danger: bool = False,
         height: int = 24,
         font_pt: float = 9.0,
         parent: QWidget | None = None,
@@ -314,6 +322,7 @@ class _VectorPillButton(_InteractiveWidget):
         self._text = text
         self._primary = primary
         self._accent = accent
+        self._subtle_danger = subtle_danger
         self._height = height
         self._font = clean_font(font_pt, QFont.Weight.DemiBold)
         self._base_text = text
@@ -324,6 +333,14 @@ class _VectorPillButton(_InteractiveWidget):
 
         self.setFixedHeight(height)
         self._update_width()
+
+    def setEnabled(self, enabled: bool) -> None:
+        super().setEnabled(bool(enabled))
+        if not enabled:
+            self._hovered = False
+            self._pressed = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+        self.update()
 
     def set_accent(self, accent: bool) -> None:
         val = bool(accent)
@@ -365,6 +382,8 @@ class _VectorPillButton(_InteractiveWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        if not self.isEnabled():
+            painter.setOpacity(0.4)
 
         rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
         radius = rect.height() / 2.0
@@ -377,11 +396,25 @@ class _VectorPillButton(_InteractiveWidget):
             bg = QColor("#BDBDBD") if self._pressed else (QColor("#EAEAEA") if self._hovered else QColor(TEXT_PRIMARY))
             fg = QColor(BG_SURFACE)
             painter.setPen(Qt.PenStyle.NoPen)
+        elif self._subtle_danger:
+            if self._pressed and self.isEnabled():
+                bg = QColor("#32191C")
+                border = QColor("#7A343C")
+                fg = QColor("#F59CA3")
+            elif self._hovered and self.isEnabled():
+                bg = QColor("#231416")
+                border = QColor("#5A2A30")
+                fg = QColor("#F08A92")
+            else:
+                bg = QColor(CARD_BG)
+                border = QColor(BORDER_MAIN)
+                fg = QColor("#8A8A8A")
+            painter.setPen(QPen(border, 1.0))
         else:
-            if self._pressed:
+            if self._pressed and self.isEnabled():
                 bg = QColor(BG_PRESSED)
                 border = QColor(BORDER_HOVER)
-            elif self._hovered:
+            elif self._hovered and self.isEnabled():
                 bg = QColor(BG_HOVER)
                 border = QColor(BORDER_HOVER)
             else:
@@ -975,3 +1008,278 @@ class _SectionCard(QFrame):
         lbl.setText(title)
         if hint is not None and sub is not None:
             sub.setText(hint)
+
+
+class _SegmentedToggle(QWidget):
+    """Compact monochrome pill segmented control."""
+
+    changed = Signal(int)
+
+    def __init__(
+        self,
+        options: list[str],
+        *,
+        height: int = 26,
+        font_pt: float = 8.5,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._options = list(options)
+        self._current = 0
+        self._hovered_index = -1
+        self._height = int(height)
+        self._font_active = clean_font(font_pt, QFont.Weight.DemiBold)
+        self._font_inactive = clean_font(font_pt, QFont.Weight.Normal)
+        self._seg_widths = self._compute_widths()
+        self.setFixedSize(sum(self._seg_widths) + 4, self._height)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def _compute_widths(self) -> list[int]:
+        fm = QFontMetrics(self._font_active)
+        return [max(54, fm.horizontalAdvance(label) + 22) for label in self._options]
+
+    def current_index(self) -> int:
+        return self._current
+
+    def set_current_index(self, index: int, *, emit: bool = True) -> None:
+        if not self._options:
+            return
+        clamped = max(0, min(len(self._options) - 1, int(index)))
+        if clamped == self._current:
+            return
+        self._current = clamped
+        self.update()
+        if emit:
+            self.changed.emit(self._current)
+
+    def _index_at(self, x: float) -> int:
+        cursor = 2.0
+        for idx, width in enumerate(self._seg_widths):
+            if cursor <= x <= cursor + width:
+                return idx
+            cursor += width
+        return -1
+
+    def mouseMoveEvent(self, event) -> None:
+        idx = self._index_at(event.position().x())
+        if idx != self._hovered_index:
+            self._hovered_index = idx
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        if self._hovered_index != -1:
+            self._hovered_index = -1
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self.isEnabled() and event.button() == Qt.MouseButton.LeftButton:
+            idx = self._index_at(event.position().x())
+            if idx >= 0:
+                self.set_current_index(idx, emit=True)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        if not self.isEnabled():
+            p.setOpacity(0.45)
+
+        outer = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
+        p.setPen(QPen(QColor(BORDER_MAIN), 1.0))
+        p.setBrush(QColor(BG_ELEVATED))
+        p.drawRoundedRect(outer, outer.height() / 2.0, outer.height() / 2.0)
+
+        x = 2.0
+        seg_h = float(self.height()) - 4.0
+        for idx, (label, width) in enumerate(zip(self._options, self._seg_widths)):
+            seg_rect = QRectF(x, 2.0, float(width), seg_h)
+            if idx == self._current:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor("#262626"))
+                p.drawRoundedRect(seg_rect, seg_h / 2.0, seg_h / 2.0)
+                p.setFont(self._font_active)
+                p.setPen(QColor("#E2E2E2"))
+            else:
+                p.setFont(self._font_inactive)
+                p.setPen(QColor("#B5B5B5" if idx == self._hovered_index else TEXT_MUTED))
+            p.drawText(seg_rect, Qt.AlignmentFlag.AlignCenter, label)
+            x += float(width)
+
+
+class _SearchClearButton(QWidget):
+    """Minimal vector X clear trigger inside _SearchInput."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hovered = False
+        self.setFixedSize(18, 18)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._hovered = False
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = float(self.width()) / 2.0
+        cy = float(self.height()) / 2.0
+        if self._hovered:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#2A2A2A"))
+            p.drawEllipse(QRectF(1.0, 1.0, 16.0, 16.0))
+        pen = QPen(QColor("#D5D5D5" if self._hovered else TEXT_MUTED), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        d = 3.2
+        p.drawLine(QPointF(cx - d, cy - d), QPointF(cx + d, cy + d))
+        p.drawLine(QPointF(cx + d, cy - d), QPointF(cx - d, cy + d))
+
+
+class _SearchIcon(QWidget):
+    """Crisp vector magnifying glass icon inside _SearchInput."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._focused = False
+        self.setFixedSize(14, 14)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_focused(self, focused: bool) -> None:
+        self._focused = bool(focused)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor("#B5B5B5" if self._focused else TEXT_MUTED), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QRectF(1.6, 1.6, 8.2, 8.2))
+        p.drawLine(QPointF(8.7, 8.7), QPointF(12.2, 12.2))
+
+
+class _SearchInput(QWidget):
+    """Custom-painted monochrome search bar with vector icon and inline clear button."""
+
+    textChanged = Signal(str)
+
+    def __init__(
+        self,
+        placeholder: str = "Search...",
+        *,
+        height: int = 30,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._focused = False
+        self.setFixedHeight(int(height))
+        self.setMinimumWidth(180)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 0, 7, 0)
+        layout.setSpacing(7)
+
+        self._icon = _SearchIcon(self)
+        layout.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._edit = QLineEdit(self)
+        self._edit.setPlaceholderText(placeholder)
+        self._edit.setFont(clean_font(9.0))
+        self._edit.setFrame(False)
+        self._edit.setStyleSheet(
+            f"""
+            QLineEdit {{
+                background: transparent;
+                color: #E2E2E2;
+                border: none;
+                padding: 0px;
+                selection-background-color: {TEXT_PRIMARY};
+                selection-color: {BG_SURFACE};
+            }}
+            """
+        )
+        palette = self._edit.palette()
+        palette.setColor(palette.ColorRole.PlaceholderText, QColor("#686868"))
+        self._edit.setPalette(palette)
+        self._edit.textChanged.connect(self._on_text_changed)
+        self._edit.installEventFilter(self)
+        layout.addWidget(self._edit, 1)
+
+        self._clear_btn = _SearchClearButton(self)
+        self._clear_btn.setVisible(False)
+        self._clear_btn.clicked.connect(self.clear)
+        layout.addWidget(self._clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._edit:
+            etype = event.type()
+            if etype == event.Type.FocusIn:
+                self._focused = True
+                self._icon.set_focused(True)
+                self.update()
+            elif etype == event.Type.FocusOut:
+                self._focused = False
+                self._icon.set_focused(False)
+                self.update()
+        return super().eventFilter(obj, event)
+
+    def _on_text_changed(self, value: str) -> None:
+        self._clear_btn.setVisible(bool(value))
+        self.textChanged.emit(value)
+
+    def text(self) -> str:
+        return self._edit.text()
+
+    def setText(self, text: str) -> None:
+        self._edit.setText(text)
+
+    def clear(self) -> None:
+        self._edit.clear()
+        self._edit.setFocus()
+
+    def focus_and_select(self) -> None:
+        self._edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._edit.selectAll()
+
+    def has_focus(self) -> bool:
+        return self._edit.hasFocus()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        del event
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, float(self.width()) - 1.0, float(self.height()) - 1.0)
+        border = QColor(BORDER_HOVER if self._focused else BORDER_MAIN)
+        p.setPen(QPen(border, 1.0))
+        p.setBrush(QColor(BG_ELEVATED))
+        p.drawRoundedRect(rect, 8.0, 8.0)
