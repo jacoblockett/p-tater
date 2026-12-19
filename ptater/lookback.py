@@ -53,7 +53,7 @@ CLEANUP_SYSTEM_PROMPT = (
     "4. NEVER paraphrase, summarize, formalize, swap ordinary words for synonyms, drop meaningful content words (like 'graph' or 'and see'), or censor/soften profanity.\n"
     "5. Strip EVERY hesitation (um, uh, er, erm, hmm, while preserving affirmative 'Mm-hmm.') and remove spoken filler padding ('you know', 'I mean', filler 'like') aggressively whenever the sentence reads more cleanly without it, keeping only meaningful uses.\n"
     "6. Collapse ALL immediate stutters, repeated words/phrases, and abandoned false starts, keeping ONLY the speaker's final intended phrasing. When the speaker backtracks ('not X, Y', 'actually wait no, ...') or explicitly retracts a throwaway remark ('never mind, forget that', 'scratch that', 'ignore what I just said'), DELETE BOTH the retracted remark AND the retraction phrase completely.\n"
-    "7. Fix clear phonetic ASR mishears and context-wrong homophones proven by surrounding sentences or read-only Active Context (software, library, and CLI names, UI terms, homophones). Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
+    "7. Fix clear phonetic ASR mishears and context-wrong homophones proven by surrounding sentences or read-only Active Context (software, library, and CLI names, UI terms, homophones). When the speaker spells a word letter by letter (e.g. 'B-L-Y-X' or 'B L Y X'), assemble those exact spelled letters into the target word and remove the spoken letter sequence. Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
     "8. Separate paragraphs with an actual blank line to break multi-topic dictations into clean, scannable paragraphs roughly every 80 to 160 words whenever the speaker shifts to a new feature, UI section, or point. Keep short single-topic dictations as one paragraph. Never use em dashes (use commas, colons, or periods instead).\n"
     "\nExamples:\n"
     "Input:\nTranscript:\n"
@@ -1909,6 +1909,12 @@ def verify_cleaned_transcript(
         return VerificationResult(ok=False, text=raw_clean, notes=["context_leak"], drift_ratio=1.0)
 
     raw_low = raw_clean.lower()
+    out_low = out.lower()
+    if (
+        ("important: keep every original word" in out_low and "important: keep every original word" not in raw_low)
+        or ("important: restore full natural" in out_low and "important: restore full natural" not in raw_low)
+    ):
+        return VerificationResult(ok=False, text=raw_clean, notes=["prompt_leak"], drift_ratio=1.0)
     if _META_PREAMBLE_RE.search(out) and not _META_PREAMBLE_RE.search(raw_clean):
         return VerificationResult(ok=False, text=raw_clean, notes=["meta_preamble"], drift_ratio=1.0)
 
@@ -2037,11 +2043,14 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             backend=tier.backend if tier.backend in ("cuda", "vulkan") else "cuda",
         )
 
-    def _build_prompt(self, user_msg: str) -> str:
+    def _build_prompt(self, user_msg: str, *, extra_instruction: str = "") -> str:
         is_qwen3 = "qwen3" in (self.filename or "").lower()
         assistant_prefix = "<think>\n\n</think>\n\n" if is_qwen3 else ""
+        sys_prompt = CLEANUP_SYSTEM_PROMPT
+        if extra_instruction and extra_instruction.strip():
+            sys_prompt = f"{CLEANUP_SYSTEM_PROMPT}\n\n{extra_instruction.strip()}"
         return (
-            f"<|im_start|>system\n{CLEANUP_SYSTEM_PROMPT}<|im_end|>\n"
+            f"<|im_start|>system\n{sys_prompt}<|im_end|>\n"
             f"<|im_start|>user\n{user_msg}<|im_end|>\n"
             f"<|im_start|>assistant\n{assistant_prefix}"
         )
@@ -2055,6 +2064,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         prior_context: str = "",
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 25.0,
+        extra_instruction: str = "",
     ) -> str:
         user_msg = format_cleanup_user_message(
             annotated_chunk,
@@ -2062,7 +2072,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
             prior_context=prior_context,
             vocabulary=vocabulary,
         )
-        prompt = self._build_prompt(user_msg)
+        prompt = self._build_prompt(user_msg, extra_instruction=extra_instruction)
         in_words = max(1, len(annotated_chunk.split()))
         payload = json.dumps(
             {
@@ -2274,6 +2284,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
         vocabulary: list[str] | tuple[str, ...] | None = None,
         timeout_s: float = 25.0,
         allow_polish: bool = True,
+        extra_instruction: str = "",
     ) -> str:
         """Clean a full pause-annotated transcript, chunking only above ~280 words."""
         if not annotated_text or not annotated_text.strip():
@@ -2298,6 +2309,7 @@ class FullContextCleanerEngine(_LlamaBackedEngine):
                 prior_context=prior_ctx,
                 vocabulary=vocabulary,
                 timeout_s=timeout_s,
+                extra_instruction=extra_instruction,
             )
             if cleaned_ch:
                 polished_ch = (
@@ -2641,13 +2653,21 @@ class TwoStageCleanupPipeline:
         ver = verify_cleaned_transcript(raw_text, llm_out, context=context, vocabulary=vocabulary)
         if not ver.ok and "punctuation_collapse" in ver.notes:
             _LOG.info("Retrying cleanup once after punctuation_collapse")
-            retry_input = (
-                "IMPORTANT: Restore full natural commas, periods, and question marks throughout.\n"
-                + annotated
-            )
+            extra_msg = "IMPORTANT: Restore full natural commas, periods, and question marks throughout."
             try:
-                retry_out = self._engine.clean(retry_input, context=context, vocabulary=vocabulary)
+                retry_out = self._engine.clean(
+                    annotated,
+                    context=context,
+                    vocabulary=vocabulary,
+                    extra_instruction=extra_msg,
+                )
                 ver = verify_cleaned_transcript(raw_text, retry_out, context=context, vocabulary=vocabulary)
+            except TypeError:
+                try:
+                    retry_out = self._engine.clean(annotated, context=context, vocabulary=vocabulary)
+                    ver = verify_cleaned_transcript(raw_text, retry_out, context=context, vocabulary=vocabulary)
+                except Exception as exc:
+                    _LOG.warning("Punctuation retry failed: %s", exc)
             except Exception as exc:
                 _LOG.warning("Punctuation retry failed: %s", exc)
 
@@ -2825,38 +2845,45 @@ class RollingCleanupSession:
 
         ver = verify_cleaned_transcript(raw_slice, llm_out, context=context, vocabulary=vocabulary)
         if not ver.ok and "punctuation_collapse" in ver.notes:
-            retry_input = (
-                "IMPORTANT: Restore full natural commas, periods, and question marks throughout.\n"
-                + annotated
-            )
+            extra_msg = "IMPORTANT: Restore full natural commas, periods, and question marks throughout."
             try:
                 retry_out = engine.clean(
-                    retry_input,
+                    annotated,
                     context=context,
                     prior_context=prior_context,
                     vocabulary=vocabulary,
-                )
-                ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
-            except Exception as exc:
-                _LOG.warning("Rolling punctuation retry failed: %s", exc)
-        elif not ver.ok:
-            retry_input = (
-                "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation.\n"
-                + annotated
-            )
-            try:
-                retry_out = engine.clean(
-                    retry_input,
-                    context=context,
-                    prior_context=prior_context,
-                    vocabulary=vocabulary,
-                    allow_polish=False,
+                    extra_instruction=extra_msg,
                 )
                 ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
             except TypeError:
                 try:
                     retry_out = engine.clean(
-                        retry_input,
+                        annotated,
+                        context=context,
+                        prior_context=prior_context,
+                        vocabulary=vocabulary,
+                    )
+                    ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+                except Exception as exc:
+                    _LOG.warning("Rolling punctuation retry failed: %s", exc)
+            except Exception as exc:
+                _LOG.warning("Rolling punctuation retry failed: %s", exc)
+        elif not ver.ok:
+            extra_msg = "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."
+            try:
+                retry_out = engine.clean(
+                    annotated,
+                    context=context,
+                    prior_context=prior_context,
+                    vocabulary=vocabulary,
+                    allow_polish=False,
+                    extra_instruction=extra_msg,
+                )
+                ver = verify_cleaned_transcript(raw_slice, retry_out, context=context, vocabulary=vocabulary)
+            except TypeError:
+                try:
+                    retry_out = engine.clean(
+                        annotated,
                         context=context,
                         prior_context=prior_context,
                         vocabulary=vocabulary,

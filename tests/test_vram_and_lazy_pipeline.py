@@ -1380,3 +1380,28 @@ def test_rolling_cleanup_single_block_spacy_fallback_preserves_prior_blocks() ->
     assert res.guardrail_intervened is True
     assert "fucking broken" in res.text
     assert eng.reconcile_calls == 1
+
+
+def test_retry_instruction_stays_in_system_prompt_and_leak_is_blocked() -> None:
+    from ptater.lookback import FullContextCleanerEngine, verify_cleaned_transcript
+
+    eng = FullContextCleanerEngine(ctx_size=8192)
+    extra = "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."
+    prompt = eng._build_prompt("Transcript:\nhello world", extra_instruction=extra)
+    sys_part, user_part = prompt.split("<|im_start|>user\n", 1)
+    assert extra in sys_part
+    assert extra not in user_part
+
+    leaked = verify_cleaned_transcript(
+        "Here is a normal spoken sentence about the glossary.",
+        f"{extra} Here is a normal spoken sentence about the glossary.",
+    )
+    assert leaked.ok is False
+    assert "prompt_leak" in leaked.notes
+
+    leaked_punct = verify_cleaned_transcript(
+        "Here is a normal spoken sentence about the glossary.",
+        "IMPORTANT: Restore full natural commas, periods, and question marks throughout. Here is a normal spoken sentence about the glossary.",
+    )
+    assert leaked_punct.ok is False
+    assert "prompt_leak" in leaked_punct.notes
