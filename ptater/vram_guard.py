@@ -67,7 +67,7 @@ def select_cleanup_tier(
                 repo_id="Qwen/Qwen3-14B-GGUF",
                 filename="Qwen3-14B-Q4_K_M.gguf",
                 label=f"Qwen3-14B ({be_label})",
-                ctx_size=4096,
+                ctx_size=8192,
             )
         if vram >= 7500.0:
             return GpuCleanupTier(
@@ -79,7 +79,7 @@ def select_cleanup_tier(
                 repo_id="Qwen/Qwen3-8B-GGUF",
                 filename="Qwen3-8B-Q4_K_M.gguf",
                 label=f"Qwen3-8B ({be_label})",
-                ctx_size=4096,
+                ctx_size=6144,
             )
         if vram >= 4500.0:
             return GpuCleanupTier(
@@ -91,7 +91,7 @@ def select_cleanup_tier(
                 repo_id="Qwen/Qwen3-4B-GGUF",
                 filename="Qwen3-4B-Q4_K_M.gguf",
                 label=f"Qwen3-4B ({be_label})",
-                ctx_size=3072,
+                ctx_size=4096,
             )
 
     return GpuCleanupTier(

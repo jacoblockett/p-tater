@@ -445,22 +445,24 @@ def test_select_cleanup_tier_covers_cuda_vulkan_and_cpu() -> None:
     assert t_24.tier == "high"
     assert t_24.backend == "cuda"
     assert t_24.filename == "Qwen3-14B-Q4_K_M.gguf"
-    assert t_24.ctx_size == 4096
+    assert t_24.ctx_size == 8192
 
     t_12 = select_cleanup_tier(12288.0, "cuda", "nvidia", "RTX 4070")
     assert t_12.tier == "mid"
     assert t_12.filename == "Qwen3-8B-Q4_K_M.gguf"
+    assert t_12.ctx_size == 6144
 
     t_amd = select_cleanup_tier(8192.0, "vulkan", "amd", "Radeon RX 7600")
     assert t_amd.tier == "mid"
     assert t_amd.backend == "vulkan"
     assert t_amd.vendor == "amd"
     assert "Vulkan" in t_amd.label
+    assert t_amd.ctx_size == 6144
 
     t_6 = select_cleanup_tier(6144.0, "vulkan", "intel", "Arc")
     assert t_6.tier == "entry"
     assert t_6.filename == "Qwen3-4B-Q4_K_M.gguf"
-    assert t_6.ctx_size == 3072
+    assert t_6.ctx_size == 4096
 
     t_low = select_cleanup_tier(2048.0, "vulkan", "intel", "iGPU")
     assert t_low.tier == "cpu"
@@ -701,3 +703,73 @@ def test_unified_pipeline_runs_full_context_and_falls_back_on_verifier_reject() 
     assert rej_res.guardrail_intervened is True
     assert "profanity_censored" in rej_res.guardrail_notes
     assert "fucking broken" in rej_res.text
+
+
+def test_llama_server_fast_flags_and_legacy_fallback() -> None:
+    from pathlib import Path
+    from ptater.lookback import _LlamaServerProcess
+
+    srv = _LlamaServerProcess("Qwen/Qwen3-14B-GGUF", "Qwen3-14B-Q4_K_M.gguf", ctx_size=8192)
+    exe = Path("llama-server.exe")
+    gguf = Path("model.gguf")
+    fast_cmd = srv._build_launch_cmd(exe, gguf, 12345, use_fast_flags=True)
+    assert "-ctk" in fast_cmd and "q8_0" in fast_cmd
+    assert "-ctv" in fast_cmd
+    assert "--spec-type" in fast_cmd and "ngram-simple" in fast_cmd
+
+    safe_cmd = srv._build_launch_cmd(exe, gguf, 12345, use_fast_flags=False)
+    assert "-ctk" not in safe_cmd
+    assert "-ctv" not in safe_cmd
+    assert "--spec-type" not in safe_cmd
+
+    seen_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int | None) -> None:
+            self.returncode = rc
+            self.pid = 42
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            del timeout
+            return 0
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        # First launch exits early as if binary lacks --spec-type; second stays healthy
+        return _FakeProc(rc=1 if len(seen_cmds) == 1 else None)
+
+    class _OkResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    with (
+        patch("ptater.lookback.ensure_local_llama_server", return_value=exe),
+        patch("ptater.lookback.ensure_local_gguf_model", return_value=gguf),
+        patch("ptater.lookback._pick_free_local_port", return_value=12345),
+        patch("ptater.lookback.subprocess.Popen", side_effect=fake_popen),
+        patch("ptater.lookback.win32_api.assign_pid_to_job"),
+        patch("urllib.request.urlopen", return_value=_OkResp()),
+    ):
+        assert srv.load() is True
+    try:
+        assert len(seen_cmds) == 2
+        assert "--spec-type" in seen_cmds[0]
+        assert "-ctk" in seen_cmds[0]
+        assert "--spec-type" not in seen_cmds[1]
+        assert "-ctk" not in seen_cmds[1]
+    finally:
+        srv.unload()

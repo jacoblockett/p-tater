@@ -713,6 +713,43 @@ class _LlamaServerProcess:
     def touch(self) -> None:
         self.last_used_ts = time.monotonic()
 
+    def _build_launch_cmd(
+        self,
+        exe: Path,
+        gguf: Path,
+        port: int,
+        *,
+        use_fast_flags: bool = True,
+    ) -> list[str]:
+        cmd = [
+            str(exe),
+            "-m",
+            str(gguf),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-ngl",
+            "99",
+            "-c",
+            str(self.ctx_size),
+            "-fa",
+            "on",
+        ]
+        if use_fast_flags:
+            cmd.extend(
+                [
+                    "-ctk",
+                    "q8_0",
+                    "-ctv",
+                    "q8_0",
+                    "--spec-type",
+                    "ngram-simple",
+                ]
+            )
+        cmd.append("--log-disable")
+        return cmd
+
     def load(self, on_status: Callable[[str], None] | None = None) -> bool:
         with self._load_lock:
             with self._state_lock:
@@ -738,22 +775,12 @@ class _LlamaServerProcess:
                         return False
 
                 port = _pick_free_local_port()
-                cmd = [
-                    str(exe),
-                    "-m",
-                    str(gguf),
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                    "-ngl",
-                    "99",
-                    "-c",
-                    str(self.ctx_size),
-                    "-fa",
-                    "on",
-                    "--log-disable",
-                ]
+                cmd = self._build_launch_cmd(
+                    exe,
+                    gguf,
+                    port,
+                    use_fast_flags=(launch_try == 0),
+                )
                 try:
                     proc = subprocess.Popen(
                         cmd,
