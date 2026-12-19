@@ -950,6 +950,15 @@ def test_validate_and_apply_reconcile_patches_guardrails() -> None:
     )
     assert p_cap == "First sentence. Second sentence.\n\nThird paragraph."
 
+    # Discourse-filler deletion ("you know") inside a verbatim phrase is accepted
+    p_df, app_df, rej_df = validate_and_apply_reconcile_patches(
+        "When opening a ticket, check the subject line of the you know initial open request carefully before creating a new post.",
+        [{"find": "the subject line of the you know initial open request", "replace": "the subject line of the initial open request"}],
+    )
+    assert "you know" not in p_df
+    assert "the subject line of the initial open request" in p_df
+    assert len(app_df) == 1 and not rej_df
+
 
 def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     import json
@@ -1133,8 +1142,10 @@ def test_rolling_cleanup_keeps_inflight_block_on_finalize() -> None:
             self.is_loaded = False
 
         def clean(self, annotated_text, context=None, prior_context="", vocabulary=None, timeout_s=25.0):
+            import re
             del context, prior_context, vocabulary, timeout_s
-            words = [w for w in annotated_text.split() if not w.startswith("[pause")]
+            cleaned_in = re.sub(r"\[pause [^\]]+\]", " ", annotated_text)
+            words = cleaned_in.split()
             self.clean_calls.append(len(words))
             if len(self.clean_calls) == 1:
                 entered_clean.set()
