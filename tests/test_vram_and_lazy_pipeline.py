@@ -1025,3 +1025,78 @@ def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     assert rec_res.used_llm is True
     assert "kestril" not in rec_res.text
     assert rec_res.text.count("Kestrel") == 2
+
+
+def test_rolling_cleanup_keeps_inflight_block_on_finalize() -> None:
+    from ptater.lookback import ContextCleanupPipeline, LookbackResult, RollingCleanupSession
+    from ptater.targeting import DictationContext
+    from ptater.vram_guard import select_cleanup_tier
+
+    spacy_cleaner = PurposeBuiltCleaner()
+    spacy_cleaner.load()
+    entered_clean = threading.Event()
+    allow_finish = threading.Event()
+
+    class _SlowBlockEngine:
+        repo_id = "Qwen/Qwen3-14B-GGUF"
+        filename = "Qwen3-14B-Q4_K_M.gguf"
+        is_loaded = True
+        last_used_ts = 1.0
+
+        def __init__(self) -> None:
+            self.clean_calls: list[int] = []
+            self.reconcile_calls = 0
+
+        def load(self, on_status=None):
+            del on_status
+            return True
+
+        def unload(self):
+            self.is_loaded = False
+
+        def clean(self, annotated_text, context=None, prior_context="", vocabulary=None, timeout_s=25.0):
+            del context, prior_context, vocabulary, timeout_s
+            words = [w for w in annotated_text.split() if not w.startswith("[pause")]
+            self.clean_calls.append(len(words))
+            if len(self.clean_calls) == 1:
+                entered_clean.set()
+                allow_finish.wait(timeout=3.0)
+            parts = []
+            for idx, w in enumerate(words):
+                parts.append(w + ("." if (idx + 1) % 12 == 0 or idx == len(words) - 1 else ""))
+            return " ".join(parts)
+
+        def reconcile(self, assembled_text, context=None, vocabulary=None, timeout_s=15.0):
+            del context, vocabulary, timeout_s
+            self.reconcile_calls += 1
+            return LookbackResult(
+                text=assembled_text,
+                applied_edits=[],
+                rejected_edits=[],
+                elapsed_s=0.01,
+                used_llm=True,
+            )
+
+    tier = select_cleanup_tier(24564.0, "cuda", "nvidia", "RTX 3090 Ti")
+    eng = _SlowBlockEngine()
+    pipe = ContextCleanupPipeline(spacy_cleaner, engine=eng, tier=tier)
+
+    long_words: list[WordSpan] = []
+    t = 0.0
+    for i in range(600):
+        long_words.append(WordSpan(f"w{i}", t, t + 0.25))
+        t += 0.9 if i == 399 else 0.3
+
+    sess = RollingCleanupSession(pipe, context=DictationContext(app_name="Test"))
+    sess.on_committed_words(long_words)
+    assert entered_clean.wait(timeout=2.0)
+
+    threading.Timer(0.1, allow_finish.set).start()
+    res = sess.finalize(" ".join(w.text for w in long_words), words=long_words, use_gpu=True)
+
+    # First block was preserved (not re-cleaned), only remaining tail cleaned, reconcile ran once
+    assert "rolling:1" in res.guardrail_notes
+    assert len(eng.clean_calls) == 2
+    assert sum(eng.clean_calls) == len(long_words)
+    assert eng.reconcile_calls == 1
+    assert sess._worker is None

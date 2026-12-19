@@ -2594,56 +2594,63 @@ class RollingCleanupSession:
         engine = self._pipeline._engine
         if engine is None:
             return
-        while not self._cancel_event.is_set():
-            with self._lock:
-                if self._finalized or self._aborted:
-                    return
-                snapshot = self._latest_words
-                start_idx = len(self._cleaned_prefix_tokens)
-                settled_end = self._settled_end_index(snapshot)
-                end_idx = _choose_block_end(
-                    snapshot, start_idx, settled_end, self.MIN_BLOCK_WORDS, self.MAX_BLOCK_WORDS
-                )
-                if end_idx is None:
-                    return
-                slice_words = snapshot[start_idx:end_idx]
-                slice_tokens = [_norm_word_token(w) for w in slice_words]
-                prior_ctx = self._cleaned_chunks[-1][-250:] if self._cleaned_chunks else ""
-                ctx = self._context
-                vocab = self._vocabulary
+        try:
+            while not self._cancel_event.is_set():
+                with self._lock:
+                    if self._finalized or self._aborted:
+                        return
+                    snapshot = self._latest_words
+                    start_idx = len(self._cleaned_prefix_tokens)
+                    settled_end = self._settled_end_index(snapshot)
+                    end_idx = _choose_block_end(
+                        snapshot, start_idx, settled_end, self.MIN_BLOCK_WORDS, self.MAX_BLOCK_WORDS
+                    )
+                    if end_idx is None:
+                        if self._worker is threading.current_thread():
+                            self._worker = None
+                        return
+                    slice_words = snapshot[start_idx:end_idx]
+                    slice_tokens = [_norm_word_token(w) for w in slice_words]
+                    prior_ctx = self._cleaned_chunks[-1][-250:] if self._cleaned_chunks else ""
+                    ctx = self._context
+                    vocab = self._vocabulary
 
-            if not engine.is_loaded:
-                if not engine.load():
+                if not engine.is_loaded:
+                    if not engine.load():
+                        with self._lock:
+                            self._aborted = True
+                        return
+                if self._cancel_event.is_set():
+                    return
+
+                ver = self._clean_verified_slice(
+                    slice_words,
+                    context=ctx,
+                    prior_context=prior_ctx,
+                    vocabulary=vocab,
+                )
+                if self._cancel_event.is_set():
+                    return
+                if ver is None or not ver.ok:
+                    _LOG.info(
+                        "Aborting rolling cleanup after block failure (%s); finalize will run clean_final",
+                        ";".join(ver.notes) if ver is not None else "error",
+                    )
                     with self._lock:
                         self._aborted = True
                     return
-            if self._cancel_event.is_set():
-                return
 
-            ver = self._clean_verified_slice(
-                slice_words,
-                context=ctx,
-                prior_context=prior_ctx,
-                vocabulary=vocab,
-            )
-            if self._cancel_event.is_set():
-                return
-            if ver is None or not ver.ok:
-                _LOG.info(
-                    "Aborting rolling cleanup after block failure (%s); finalize will run clean_final",
-                    ";".join(ver.notes) if ver is not None else "error",
-                )
                 with self._lock:
-                    self._aborted = True
-                return
-
+                    if self._cancel_event.is_set() or self._aborted:
+                        return
+                    self._cleaned_prefix_tokens.extend(slice_tokens)
+                    if ver.text.strip():
+                        self._cleaned_chunks.append(ver.text.strip())
+                    self._pipeline._last_used_ts = time.monotonic()
+        finally:
             with self._lock:
-                if self._finalized or self._aborted:
-                    return
-                self._cleaned_prefix_tokens.extend(slice_tokens)
-                if ver.text.strip():
-                    self._cleaned_chunks.append(ver.text.strip())
-                self._pipeline._last_used_ts = time.monotonic()
+                if self._worker is threading.current_thread():
+                    self._worker = None
 
     def cancel(self) -> None:
         self._cancel_event.set()
