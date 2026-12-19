@@ -638,6 +638,14 @@ def validate_and_apply_reconcile_patches(
             continue
         find = str(item.get("find") or "")
         replace = str(item.get("replace") or "")
+        if find and replace and find != replace:
+            per_del_w = max(0, len(find.split()) - len(replace.split()))
+            per_del_c = max(0, len(find) - len(replace))
+            if (per_del_w >= 2 and (per_del_w / float(total_words)) > 0.15) or (
+                per_del_c > max(12, int(total_chars * 0.15))
+            ):
+                rejected.append((find, replace, "single_edit_deletion"))
+                continue
         ok, reason = _is_valid_reconcile_edit(
             find,
             replace,
