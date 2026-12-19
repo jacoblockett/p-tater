@@ -350,8 +350,15 @@ class PurposeBuiltCleaner:
                 drop[i + 2] = True
 
             elif w1 == "i" and w2 == "mean":
+                prev_w_idx = self._adjacent_word_idx(tokens, i, -1)
+                prev_w = tokens[prev_w_idx].lower_ if prev_w_idx is not None else ""
                 next_w_idx = self._adjacent_word_idx(tokens, i + 1, 1)
                 next_w = tokens[next_w_idx].lower_ if next_w_idx is not None else ""
+                if prev_w in {
+                    "what", "do", "does", "did", "don't", "doesn't", "didn't",
+                    "know", "see", "understand",
+                }:
+                    continue
                 comma_before = i == 0 or self._has_direct_punct_neighbor(
                     tokens, i, -1, {",", ".", "...", "…", "—"}
                 )

@@ -180,6 +180,7 @@ def test_cleaner_preserves_mm_hmm_and_mends_stray_periods_and_stutters() -> None
     cleaner.load()
 
     assert cleaner.clean("Mm-hmm.").text == "Mm-hmm."
+    assert cleaner.clean("That's what I mean.").text == "That's what I mean."
     assert "presets of whatever" in cleaner.clean("Create useful presets. of whatever permission set.").text.lower()
     stutter_res = cleaner.clean("The next. The next page needs work.")
     assert stutter_res.text == "The next page needs work."
