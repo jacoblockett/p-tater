@@ -920,6 +920,36 @@ def test_validate_and_apply_reconcile_patches_guardrails() -> None:
     assert any(r[2] == "empty_replacement" for r in rej_ret)
     assert any("forget I said anything" in a[0] for a in app_ret)
 
+    # 26-word explicit retraction allowed under 15%, plus post-deletion space/cap polish preserving \n\n
+    long_filler = " ".join(
+        [
+            "We need to keep the settings drawer predictable across desktop and laptop screens while preserving saved filters and keyboard navigation behavior for every user session."
+        ]
+        * 7
+    )
+    retraction_26 = (
+        "Maybe we should also consider adding a tiny experimental animation on the status pill footer for Tuesday. "
+        "Never mind, forget I said anything about that idea."
+    )
+    assert len(retraction_26.split()) == 26
+    doc_26 = f"{long_filler} {retraction_26} and then keep going.\n\nNext paragraph stays separate."
+    p_26, app_26, rej_26 = validate_and_apply_reconcile_patches(
+        doc_26,
+        [{"find": retraction_26, "replace": ""}],
+    )
+    assert app_26 == [(retraction_26, "")]
+    assert not rej_26
+    assert "And then keep going." in p_26
+    assert "\n\nNext paragraph stays separate." in p_26
+    assert "  " not in p_26
+
+    # Deleting "Um, " right after a period capitalizes the next sentence start cleanly
+    p_cap, _, _ = validate_and_apply_reconcile_patches(
+        "First sentence. Um, second sentence.\n\nThird paragraph.",
+        [{"find": "Um, ", "replace": ""}],
+    )
+    assert p_cap == "First sentence. Second sentence.\n\nThird paragraph."
+
 
 def test_rolling_cleanup_session_flows_and_reconcile_guard() -> None:
     import json

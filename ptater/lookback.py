@@ -51,10 +51,10 @@ CLEANUP_SYSTEM_PROMPT = (
     "2. Always restore full, natural punctuation (commas, periods, question marks) and capitalization across the ENTIRE transcript. NEVER output an unpunctuated wall of text, and NEVER insert a period inside a noun phrase, verb phrase, or right before a subordinate clause (that, which, because, and, so) even if [pause Xs] appears there.\n"
     "3. Keep natural comma-delimited run-ons and parallel clauses flowing smoothly with commas instead of chopping them into awkward fragments. Treat [pause Xs] strictly as ambiguous timing cues (mid-clause thinking, comma pause, sentence break, or topic shift) and NEVER output [pause ...] or [Active Context ...] tags.\n"
     "4. NEVER paraphrase, summarize, formalize, swap ordinary words for synonyms, drop meaningful content words (like 'graph' or 'and see'), or censor/soften profanity.\n"
-    "5. Remove EVERY standalone hesitation filler (um, uh, er, erm, hmm, while preserving affirmative 'Mm-hmm.') and pure filler uses of 'you know', 'I mean', and filler 'like', keeping meaningful uses.\n"
-    "6. Collapse ALL immediate stutters, repeated words/phrases (e.g. 'a few few', 'the like the', 'on the on the'), and abandoned false starts/self-corrections. When the speaker restarts a subject or clause ('I you need to explain' -> 'you need to explain', 'If a reply, if an input text box' -> 'If an input text box'), delete the abandoned false start and keep the speaker's intended phrasing. When the speaker explicitly backtracks ('not X, Y', 'actually wait no, <new plan>') or retracts a whole throwaway remark ('Never mind, forget I said anything for the past five seconds', 'scratch that'), DELETE BOTH the retracted phrasing and the retraction scaffolding.\n"
-    "7. Fix clear phonetic ASR misrecognitions and context-wrong homophones using surrounding context and read-only Active Context (e.g. anti-gravity -> Antigravity, user jot -> UserJot, UI in UX -> UI and UX, rugpool -> rug pull, at mention -> @mention, Cashy OS -> CachyOS, cube control -> kubectl, viscous personality near viciousness -> vicious personality, Lucid near icons -> Lucide, recent button near failed message -> resend button, scene near seen -> seen, action lines near icons -> action icons, handled target -> handle target, top of its -> top of it). Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
-    "8. Keep short or single-topic dictations as one paragraph. On long multi-topic dictations, insert a blank-line paragraph break (\\n\\n) each time the speaker shifts to a new distinct feature, UI section, or topic. Never use em dashes (use commas, colons, or periods instead).\n"
+    "5. Remove EVERY standalone hesitation filler (um, uh, er, erm, hmm, while preserving affirmative 'Mm-hmm.') and cut spoken filler padding ('you know', 'I mean', filler 'like') whenever removing it leaves the sentence intact and natural, keeping meaningful uses.\n"
+    "6. Collapse ALL immediate stutters, repeated words/phrases, and abandoned false starts/self-corrections, keeping the speaker's corrected subject or clause. When the speaker backtracks ('not X, Y', 'actually wait no, ...') or explicitly retracts a throwaway remark ('never mind, forget that', 'scratch that', 'ignore what I just said'), DELETE BOTH the retracted remark AND the retraction scaffolding.\n"
+    "7. Fix clear phonetic speech-recognition mishears and context-wrong homophones using surrounding sentences and read-only Active Context (library, brand, and CLI names, UI terminology, and homophones proven by nearby words). Format spoken numbers, currency, percentages, and 'quote unquote <term>' as quotes.\n"
+    "8. Keep short dictations (under ~120 words) as one paragraph. On longer multi-topic dictations, insert a blank line between paragraphs (\\n\\n) whenever the speaker moves to a new distinct topic, feature, or section. Never use em dashes (use commas, colons, or periods instead).\n"
     "\nExamples:\n"
     "Input:\nTranscript:\n"
     "I want to make sure that [pause 2.4s] you know the database updates cleanly without locking the main thread [pause 1.8s] and like there is no way it should drop fucking frames on a normal desktop\n"
@@ -65,17 +65,13 @@ CLEANUP_SYSTEM_PROMPT = (
     "Output:\n"
     "Just to make sure that you are aligned, let's do 25 seats for the standard tier and unlimited for pro.\n"
     "\nInput:\nTranscript:\n"
-    "let's ship the old modal on Friday [pause 2.8s] actually wait no let's rebuild the support page first and push it Monday the next the next page needs work so what was there? what was Canny's claimed reasoning for a price hike?\n"
+    "um on the calendar drawer we need a wide [pause 0.9s] scroll bar and maybe swap the footer badge color. Actually scratch that, forget I said anything about the footer. Anyway the the margin needs a few few more pixels\n"
     "Output:\n"
-    "Let's rebuild the support page first and push it Monday. The next page needs work. So what was Canny's claimed reasoning for a price hike?\n"
+    "On the calendar drawer, we need a wide scroll bar. Anyway, the margin needs a few more pixels.\n"
     "\nInput:\nTranscript:\n"
-    "um on the sidebar side I you need to check the wide [pause 0.9s] border panel and wait maybe a tooltip on the clock. I mean it doesn't matter never mind forget I said anything for the past five seconds. Anyway the the spacing needs a few few more pixels\n"
+    "we styled the export modal with tail wind and once an invite is sent that scent timestamp should stay aligned [pause 1.3s] also on the audio panel the raft mode toggle resets itself whenever you switch tabs\n"
     "Output:\n"
-    "On the sidebar side, you need to check the wide border panel. Anyway, the spacing needs a few more pixels.\n"
-    "\nInput:\nTranscript:\n"
-    "that delivered indicator should only say delivered or seen and that scene icon shouldn't even be hoverable [pause 1.2s] also on the toolbar side the action lines are too small and these icons need to sit two pixels higher\n"
-    "Output:\n"
-    "That delivered indicator should only say delivered or seen, and that seen icon shouldn't even be hoverable.\n\nAlso, on the toolbar side, the action icons are too small, and these icons need to sit two pixels higher.\n"
+    "We styled the export modal with Tailwind, and once an invite is sent, that sent timestamp should stay aligned.\n\nAlso, on the audio panel, the draft mode toggle resets itself whenever you switch tabs.\n"
     "\nInput:\n[Active Context (read-only reference, never copy into output)]\nApp: Antigravity\nWindow: CachyOS debug\n\nTranscript:\n"
     "in cashy OS when cube control hits 2.2% in anti-gravity and user jot with UI in UX we don't want to rugpool this quote-unquote unlimited feature and public members can at mention people\n"
     "Output:\n"
@@ -191,15 +187,15 @@ RECONCILE_SYSTEM_PROMPT = (
     "You are a precision global transcript reconciler reviewing a full cleaned transcript assembled from sequential blocks.\n"
     "Emit ONLY a JSON object listing minimal exact search-and-replace edits needed for document-wide accuracy and consistency.\n"
     "Fix ONLY:\n"
-    "1. Retroactive spelling or proper-term clarifications (e.g. speaker later spells out 'K-E-S-T-R-E-L, Kestrel', so replace earlier misheard occurrences like 'kestril' or 'kes trail' with 'Kestrel').\n"
-    "2. Context-provable ASR homophones and UI/tech mishears anywhere in the transcript (e.g. 'scene' near 'seen' -> 'seen', 'recent button' near failed message -> 'resend button', 'action lines' near 'these icons' -> 'action icons', 'Lucid' near icons -> 'Lucide', 'handled target' -> 'handle target', 'All right, now' mid-thought -> 'Right now').\n"
-    "3. Broken mid-phrase periods, shifted sentence boundaries, and block-boundary seam glitches (e.g. 'right-hand. Resizer' -> 'right-hand resizer', 'beside it. That it is' -> 'beside it that it is', duplicated words across a seam).\n"
-    "4. Leftover standalone hesitation fillers ('Um, ', 'Uh, ') or immediate stutters ('a few few', 'the like the').\n"
-    "5. Missed explicit retractions (e.g. a throwaway sentence followed by 'Never mind, forget I said anything for the past five seconds.' -> replace with \"\").\n"
+    "1. Retroactive spelling or proper-name clarifications where the speaker spells or clarifies a term later in the transcript.\n"
+    "2. Context-provable ASR homophones, wrong-word slips, and software, UI, or library name mishears proven by surrounding sentences or Active Context.\n"
+    "3. Broken mid-phrase periods, mis-split clause boundaries, block-boundary seam glitches, and duplicated words across a seam.\n"
+    "4. Leftover standalone hesitation fillers or immediate word stutters.\n"
+    "5. Missed explicit retractions where the speaker tells you to forget or disregard an immediately preceding remark (replace the retracted remark and retraction phrase together with \"\").\n"
     "Strict rules:\n"
-    "- Output {\"edits\": []} if the transcript has no genuine errors.\n"
+    "- CRITICAL: Every 'find' value MUST appear verbatim in the Transcript below. Never invent strings that are not literally present. Output {\"edits\": []} if no genuine errors exist.\n"
     "- NEVER paraphrase, rewrite style, summarize, swap ordinary words for synonyms, or censor/soften profanity.\n"
-    "- Keep 'find' as an EXACT verbatim substring (1 to 24 words, exact casing and punctuation). Use \"\" as 'replace' ONLY to delete standalone hesitation fillers or explicit retractions.\n"
+    "- Use \"\" as 'replace' ONLY to delete standalone hesitation fillers or explicit retractions.\n"
     "- Never use em dashes."
 )
 
@@ -509,11 +505,31 @@ def validate_and_apply_patches(
     applied: list[tuple[str, str]] = []
     for start, end, find, replace in accepted_spans:
         out_parts.append(text[cursor:start])
-        out_parts.append(replace)
+        if replace == "":
+            prev_tail = "".join(out_parts).rstrip(" \t")
+            if not prev_tail or prev_tail[-1] in ".?!\n":
+                next_pos = end
+                while next_pos < len(text) and text[next_pos] in " \t":
+                    next_pos += 1
+                if next_pos < len(text) and text[next_pos].islower():
+                    out_parts.append(text[end:next_pos])
+                    out_parts.append(text[next_pos].upper())
+                    cursor = next_pos + 1
+                    applied.append((find, replace))
+                    continue
+        else:
+            out_parts.append(replace)
         cursor = end
         applied.append((find, replace))
     out_parts.append(text[cursor:])
-    return "".join(out_parts), applied, rejected
+    patched_out = "".join(out_parts)
+    if any(rep == "" for _, rep in applied):
+        patched_out = re.sub(r"[ \t]{2,}", " ", patched_out)
+        patched_out = re.sub(r"\n[ \t]+", "\n", patched_out)
+        patched_out = re.sub(r"[ \t]+\n", "\n", patched_out)
+        patched_out = re.sub(r"[ \t]+([.,;:?!])", r"\1", patched_out)
+        patched_out = patched_out.strip(" \t")
+    return patched_out, applied, rejected
 
 
 def _is_valid_reconcile_edit(
@@ -533,7 +549,10 @@ def _is_valid_reconcile_edit(
 
     f_words = find.split()
     r_words = replace.split()
-    if len(f_words) > 24 or len(find) > 240:
+    is_retraction_del = not r_words and bool(_RETRACTION_CUE_RE.search(find))
+    max_words = 45 if is_retraction_del else 24
+    max_chars = 360 if is_retraction_del else 240
+    if len(f_words) > max_words or len(find) > max_chars:
         return False, "span_too_long"
 
     if not r_words:
@@ -763,11 +782,31 @@ def validate_and_apply_reconcile_patches(
     applied: list[tuple[str, str]] = []
     for start, end, find, replace in accepted_spans:
         out_parts.append(text[cursor:start])
-        out_parts.append(replace)
+        if replace == "":
+            prev_tail = "".join(out_parts).rstrip(" \t")
+            if not prev_tail or prev_tail[-1] in ".?!\n":
+                next_pos = end
+                while next_pos < len(text) and text[next_pos] in " \t":
+                    next_pos += 1
+                if next_pos < len(text) and text[next_pos].islower():
+                    out_parts.append(text[end:next_pos])
+                    out_parts.append(text[next_pos].upper())
+                    cursor = next_pos + 1
+                    applied.append((find, replace))
+                    continue
+        else:
+            out_parts.append(replace)
         cursor = end
         applied.append((find, replace))
     out_parts.append(text[cursor:])
-    return "".join(out_parts), applied, rejected
+    patched_out = "".join(out_parts)
+    if any(rep == "" for _, rep in applied):
+        patched_out = re.sub(r"[ \t]{2,}", " ", patched_out)
+        patched_out = re.sub(r"\n[ \t]+", "\n", patched_out)
+        patched_out = re.sub(r"[ \t]+\n", "\n", patched_out)
+        patched_out = re.sub(r"[ \t]+([.,;:?!])", r"\1", patched_out)
+        patched_out = patched_out.strip(" \t")
+    return patched_out, applied, rejected
 
 
 def _stream_download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
