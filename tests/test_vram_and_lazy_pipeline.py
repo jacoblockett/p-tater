@@ -545,7 +545,8 @@ def test_llama_server_fast_flags_and_legacy_fallback() -> None:
     fast_cmd = srv._build_launch_cmd(exe, gguf, 12345, use_fast_flags=True)
     assert "-ctk" in fast_cmd and "q8_0" in fast_cmd
     assert "-ctv" in fast_cmd
-    assert "--spec-type" in fast_cmd and "ngram-simple" in fast_cmd
+    assert "-np" in fast_cmd and fast_cmd[fast_cmd.index("-np") + 1] == "1"
+    assert "--spec-type" not in fast_cmd
 
     safe_cmd = srv._build_launch_cmd(exe, gguf, 12345, use_fast_flags=False)
     assert "-ctk" not in safe_cmd
@@ -597,10 +598,10 @@ def test_llama_server_fast_flags_and_legacy_fallback() -> None:
         assert srv.load() is True
     try:
         assert len(seen_cmds) == 2
-        assert "--spec-type" in seen_cmds[0]
         assert "-ctk" in seen_cmds[0]
-        assert "--spec-type" not in seen_cmds[1]
+        assert "-ctv" in seen_cmds[0]
         assert "-ctk" not in seen_cmds[1]
+        assert "-ctv" not in seen_cmds[1]
     finally:
         srv.unload()
 

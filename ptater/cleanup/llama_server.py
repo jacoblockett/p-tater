@@ -36,7 +36,7 @@ _LLAMA_KEEP_EXES = {"llama-server.exe", "llama-server"}
 
 DEFAULT_LOOKBACK_REPO = "bartowski/Qwen2.5-14B-Instruct-GGUF"
 DEFAULT_LOOKBACK_GGUF = "Qwen2.5-14B-Instruct-Q4_K_M.gguf"
-DEFAULT_SPEC_TYPE = "ngram-simple"
+DEFAULT_SPEC_TYPE = "none"
 
 
 @dataclass(frozen=True)

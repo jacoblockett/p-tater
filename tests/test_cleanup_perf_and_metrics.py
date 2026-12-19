@@ -60,7 +60,7 @@ def test_llama_server_single_slot_and_keep_alive_reconnect() -> None:
     assert "-np" in cmd and cmd[cmd.index("-np") + 1] == "1"
     assert "-c" in cmd and cmd[cmd.index("-c") + 1] == "4096"
     assert "-ctk" in cmd and "q8_0" in cmd
-    assert "--spec-type" in cmd and "ngram-simple" in cmd
+    assert "--spec-type" not in cmd
 
     srv.port = 9999
     attempts = {"count": 0}
