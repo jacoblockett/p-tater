@@ -27,6 +27,12 @@ _INCOMPLETE_END_WORDS: frozenset[str] = frozenset(
         "from", "at", "on", "in",
     }
 )
+_CONTINUATION_START_WORDS: frozenset[str] = frozenset(
+    {
+        "of", "to", "that", "which", "and", "but", "or", "so", "for", "with", "about",
+        "because", "than", "into", "from", "at", "on", "in", "by", "as",
+    }
+)
 _SENTENCE_START_SUBJECTS: frozenset[str] = frozenset(
     {"i", "it", "we", "they", "you", "he", "she", "there", "this", "that"}
 )
@@ -263,20 +269,33 @@ class PurposeBuiltCleaner:
         n = len(tokens)
 
         # Pass 1: Pure hesitation fillers ("um", "uh", "erm", "ooh", etc.), Whisper pause ellipses,
-        # and fake mid-sentence periods before dangling prepositional/conjunction fragments.
+        # and fake mid-sentence periods before dangling prepositional/conjunction or lowercase fragments.
         for i, tok in enumerate(tokens):
             if tok.lower_ in _HESITATION_FILLERS:
-                drop[i] = True
+                adj_hyphen = (
+                    (tok.i > 0 and doc[tok.i - 1].text == "-")
+                    or (tok.i + 1 < len(doc) and doc[tok.i + 1].text == "-")
+                )
+                if not adj_hyphen:
+                    drop[i] = True
             elif tok.text in ("...", "…"):
                 drop[i] = True
                 stripped_ellipsis_indices.add(i)
             elif tok.text == "." and 0 < i < n - 1:
                 nxt = tokens[i + 1]
-                if (
-                    nxt.idx not in pause_before_char
-                    and nxt.pos_ in {"ADP", "SCONJ", "CCONJ"}
-                    and nxt.sent.root.pos_ in {"ADP", "SCONJ", "CCONJ"}
-                ):
+                is_lower_cont = (
+                    nxt.text[:1].islower()
+                    and nxt.lower_ != "i"
+                    and nxt.idx not in pause_before_char
+                )
+                is_dangling_pos = (
+                    nxt.pos_ in {"ADP", "SCONJ", "CCONJ"}
+                    and (
+                        (nxt.idx not in pause_before_char and nxt.sent.root.pos_ in {"ADP", "SCONJ", "CCONJ"})
+                        or nxt.text[:1].islower()
+                    )
+                )
+                if is_lower_cont or is_dangling_pos:
                     drop[i] = True
                     stripped_ellipsis_indices.add(i)
 
@@ -385,10 +404,15 @@ class PurposeBuiltCleaner:
                 drop[i] = True
 
         # Pass 4: Immediate 3-token, 2-token, and 1-token stutter / false-start collapse.
-        def has_sentence_break_between(idx_a: int, idx_b: int) -> bool:
+        def has_hard_sentence_break_between(idx_a: int, idx_b: int) -> bool:
+            period_count = 0
             for k in range(idx_a + 1, idx_b):
-                if tokens[k].text in {".", "?", "!"}:
+                if tokens[k].text in {"?", "!"}:
                     return True
+                if tokens[k].text == ".":
+                    period_count += 1
+                    if period_count > 1:
+                        return True
             return False
 
         def collapse_ngrams(span_len: int) -> None:
@@ -400,12 +424,16 @@ class PurposeBuiltCleaner:
                 first = kept_word_indices[ptr : ptr + span_len]
                 second = kept_word_indices[ptr + span_len : ptr + 2 * span_len]
                 if (
-                    not has_sentence_break_between(first[0], second[-1])
+                    not has_hard_sentence_break_between(first[0], second[-1])
                     and [tokens[x].lower_ for x in first] == [tokens[x].lower_ for x in second]
                 ):
+                    has_period_between = any(tokens[k].text == "." for k in range(first[0] + 1, second[0]))
                     if span_len == 1:
                         has_comma = any(tokens[k].text == "," for k in range(first[0] + 1, second[0]))
                         if has_comma and tokens[first[0]].lower_ in _COMMA_STUTTER_SAFE_SKIP:
+                            ptr += 1
+                            continue
+                        if has_period_between and tokens[first[0]].lower_ in _COMMA_STUTTER_SAFE_SKIP:
                             ptr += 1
                             continue
                     for x in first:
@@ -413,6 +441,8 @@ class PurposeBuiltCleaner:
                     for k in range(first[0] + 1, second[0]):
                         if self._is_punct_tok(tokens[k]):
                             drop[k] = True
+                            if tokens[k].text == ".":
+                                stripped_ellipsis_indices.add(k)
                     ptr += span_len
                 else:
                     ptr += 1
@@ -493,7 +523,11 @@ class PurposeBuiltCleaner:
                         last_kept_tok.pos_ in _INCOMPLETE_END_POS
                         or last_kept_tok.lower_ in _INCOMPLETE_END_WORDS
                     )
-                    if not already_ended and not incomplete:
+                    next_continues = (
+                        tok.pos_ in {"ADP", "SCONJ", "CCONJ", "PART"}
+                        or tok.lower_ in _CONTINUATION_START_WORDS
+                    )
+                    if not already_ended and not incomplete and not next_continues:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "."
                         last_was_sentence_end = True
                     elif already_ended:
