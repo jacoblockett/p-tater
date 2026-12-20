@@ -103,10 +103,10 @@ def test_detect_boundary_issues_catches_regressions_without_false_positives(clea
     issues_154 = detect_boundary_issues(id154, nlp=nlp)
     assert any(k == "run_on_clause" for k, _ in issues_154), issues_154
 
-    # ID 159: dangling "Because..." subordinate clause
+    # ID 159: dangling "Because..." subordinate clause (with comma inside)
     id159 = (
         "Okay, well, what the fuck is causing it? "
-        "Because you've already said that it shouldn't have done it the first time and it shouldn't have done it after your update. "
+        "Because you've already said that it shouldn't have done it the first time, and it shouldn't have done it after your update. "
         "So why is it happening?"
     )
     issues_159 = detect_boundary_issues(id159, nlp=nlp)
@@ -121,10 +121,10 @@ def test_detect_boundary_issues_catches_regressions_without_false_positives(clea
     assert any(k == "broken_fragment" for k, _ in issues_160), issues_160
 
     # Hanging-word period
-    hanging = "We need to make sure we have access to. Some new files right away."
+    hanging = "We need to check the. New files right away."
     assert any(k == "broken_fragment" for k, _ in detect_boundary_issues(hanging, nlp=nlp))
 
-    # Clean natural dictations and short commands must NOT trigger false positives.
+    # Clean natural dictations, stranded prepositions, clause-final copulas, and short commands must NOT trigger.
     clean_samples = [
         "Investigate.",
         "Take a peek. One just appeared in front of my face.",
@@ -133,6 +133,10 @@ def test_detect_boundary_issues_catches_regressions_without_false_positives(clea
         "Why? Because it broke during the update.",
         "Also, when you reload the app, the window jumps across the screen.",
         "Okay, that's different from expectation. Right?",
+        "That's what we need to be looking at.",
+        "I don't know why that would be.",
+        "That's the background you've got going on.",
+        "That's what you're trying to get at.",
     ]
     for sample in clean_samples:
         found = detect_boundary_issues(sample, nlp=nlp)
@@ -182,6 +186,25 @@ def test_soft_boundary_retry_and_no_spacy_fallback(cleaner: PurposeBuiltCleaner)
     assert ver2.ok is True
     assert len(calls2) == 2
     assert ver2.text == bad_first
+
+    # Case 3: hard failure on pass 1 followed by soft-only warning on pass 2 keeps pass-2 LLM output.
+    calls3: list[str] = []
+    raw_hard = "This shit is fucking broken. Spawn a completely detached session and tell it to figure it out."
+    censored_pass1 = "This stuff is freaking broken. Spawn a completely detached session and tell it to figure it out."
+    soft_pass2 = (
+        "This shit is fucking broken. Spawn a completely detached. Session and tell it to figure it out."
+    )
+
+    class _HardThenSoftEngine:
+        def clean(self, _text: str, *, extra_instruction: str = "", **_kw) -> str:
+            calls3.append(extra_instruction)
+            return censored_pass1 if len(calls3) == 1 else soft_pass2
+
+    ver3 = clean_and_verify_transcript(_HardThenSoftEngine(), raw_hard, nlp=nlp)
+    assert ver3 is not None
+    assert ver3.ok is True
+    assert len(calls3) == 2
+    assert ver3.text == soft_pass2
 
     # Verify soft-only helper distinguishes soft vs hard notes.
     assert is_soft_boundary_only(["broken_fragment:Session and tell"]) is True
