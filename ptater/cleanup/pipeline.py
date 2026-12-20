@@ -52,6 +52,7 @@ from ptater.cleanup.verifier import (
     _extract_session_proper_terms,
     _is_tech_style_term,
     _parse_reconcile_edits_json,
+    is_soft_boundary_only,
     validate_and_apply_reconcile_patches,
     verify_cleaned_transcript,
 )
@@ -519,6 +520,20 @@ def _retry_instruction_for_notes(notes: list[str], *, strict_full: bool) -> str:
         return "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."
     if any(n.startswith("ungrounded_term:") for n in notes):
         return "IMPORTANT: Do not introduce ungrounded acronyms or words that do not sound like the spoken input."
+    frag_note = next((n for n in notes if n.startswith("broken_fragment:")), None)
+    if frag_note is not None:
+        excerpt = frag_note.split(":", 1)[1].strip()
+        return (
+            f"IMPORTANT: Fix the sentence fragment near '{excerpt}' by merging it with its neighboring "
+            "sentence using commas instead of a period. Every sentence must be a complete grammatical thought."
+        )
+    run_on_note = next((n for n in notes if n.startswith("run_on_clause:")), None)
+    if run_on_note is not None:
+        excerpt = run_on_note.split(":", 1)[1].strip()
+        return (
+            f"IMPORTANT: Add natural commas or a sentence break to fix the unpunctuated run-on near "
+            f"'{excerpt}' while keeping every original word."
+        )
     if strict_full:
         return "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."
     return ""
@@ -535,13 +550,15 @@ def clean_and_verify_transcript(
     extra_terms: list[str] | tuple[str, ...] | None = None,
     retry_all_failures: bool = False,
     telemetry: CleanupTelemetry | None = None,
+    audio_slice_fn: Callable[[float, float], Any] | None = None,
+    nlp: Any | None = None,
 ) -> VerificationResult | None:
     """Shared LLM clean, verify, and single-retry helper for both final and rolling paths."""
     raw_clean = (raw_text or "").strip()
     if not raw_clean:
         return VerificationResult(ok=True, text="", notes=[], drift_ratio=0.0)
 
-    annotated = build_annotated_transcript(raw_clean, words=words)
+    annotated = build_annotated_transcript(raw_clean, words=words, audio_slice_fn=audio_slice_fn)
     phonetic_cands = retrieve_phonetic_candidates(
         raw_clean,
         words=words,
@@ -584,10 +601,15 @@ def clean_and_verify_transcript(
         context=context,
         vocabulary=vocabulary,
         phonetic_candidates=phonetic_cands,
+        nlp=nlp,
     )
     if not ver.ok:
+        soft_pass1 = ver if is_soft_boundary_only(ver.notes) else None
         should_retry = retry_all_failures or any(
-            n in ("punctuation_collapse", "dropped_clause", "profanity_censored") or n.startswith("ungrounded_term:")
+            n in ("punctuation_collapse", "dropped_clause", "profanity_censored")
+            or n.startswith("ungrounded_term:")
+            or n.startswith("broken_fragment:")
+            or n.startswith("run_on_clause:")
             for n in ver.notes
         )
         extra_msg = _retry_instruction_for_notes(ver.notes, strict_full=retry_all_failures) if should_retry else ""
@@ -603,9 +625,15 @@ def clean_and_verify_transcript(
                     context=context,
                     vocabulary=vocabulary,
                     phonetic_candidates=phonetic_cands,
+                    nlp=nlp,
                 )
             except Exception as exc:
                 _LOG.warning("Cleanup retry failed: %s", exc)
+        if not ver.ok and soft_pass1 is not None:
+            if is_soft_boundary_only(ver.notes):
+                chosen = ver if len(ver.notes) <= len(soft_pass1.notes) else soft_pass1
+                return VerificationResult(ok=True, text=chosen.text, notes=[], drift_ratio=chosen.drift_ratio)
+            return VerificationResult(ok=True, text=soft_pass1.text, notes=[], drift_ratio=soft_pass1.drift_ratio)
     return ver
 
 
@@ -718,6 +746,7 @@ class CleanupPipeline:
         use_gpu: bool = True,
         context: Any | None = None,
         vocabulary: list[str] | tuple[str, ...] | None = None,
+        audio_slice_fn: Callable[[float, float], Any] | None = None,
     ) -> CleanResult:
         t0 = time.monotonic()
         telemetry = CleanupTelemetry(
@@ -777,6 +806,8 @@ class CleanupPipeline:
             vocabulary=vocabulary,
             retry_all_failures=False,
             telemetry=telemetry,
+            audio_slice_fn=audio_slice_fn,
+            nlp=getattr(self._spacy, "_nlp", None),
         )
         telemetry.cleanup_tail_ms = (time.monotonic() - t_clean) * 1000.0
         self._last_used_ts = time.monotonic()
@@ -923,11 +954,13 @@ class RollingCleanupSession:
         context: Any | None = None,
         vocabulary: list[str] | tuple[str, ...] | None = None,
         use_gpu: bool = True,
+        audio_slice_fn: Callable[[float, float], Any] | None = None,
     ) -> None:
         self._pipeline = pipeline
         self._context = context
         self._vocabulary = vocabulary
         self._use_gpu = bool(use_gpu)
+        self._audio_slice_fn = audio_slice_fn
 
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
@@ -993,6 +1026,7 @@ class RollingCleanupSession:
         vocabulary: list[str] | tuple[str, ...] | None,
         extra_terms: list[str] | tuple[str, ...] | None = None,
         telemetry: CleanupTelemetry | None = None,
+        audio_slice_fn: Callable[[float, float], Any] | None = None,
     ) -> VerificationResult | None:
         engine = self._pipeline._engine
         if engine is None:
@@ -1010,6 +1044,8 @@ class RollingCleanupSession:
             extra_terms=extra_terms,
             retry_all_failures=True,
             telemetry=telemetry,
+            audio_slice_fn=audio_slice_fn if audio_slice_fn is not None else self._audio_slice_fn,
+            nlp=getattr(self._pipeline._spacy, "_nlp", None),
         )
 
     def _worker_loop(self) -> None:
@@ -1112,6 +1148,7 @@ class RollingCleanupSession:
         context: Any | None = None,
         vocabulary: list[str] | tuple[str, ...] | None = None,
         force_reconcile: bool | None = None,
+        audio_slice_fn: Callable[[float, float], Any] | None = None,
     ) -> CleanResult:
         t0 = time.monotonic()
         with self._lock:
@@ -1164,6 +1201,7 @@ class RollingCleanupSession:
                 use_gpu=use_gpu,
                 context=eff_ctx,
                 vocabulary=eff_vocab,
+                audio_slice_fn=audio_slice_fn if audio_slice_fn is not None else self._audio_slice_fn,
             )
             self.last_telemetry = self._pipeline.last_telemetry
             return res
@@ -1184,6 +1222,7 @@ class RollingCleanupSession:
                 vocabulary=eff_vocab,
                 extra_terms=d_terms,
                 telemetry=telemetry,
+                audio_slice_fn=audio_slice_fn,
             )
             if tail_ver is not None and tail_ver.ok:
                 tail_clean = tail_ver.text.strip()
