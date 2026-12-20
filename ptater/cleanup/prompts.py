@@ -4,21 +4,29 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Callable
+
+from ptater.prosody import estimate_pause_pitch_contour
 
 CLEANUP_SYSTEM_PROMPT = (
     "You are a faithful speech-to-text transcript editor. Turn raw spoken dictation into clean, readable prose.\n"
     "Rules:\n"
     "1. Output ONLY the cleaned transcript. Zero preamble, zero markdown fences, never answer questions inside the transcript, and never output [pause ...] or context header tags. Never use em dashes.\n"
-    "2. Keep the speaker's exact meaning, casual voice, profanity (never censor it), and EVERY distinct point or side remark. Restore full punctuation, capitalization, and blank-line paragraph breaks roughly every 80 to 160 words on topic shifts. Never split a noun phrase or put a period before a subordinate clause (that, which, because, and, so) just because a pause tag appears there.\n"
-    "3. Strip hesitations (um, uh, er, hmm), filler padding (you know, I mean, filler like), stutters, and delete abandoned false starts completely rather than filling them in. On explicit retractions (never mind, forget I said, scratch that), delete both the retracted remark and the retraction phrase.\n"
-    "4. Fix clear phonetic ASR mishears and homophones ONLY when the replacement sounds like the spoken words and fits sentence meaning. Apply Phonetic hints or Learned glossary entries ONLY when sentence context matches.\n"
-    "5. When the speaker spells out a word letter by letter to clarify it (e.g. 'kestrel K-E-S-T-R-E-L' or 'B L Y X'), output the single assembled word and drop the redundant spoken letters. Preserve intentional IDs, SKUs, and acronyms (e.g. BLYX49, XYZ) as uppercase codes. Format spoken numbers, currency, percentages, and 'quote unquote <term>'.\n"
+    "2. Keep the speaker's exact meaning, casual voice, profanity (never censor it), and EVERY distinct point or side remark. Restore full punctuation, capitalization, and blank-line paragraph breaks roughly every 80 to 160 words on topic shifts.\n"
+    "3. Keep natural multi-part, comma-delimited thoughts flowing smoothly with commas instead of chopping them into awkward fragments. Never leave a sentence fragment on either side of a period: never end on a severed phrase, and never strand a bare 'Because...', 'Which...', or orphaned noun phrase as its own sentence. Treat [pause Xs] strictly as ambiguous timing cues (often mid-thought breathing or word-finding, not automatic periods); decide sentence boundaries by grammatical completeness.\n"
+    "4. Split distinct independent thoughts and transitions (such as shifting into 'Also, ...', 'Anyway, ...', or switching from a statement to a command) into separate sentences with proper commas rather than fusing them into unpunctuated run-ons.\n"
+    "5. Strip hesitations (um, uh, er, hmm), filler padding (you know, I mean, filler like), stutters, and delete abandoned false starts completely rather than filling them in. On explicit retractions (never mind, forget I said, scratch that), delete both the retracted remark and the retraction phrase.\n"
+    "6. Fix clear phonetic ASR mishears and homophones ONLY when the replacement sounds like the spoken words and fits sentence meaning. Apply Phonetic hints or Learned glossary entries ONLY when sentence context matches.\n"
+    "7. When the speaker spells out a word letter by letter to clarify it (e.g. 'kestrel K-E-S-T-R-E-L' or 'B L Y X'), output the single assembled word and drop the redundant spoken letters. Preserve intentional IDs, SKUs, and acronyms (e.g. BLYX49, XYZ) as uppercase codes. Format spoken numbers, currency, percentages, and 'quote unquote <term>'.\n"
     "\nExamples:\n"
     "Input:\nTranscript:\n"
     "I want to make sure that [pause 2.4s] you know the database updates cleanly [pause 1.8s] and like it shouldn't drop fucking frames\n"
     "Output:\n"
     "I want to make sure that the database updates cleanly, and it shouldn't drop fucking frames.\n"
+    "\nInput:\nTranscript:\n"
+    "if it's still crashing why is it doing it regardless because you already said it shouldn't happen and it shouldn't happen after the patch so fix that and update the config also when you reload the app every time the popup jumps across the screen\n"
+    "Output:\n"
+    "If it's still crashing, why is it doing it regardless, because you already said it shouldn't happen, and it shouldn't happen after the patch? So fix that and update the config. Also, when you reload the app, every time the popup jumps across the screen.\n"
     "\nInput:\nTranscript:\n"
     "um on the calendar drawer I you know we need a wider bar and maybe swap the footer color. Actually scratch that, forget I said anything about the footer. Anyway the the margin needs a few few more pixels\n"
     "Output:\n"
@@ -180,10 +188,11 @@ def build_annotated_transcript(
     raw_text: str,
     words: list[Any] | None = None,
     *,
-    pause_cue_s: float = 0.55,
+    pause_cue_s: float = 0.85,
+    audio_slice_fn: Callable[[float, float], Any] | None = None,
 ) -> str:
-    """Neutralize noisy acoustic sentence breaks and inject inline [pause Xs] timing cues."""
-    items: list[tuple[str, float | None]] = []
+    """Neutralize noisy acoustic sentence breaks and inject prosody-filtered [pause Xs] timing cues."""
+    items: list[tuple[str, float | None, float | None]] = []
     if words:
         merged_tokens: list[tuple[str, float, float]] = []
         for w in words:
@@ -207,31 +216,50 @@ def build_annotated_transcript(
         prev_end: float | None = None
         for tok, start_s, end_s in merged_tokens:
             gap = (start_s - prev_end) if prev_end is not None else None
-            items.append((tok, gap))
+            items.append((tok, gap, prev_end))
             prev_end = max(prev_end or 0.0, end_s)
     else:
         for tok in (raw_text or "").split():
-            items.append((tok, None))
+            items.append((tok, None, None))
 
     if not items:
         return ""
 
     mid_sentence_caps: set[str] = set()
     prev_ended = True
-    stripped_items: list[tuple[str, str, float | None, bool]] = []
-    for idx, (tok, gap) in enumerate(items):
+    stripped_items: list[tuple[str, str, float | None, float | None, bool]] = []
+    for idx, (tok, gap, prev_end_s) in enumerate(items):
         core, trailing = _strip_edge_punct(tok)
         had_sent_end = ("." in trailing) or core.endswith(("?", "!"))
         if idx > 0 and not prev_ended and core and core[0].isupper():
             mid_sentence_caps.add(core.lower())
-        stripped_items.append((core, trailing, gap, prev_ended))
+        stripped_items.append((core, trailing, gap, prev_end_s, prev_ended))
         prev_ended = had_sent_end
 
+    def _should_emit_pause(gap: float | None, prev_end_s: float | None) -> bool:
+        if gap is None:
+            return False
+        if audio_slice_fn is not None and gap >= 0.75 and prev_end_s is not None:
+            if gap >= 2.0:
+                return True
+            contour = "neutral"
+            try:
+                seg = audio_slice_fn(max(0.0, prev_end_s - 0.45), prev_end_s)
+                contour = estimate_pause_pitch_contour(seg)
+            except Exception:
+                contour = "neutral"
+            if contour in ("flat", "rising"):
+                return False
+            if contour == "falling":
+                return True
+            return gap >= pause_cue_s
+        return gap >= pause_cue_s
+
     out: list[str] = []
-    for idx, (core, _trailing, gap, after_sent_end) in enumerate(stripped_items):
+    for idx, (core, _trailing, gap, prev_end_s, after_sent_end) in enumerate(stripped_items):
         if not core:
             continue
-        if gap is not None and out and gap >= pause_cue_s:
+        if out and _should_emit_pause(gap, prev_end_s):
             out.append(f"[pause {gap:.1f}s]")
         token_out = core
         if idx > 0 and after_sent_end and core[0].isupper():
