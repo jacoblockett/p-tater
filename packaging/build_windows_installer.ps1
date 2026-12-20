@@ -50,7 +50,7 @@ function Invoke-FrozenExe {
     }
 }
 
-$Version = "1.3.2"
+$Version = "1.3.3"
 $InitFile = Join-Path $RepoRoot "ptater\__init__.py"
 if (Test-Path -LiteralPath $InitFile) {
     $initText = Get-Content -LiteralPath $InitFile -Raw
