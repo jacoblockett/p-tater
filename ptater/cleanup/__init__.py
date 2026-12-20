@@ -45,6 +45,8 @@ from ptater.cleanup.verifier import (
     _extract_session_proper_terms,
     _is_valid_reconcile_edit,
     _parse_reconcile_edits_json,
+    detect_boundary_issues,
+    is_soft_boundary_only,
     validate_and_apply_reconcile_patches,
     verify_cleaned_transcript,
 )
@@ -83,11 +85,13 @@ __all__ = [
     "build_annotated_transcript",
     "chunk_text_for_full_context",
     "clean_and_verify_transcript",
+    "detect_boundary_issues",
     "ensure_local_gguf_model",
     "ensure_local_llama_server",
     "format_cleanup_user_message",
     "get_llm_bin_dir",
     "get_llm_models_dir",
+    "is_soft_boundary_only",
     "validate_and_apply_reconcile_patches",
     "verify_cleaned_transcript",
 ]

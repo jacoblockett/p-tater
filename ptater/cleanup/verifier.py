@@ -707,6 +707,174 @@ def _profanity_was_explicitly_retracted(raw_low: str, root: str) -> bool:
     return True
 
 
+_SOFT_BOUNDARY_PREFIXES: tuple[str, ...] = ("broken_fragment:", "run_on_clause:")
+_ABBREV_END_LOW: frozenset[str] = frozenset(
+    {"etc.", "e.g.", "i.e.", "vs.", "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof."}
+)
+_HANGING_PERIOD_WORDS: frozenset[str] = frozenset(
+    {
+        "to", "be", "of", "in", "for", "with", "on", "at", "by", "from", "into",
+        "that", "which", "who", "whom", "whose", "where", "when",
+        "and", "or", "but", "so", "if", "as", "than",
+        "the", "a", "an", "my", "your", "our", "their", "this", "these", "those",
+        "is", "are", "was", "were", "have", "has", "had",
+        "will", "would", "can", "could", "should", "not", "just", "very",
+    }
+)
+_SUBORDINATOR_START_WORDS: frozenset[str] = frozenset(
+    {"because", "since", "although", "though", "unless", "whereas", "while", "whenever", "which"}
+)
+_MID_SENT_TRANSITION_RE = re.compile(
+    r"\b(?:also|anyway)\s+(?:when|if|i|we|you|the|it|they|there)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_PUNCT_SPLIT_RE = re.compile(r"[,.;:!?\n]+")
+_SENT_SPLIT_RE = re.compile(r"(?<=[.?!])\s+|\n+")
+
+
+def is_soft_boundary_only(notes: list[str]) -> bool:
+    """Return True iff every verifier note is a soft sentence-boundary warning."""
+    return bool(notes) and all(n.startswith(_SOFT_BOUNDARY_PREFIXES) for n in notes)
+
+
+def _short_excerpt(text: str, max_words: int = 8) -> str:
+    toks = (text or "").split()
+    if len(toks) <= max_words:
+        return " ".join(toks)
+    return " ".join(toks[:max_words])
+
+
+def _normalize_word_core(tok: str) -> str:
+    return _NON_ALNUM_RE.sub("", (tok or "").lower())
+
+
+def _is_short_question(sent_text: str) -> bool:
+    s = (sent_text or "").strip()
+    return s.endswith("?") and len(s.split()) <= 4
+
+
+def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list[tuple[str, str]]:
+    """Detect high-confidence sentence fragments and smashed run-on clauses in cleaned prose."""
+    text = (cleaned_text or "").strip()
+    if not text:
+        return []
+
+    issues: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(kind: str, excerpt: str) -> None:
+        ex = _short_excerpt(excerpt.strip())
+        if not ex:
+            return
+        key = (kind, ex.lower())
+        if key not in seen:
+            seen.add(key)
+            issues.append((kind, ex))
+
+    # 1. Hanging-word period (regex, works with or without spaCy).
+    raw_sents = [s.strip() for s in _SENT_SPLIT_RE.split(text) if s.strip()]
+    for s in raw_sents:
+        if s.endswith("."):
+            last_tok = s.split()[-1].rstrip("\"'”’)")
+            if last_tok.lower() not in _ABBREV_END_LOW:
+                core = _normalize_word_core(last_tok)
+                if core in _HANGING_PERIOD_WORDS:
+                    tail = " ".join(s.split()[-5:])
+                    _add("broken_fragment", tail)
+
+    # 2. Unpunctuated run-on clause (>= 28 words between punctuation, or unpunctuated mid-sentence topic transition).
+    for span in _CLAUSE_PUNCT_SPLIT_RE.split(text):
+        words = span.split()
+        if len(words) >= 28:
+            _add("run_on_clause", " ".join(words[:8]))
+        elif len(words) >= 8:
+            for m in _MID_SENT_TRANSITION_RE.finditer(span):
+                before_words = span[: m.start()].split()
+                if len(before_words) >= 6:
+                    ctx_start = max(0, len(before_words) - 2)
+                    after_words = span[m.start() :].split()[:5]
+                    _add("run_on_clause", " ".join(before_words[ctx_start:] + after_words))
+                    break
+
+    # 3. Syntactic fragment checks via already-loaded spaCy model.
+    if nlp is not None:
+        try:
+            doc = nlp(text)
+            sents = [s for s in doc.sents if s.text.strip()]
+        except Exception:
+            sents = []
+        if len(sents) >= 2:
+            for idx, sent in enumerate(sents):
+                s_text = sent.text.strip()
+                word_toks = [t for t in sent if not t.is_space and not t.is_punct]
+                n_words = len(word_toks)
+                if n_words < 2:
+                    continue
+                first = word_toks[0]
+                first_low = first.lower_
+                prev_text = sents[idx - 1].text.strip() if idx > 0 else ""
+
+                # 3a. Dangling subordinate clause (e.g. "Because you've already said...").
+                if (
+                    n_words >= 6
+                    and first_low in _SUBORDINATOR_START_WORDS
+                    and not _is_short_question(prev_text)
+                    and (
+                        first.dep_ == "mark"
+                        or (first_low == "which" and first.dep_ in {"nsubj", "dobj", "pobj"})
+                    )
+                    and first.head.i == sent.root.i
+                    and not any(t.text == "," for t in sent)
+                ):
+                    _add("broken_fragment", s_text)
+                    continue
+
+                # 3b. Bare noun before and/or/but + verb (e.g. "Session and tell it to figure it out.").
+                if (
+                    n_words >= 3
+                    and first.pos_ in {"NOUN", "PROPN"}
+                    and word_toks[1].pos_ == "CCONJ"
+                    and word_toks[1].lower_ in {"and", "or", "but"}
+                    and word_toks[2].pos_ == "VERB"
+                    and word_toks[1].i == first.i + 1
+                ):
+                    _add("broken_fragment", s_text)
+                    continue
+
+                # 3c. Orphan NP fused before subject pronoun + aux/verb (e.g. "A shell I don't know for what reason.").
+                if n_words >= 5 and first.pos_ == "DET" and first_low in {"a", "an", "the", "this", "that", "my", "your", "our", "their"}:
+                    j = 1
+                    while j < n_words and j <= 3 and word_toks[j].pos_ in {"ADJ", "ADV", "NUM"}:
+                        j += 1
+                    if j + 2 < n_words and word_toks[j].pos_ in {"NOUN", "PROPN"}:
+                        noun_tok = word_toks[j]
+                        subj_tok = word_toks[j + 1]
+                        verb_tok = word_toks[j + 2]
+                        has_comma_between = any(
+                            t.text == "," for t in doc[noun_tok.i + 1 : subj_tok.i]
+                        )
+                        if (
+                            not has_comma_between
+                            and subj_tok.pos_ == "PRON"
+                            and subj_tok.dep_ in {"nsubj", "nsubjpass"}
+                            and verb_tok.pos_ in {"AUX", "VERB"}
+                            and noun_tok.head.i == verb_tok.i
+                        ):
+                            _add("broken_fragment", s_text)
+                            continue
+
+                # 3d. Long verbless fragment ending in period without colon (e.g. header/list guard).
+                if (
+                    n_words >= 5
+                    and s_text.endswith(".")
+                    and ":" not in s_text
+                    and not any(t.pos_ in {"VERB", "AUX"} for t in word_toks)
+                ):
+                    _add("broken_fragment", s_text)
+
+    return issues
+
+
 def verify_cleaned_transcript(
     raw_text: str,
     cleaned_text: str,
@@ -715,6 +883,7 @@ def verify_cleaned_transcript(
     vocabulary: list[str] | tuple[str, ...] | None = None,
     domain_terms: list[str] | tuple[str, ...] | None = None,
     phonetic_candidates: list[Any] | tuple[Any, ...] | None = None,
+    nlp: Any | None = None,
 ) -> VerificationResult:
     """Audit full-context LLM output against raw ASR words to block drift, censoring, and chatter."""
     raw_clean = (raw_text or "").strip()
@@ -741,6 +910,8 @@ def verify_cleaned_transcript(
         or ("important: restore full natural" in out_low and "important: restore full natural" not in raw_low)
         or ("important: do not introduce" in out_low and "important: do not introduce" not in raw_low)
         or ("important: do not drop" in out_low and "important: do not drop" not in raw_low)
+        or ("important: fix the sentence fragment" in out_low and "important: fix the sentence fragment" not in raw_low)
+        or ("important: add natural commas or a sentence break" in out_low and "important: add natural commas or a sentence break" not in raw_low)
     ):
         return VerificationResult(ok=False, text=raw_clean, notes=["prompt_leak"], drift_ratio=1.0)
     if _META_PREAMBLE_RE.search(out) and not _META_PREAMBLE_RE.search(raw_clean):
@@ -984,6 +1155,15 @@ def verify_cleaned_transcript(
             ok=False,
             text=raw_clean,
             notes=[f"verbatim_drift:{unjustified}/{clean_count}"],
+            drift_ratio=drift_ratio,
+        )
+
+    boundary_issues = detect_boundary_issues(out, nlp=nlp)
+    if boundary_issues:
+        return VerificationResult(
+            ok=False,
+            text=out,
+            notes=[f"{kind}:{excerpt}" for kind, excerpt in boundary_issues[:2]],
             drift_ratio=drift_ratio,
         )
 
