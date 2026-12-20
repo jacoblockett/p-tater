@@ -30,6 +30,7 @@ from ptater.glossary import ContextualGlossaryStore
 from ptater.hotkey import GlobalHotkeyListener, format_hotkey_display
 from ptater.lookback import CleanupTelemetry, RollingCleanupSession, TwoStageCleanupPipeline
 from ptater.metrics import DictationMetrics, record_dictation_metrics
+from ptater.prosody import make_array_slice_fn, make_recorder_slice_fn
 from ptater.storage import HistoryStore
 from ptater.targeting import (
     TERMINAL_PROCESSES,
@@ -905,6 +906,12 @@ class PTaterApp(QObject):
                     ).start()
 
             live_visible = not bool(self._config.hide_live_transcription)
+            self._recorder = AudioRecorder(
+                device=self._config.input_device,
+                on_level=self._sig_audio_level.emit,
+                on_spectrum=self._sig_audio_spectrum.emit,
+                denoiser=denoiser_session,
+            )
             use_rolling = bool(
                 self._config.cleanup_enabled
                 and self._config.gpu_context_cleanup
@@ -916,15 +923,10 @@ class PTaterApp(QObject):
                     context=self._start_context,
                     vocabulary=self._glossary.as_prompt_entries(),
                     use_gpu=True,
+                    audio_slice_fn=make_recorder_slice_fn(self._recorder),
                 )
                 if use_rolling
                 else None
-            )
-            self._recorder = AudioRecorder(
-                device=self._config.input_device,
-                on_level=self._sig_audio_level.emit,
-                on_spectrum=self._sig_audio_spectrum.emit,
-                denoiser=denoiser_session,
             )
             self._session = StreamingSession(
                 recorder=self._recorder,
@@ -1023,6 +1025,8 @@ class PTaterApp(QObject):
         def worker() -> None:
             try:
                 raw_text, words, duration_s = session.finalize()
+                full_audio = getattr(session, "last_full_audio", None)
+                audio_slice_fn = make_array_slice_fn(full_audio)
                 asr_stats = dict(getattr(session, "last_finalize_stats", None) or {})
                 asr_device = str(getattr(self._whisper, "device", "") or "")
                 if not raw_text.strip():
@@ -1043,6 +1047,7 @@ class PTaterApp(QObject):
                             use_gpu=use_gpu_cleanup,
                             context=context,
                             vocabulary=vocab_entries,
+                            audio_slice_fn=audio_slice_fn,
                         )
                         cleanup_tel = getattr(rolling, "last_telemetry", None)
                     else:
@@ -1054,6 +1059,7 @@ class PTaterApp(QObject):
                             use_gpu=use_gpu_cleanup,
                             context=context,
                             vocabulary=vocab_entries,
+                            audio_slice_fn=audio_slice_fn,
                         )
                         cleanup_tel = getattr(self._two_stage, "last_telemetry", None)
                     self._pending_metrics = {
@@ -1103,6 +1109,8 @@ class PTaterApp(QObject):
                 _LOG.exception("Error finalizing dictation")
                 self._pending_metrics = None
                 self._sig_finalize_error.emit(str(exc))
+            finally:
+                session.last_full_audio = None
 
         threading.Thread(target=worker, name="PTaterFinalize", daemon=True).start()
 

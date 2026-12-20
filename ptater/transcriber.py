@@ -1036,6 +1036,7 @@ class StreamingSession:
         self._final_pause_partial_emitted = False
         self._last_partial_ts = 0.0
         self.last_finalize_stats: dict[str, object] = {}
+        self.last_full_audio: np.ndarray | None = None
 
     def is_live_preview_enabled(self) -> bool:
         with self._live_lock:
@@ -1064,6 +1065,7 @@ class StreamingSession:
             self._last_speech_sample = 0
             self._final_pause_partial_emitted = False
             self._last_partial_ts = now
+        self.last_full_audio = None
         self._thread = threading.Thread(target=self._loop, name="PTaterStreamWorker", daemon=True)
         self._thread.start()
 
@@ -1302,6 +1304,7 @@ class StreamingSession:
         join_ms = (time.monotonic() - t_join) * 1000.0
 
         full_audio = self._recorder.stop()
+        self.last_full_audio = full_audio
         total_samples = int(full_audio.shape[0])
         duration_s = total_samples / float(SAMPLE_RATE)
 
@@ -1370,3 +1373,4 @@ class StreamingSession:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=4.0)
         self._recorder.stop()
+        self.last_full_audio = None
