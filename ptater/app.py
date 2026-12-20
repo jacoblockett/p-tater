@@ -42,6 +42,7 @@ from ptater.targeting import (
     get_cursor_monitor_work_rect,
     is_same_target,
     is_target_alive,
+    is_target_foreground,
     paste_text_preserving_clipboard,
     read_char_before_caret,
     read_text_before_caret,
@@ -287,6 +288,7 @@ class PTaterApp(QObject):
     _sig_finalize_error = Signal(str)
     _sig_vram_pressure = Signal(str)
     _sig_delivery_done = Signal(str, int)
+    _sig_delivery_fallback = Signal(str, str, object)
     _sig_unload_done = Signal(str)
     _sig_update_state = Signal(str, bool, object)
 
@@ -401,6 +403,7 @@ class PTaterApp(QObject):
         self._sig_finalize_error.connect(self._on_finalize_error)
         self._sig_vram_pressure.connect(self._on_vram_pressure_unload)
         self._sig_delivery_done.connect(self._on_delivery_done)
+        self._sig_delivery_fallback.connect(self._on_delivery_fallback)
         self._sig_unload_done.connect(self._on_unload_done)
         self._sig_update_state.connect(self._on_update_state)
 
@@ -1023,6 +1026,7 @@ class PTaterApp(QObject):
                 asr_stats = dict(getattr(session, "last_finalize_stats", None) or {})
                 asr_device = str(getattr(self._whisper, "device", "") or "")
                 if not raw_text.strip():
+                    _LOG.info("Finalize returned empty raw transcript (duration=%.1fs)", duration_s)
                     if rolling is not None:
                         rolling.cancel()
                     self._pending_metrics = None
@@ -1134,8 +1138,13 @@ class PTaterApp(QObject):
         self._apply_pending_asr_reload()
 
     def _paste_into_target(self, target: TargetSnapshot | None, text: str, need_refocus: bool) -> bool:
-        if need_refocus and target is not None:
-            if not refocus_target(target):
+        if target is not None:
+            if need_refocus:
+                if not refocus_target(target):
+                    return False
+            elif not is_target_foreground(target):
+                # WHY: Target window can disappear or lose focus in the milliseconds between
+                # _on_finalize_done and this worker thread; refuse to send Ctrl+V into the void.
                 return False
         char_before = read_char_before_caret(target)
         spaced_text = self._cleaner.format_for_caret(text, char_before)
@@ -1158,6 +1167,21 @@ class PTaterApp(QObject):
             monitor_rect=get_cursor_monitor_work_rect(),
         )
 
+    def _on_delivery_fallback(self, text: str, orig_label: str, fallback_curr: object) -> None:
+        curr_snap = fallback_curr if isinstance(fallback_curr, TargetSnapshot) else None
+        self._clear_pending_delivery()
+        can_paste_curr = bool(curr_snap is not None and curr_snap.is_text_input)
+        self._pending_delivery = (text, None, curr_snap)
+        self._overlay.show_confirm_delivery(
+            final_text=text,
+            original_label=orig_label or "Original Input",
+            original_alive=False,
+            current_label=curr_snap.display_label if curr_snap is not None else "Current Input",
+            can_paste_original=False,
+            can_paste_current=can_paste_curr,
+            copied_to_clipboard=True,
+        )
+
     def _deliver_async(
         self,
         *,
@@ -1171,10 +1195,12 @@ class PTaterApp(QObject):
         release_targets: tuple[TargetSnapshot | None, ...] = (),
         metrics_ctx: dict[str, object] | None = None,
     ) -> None:
-        excluded_hwnds = self._overlay.window_handles() if resolve_current_if_dead else set()
+        excluded_hwnds = self._overlay.window_handles()
+        orig_label = target.display_label if target is not None else "Original Input"
 
         def worker() -> None:
             extra_target: TargetSnapshot | None = None
+            transferred_target: TargetSnapshot | None = None
             t_deliver = time.monotonic()
             try:
                 active_target = target
@@ -1190,17 +1216,35 @@ class PTaterApp(QObject):
                     active_target, text, need_refocus=need_refocus
                 ):
                     self._sig_delivery_done.emit("", 0)
-                else:
-                    write_clipboard_text(text)
-                    self._sig_delivery_done.emit(fallback_msg, fallback_duration_ms)
+                    return
+
+                # WHY: Never flash a brief toast and vanish when a target disappears during
+                # processing. Copy immediately and show the persistent recovery card so the
+                # user never loses the dictated text.
+                write_clipboard_text(text)
+                _LOG.warning("Paste delivery fell back to recovery prompt (target=%s)", orig_label)
+                fallback_curr: TargetSnapshot | None = None
+                try:
+                    probe = capture_focused_target()
+                    if probe is not None:
+                        if int(probe.hwnd) not in excluded_hwnds and probe.is_text_input:
+                            fallback_curr = probe
+                            transferred_target = probe
+                        else:
+                            release_target_snapshot(probe)
+                except Exception:
+                    fallback_curr = None
+                self._sig_delivery_fallback.emit(text, orig_label, fallback_curr)
             except Exception:
                 _LOG.exception("Failed during async paste delivery")
                 write_clipboard_text(text)
-                self._sig_delivery_done.emit(fallback_msg, 1600)
+                self._sig_delivery_fallback.emit(text, orig_label, None)
             finally:
                 if metrics_ctx is not None:
                     self._emit_metrics(metrics_ctx, delivery_ms=(time.monotonic() - t_deliver) * 1000.0)
                 seen: set[int] = set()
+                if transferred_target is not None:
+                    seen.add(id(transferred_target))
                 for snap in (*release_targets, target, extra_target):
                     if snap is not None and id(snap) not in seen:
                         seen.add(id(snap))
@@ -1315,7 +1359,11 @@ class PTaterApp(QObject):
         handed_to_delivery = False
         delivery_ok = False
         try:
-            current_target = capture_focused_target()
+            try:
+                current_target = capture_focused_target()
+            except Exception:
+                _LOG.exception("Failed capturing focused target during finalize")
+                current_target = None
 
             target_app = start_target.app_name if start_target else (current_target.app_name if current_target else "")
             target_label = start_target.display_label if start_target else (current_target.display_label if current_target else "Unknown")
@@ -1367,6 +1415,11 @@ class PTaterApp(QObject):
 
             if metrics_ctx is not None:
                 self._emit_metrics(metrics_ctx, delivery_ms=0.0)
+            copied_now = False
+            if action in ("prompt_copy_only", "prompt_closed_with_current"):
+                # WHY: When the original window is already gone, copy immediately so the
+                # transcript is safe even if the user dismisses or ignores the recovery card.
+                copied_now = bool(write_clipboard_text(final_text))
             curr_label = current_target.display_label if current_target else "Current Input"
             orig_label = start_target.display_label if start_target else "Original Input"
             handed_to_delivery = True
@@ -1379,6 +1432,7 @@ class PTaterApp(QObject):
                 current_label=curr_label,
                 can_paste_original=(action == "prompt_both"),
                 can_paste_current=(action in ("prompt_both", "prompt_closed_with_current")),
+                copied_to_clipboard=copied_now,
             )
         except Exception as exc:
             _LOG.exception("Failed during _on_finalize_done")

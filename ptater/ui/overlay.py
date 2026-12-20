@@ -2261,6 +2261,7 @@ class _StreamWindow(QWidget):
         current_label: str,
         can_paste_original: bool = True,
         can_paste_current: bool = True,
+        copied_to_clipboard: bool = False,
     ) -> None:
         self._flash_timer.stop()
         self._size_anim.stop()
@@ -2280,14 +2281,23 @@ class _StreamWindow(QWidget):
             self._paste_curr_btn.setVisible(True)
         elif can_paste_current and not can_paste_original:
             self._confirm_title.setText("Original input closed")
-            self._confirm_sub.setText(f'"{original_label}" is no longer open.')
+            if copied_to_clipboard:
+                self._confirm_sub.setText(f'"{original_label}" is no longer available. Copied to clipboard.')
+            else:
+                self._confirm_sub.setText(f'"{original_label}" is no longer open.')
             self._confirm_sub.setVisible(True)
             self._paste_orig_btn.setVisible(False)
             self._paste_curr_btn.set_target("PASTE INTO CURRENT FOCUS", current_label)
             self._paste_curr_btn.setVisible(True)
         else:
-            self._confirm_title.setText("Ready to copy")
-            self._confirm_sub.setText("No editable text input focused. Copy or highlight text to press Ctrl+C.")
+            if copied_to_clipboard:
+                self._confirm_title.setText("Copied to clipboard")
+                self._confirm_sub.setText(
+                    f'"{original_label}" is no longer available. Your text is already copied and saved in History.'
+                )
+            else:
+                self._confirm_title.setText("Ready to copy")
+                self._confirm_sub.setText("No editable text input focused. Copy or highlight text to press Ctrl+C.")
             self._confirm_sub.setVisible(True)
             self._paste_orig_btn.setVisible(False)
             self._paste_curr_btn.setVisible(False)
@@ -2297,8 +2307,10 @@ class _StreamWindow(QWidget):
         self._position_beside_orb()
         self._fade_in()
         if self._host is not None:
+            self._host.raise_()
             self._host.activateWindow()
         else:
+            self.raise_()
             self.activateWindow()
         self._confirm_preview.setFocus()
 
@@ -2728,10 +2740,15 @@ class FloatingOverlay(QObject):
         current_label: str,
         can_paste_original: bool = True,
         can_paste_current: bool = True,
+        copied_to_clipboard: bool = False,
     ) -> None:
-        self._cancel_lifecycle_anim(snap_enter_target=False)
+        self._cancel_lifecycle_anim(snap_enter_target=True)
         self._transition.cancel()
         self._orb_glide_anim.stop()
+        # WHY: Sync the stream anchor to the orb's live position before hiding the orb;
+        # when live preview is hidden, the stream otherwise stays anchored to the off-screen
+        # entry coordinate.
+        self._stream.update_anchor(*self._orb.orb_global_center())
         self._orb.stop_active()
         self._stream.show_confirm_delivery(
             final_text=final_text,
@@ -2740,6 +2757,7 @@ class FloatingOverlay(QObject):
             current_label=current_label,
             can_paste_original=can_paste_original,
             can_paste_current=can_paste_current,
+            copied_to_clipboard=copied_to_clipboard,
         )
 
     def show_status_flash(
