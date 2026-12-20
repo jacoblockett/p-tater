@@ -629,10 +629,12 @@ def clean_and_verify_transcript(
                 )
             except Exception as exc:
                 _LOG.warning("Cleanup retry failed: %s", exc)
-        if not ver.ok and soft_pass1 is not None:
-            if is_soft_boundary_only(ver.notes):
+        if not ver.ok and is_soft_boundary_only(ver.notes):
+            if soft_pass1 is not None:
                 chosen = ver if len(ver.notes) <= len(soft_pass1.notes) else soft_pass1
                 return VerificationResult(ok=True, text=chosen.text, notes=[], drift_ratio=chosen.drift_ratio)
+            return VerificationResult(ok=True, text=ver.text, notes=[], drift_ratio=ver.drift_ratio)
+        if not ver.ok and soft_pass1 is not None:
             return VerificationResult(ok=True, text=soft_pass1.text, notes=[], drift_ratio=soft_pass1.drift_ratio)
     return ver
 
