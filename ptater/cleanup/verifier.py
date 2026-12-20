@@ -783,7 +783,7 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
         elif len(words) >= 8:
             for m in _MID_SENT_TRANSITION_RE.finditer(span):
                 before_words = span[: m.start()].split()
-                if len(before_words) >= 6:
+                if len(before_words) >= 4:
                     ctx_start = max(0, len(before_words) - 2)
                     after_words = span[m.start() :].split()[:5]
                     _add("run_on_clause", " ".join(before_words[ctx_start:] + after_words))
