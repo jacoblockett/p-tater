@@ -735,18 +735,45 @@ def read_text_before_caret(snapshot: TargetSnapshot | None = None, max_chars: in
 
 
 def is_target_alive(snapshot: TargetSnapshot | None) -> bool:
-    """Instant non-blocking window liveness check."""
+    """Instant non-blocking window liveness check without touching cross-process COM.
+
+    WHY: Modern apps often hide or DWM-cloak a window instead of destroying its HWND.
+    Checking IsWindow alone treated disappeared/hidden/cloaked targets as alive and
+    attempted to paste into the void.
+    """
     if sys.platform.startswith("linux"):
         from ptater import platform_linux
 
         return platform_linux.is_target_alive(snapshot)
     if os.name != "nt" or snapshot is None or not snapshot.hwnd:
         return False
-    return bool(win32_api.user32.IsWindow(snapshot.hwnd))
+    user32 = win32_api.user32
+    if not user32.IsWindow(snapshot.hwnd):
+        return False
+    if not user32.IsWindowVisible(snapshot.hwnd):
+        return False
+    if win32_api.is_window_cloaked(snapshot.hwnd):
+        return False
+    return True
+
+
+def is_target_foreground(snapshot: TargetSnapshot | None) -> bool:
+    """Verify the target window is alive, visible, uncloaked, and currently foreground."""
+    if not is_target_alive(snapshot):
+        return False
+    if sys.platform.startswith("linux"):
+        return True
+    if os.name != "nt" or snapshot is None:
+        return False
+    return int(win32_api.user32.GetForegroundWindow() or 0) == snapshot.hwnd
 
 
 def refocus_target(snapshot: TargetSnapshot) -> bool:
-    """Bring the target window to the foreground and restore focus cleanly."""
+    """Bring the target window to the foreground and restore focus cleanly.
+
+    WHY: Returning True merely because the parent HWND came forward let us send Ctrl+V
+    when a modal, tab, or text input inside that window disappeared during processing.
+    """
     if sys.platform.startswith("linux"):
         from ptater import platform_linux
 
@@ -781,12 +808,31 @@ def refocus_target(snapshot: TargetSnapshot) -> bool:
         if attached_fg:
             user32.AttachThreadInput(cur_tid, fg_tid, False)
 
+    focus_ok: bool | None = None
     if snapshot.uia_element is not None:
         elem = snapshot.uia_element
-        _UIA_WORKER.call(lambda _uia: elem.SetFocus(), timeout_s=0.15)
+
+        def _focus_elem(_uia):
+            elem.SetFocus()
+            return True
+
+        res = _UIA_WORKER.call(_focus_elem, timeout_s=0.15)
+        focus_ok = res is True
 
     time.sleep(0.05)
-    return int(user32.GetForegroundWindow() or 0) == snapshot.hwnd
+    if not is_target_alive(snapshot) or int(user32.GetForegroundWindow() or 0) != snapshot.hwnd:
+        return False
+
+    if snapshot.uia_element is not None and snapshot.is_text_input and focus_ok is not True:
+        live = capture_focused_target()
+        try:
+            if live is None or live.hwnd != snapshot.hwnd:
+                return False
+            if not (is_same_target(snapshot, live) or live.is_text_input):
+                return False
+        finally:
+            release_target_snapshot(live)
+    return True
 
 
 CF_UNICODETEXT = 13

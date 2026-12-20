@@ -109,6 +109,8 @@ if os.name == "nt":
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.IsIconic.restype = wintypes.BOOL
     user32.BringWindowToTop.argtypes = [wintypes.HWND]
@@ -235,6 +237,18 @@ if os.name == "nt":
     shell32.SHQueryUserNotificationState.restype = ctypes.c_long
     shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
     shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        dwmapi = None
 
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
@@ -382,5 +396,23 @@ def set_app_user_model_id(app_id: str) -> bool:
         return False
     try:
         return shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id)) == 0
+    except Exception:
+        return False
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    """Return True if a Windows HWND is DWM-cloaked (e.g. hidden UWP/virtual-desktop window)."""
+    if os.name != "nt" or not hwnd or dwmapi is None:
+        return False
+    DWMWA_CLOAKED = 14
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = dwmapi.DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and bool(cloaked.value)
     except Exception:
         return False
