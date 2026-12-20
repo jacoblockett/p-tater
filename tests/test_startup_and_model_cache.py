@@ -399,6 +399,123 @@ def test_has_and_load_cudnn_requires_adv_sublibrary(tmp_path: Path) -> None:
 
     assert "cudnn_adv64_9.dll" in loaded_names
     assert all(req in loaded_names for req in cuda_env.WIN_CUDNN_REQUIRED_FILES)
+
+
+def test_deliver_async_failure_copies_and_opens_recovery_card(monkeypatch, tmp_path: Path) -> None:
+    import time
+    import ptater.app as app_mod
+    from ptater.targeting import TargetSnapshot
+    from PySide6.QtWidgets import QApplication
+
+    qt_app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(app_mod, "load_config", lambda: app_mod.AppConfig())
+    monkeypatch.setattr(app_mod, "HistoryStore", lambda: MagicMock())
+    monkeypatch.setattr(app_mod, "ContextualGlossaryStore", lambda: MagicMock())
+    monkeypatch.setattr(app_mod, "create_asr_engine", lambda *_a, **_kw: MagicMock(is_loaded=False, model_name="m"))
+    monkeypatch.setattr(app_mod, "TwoStageCleanupPipeline", lambda *_a, **_kw: MagicMock(is_loaded=False, is_hardware_eligible=lambda: False))
+    monkeypatch.setattr(app_mod, "NoiseSuppressor", lambda: MagicMock(is_loaded=False))
+    monkeypatch.setattr(app_mod, "GlobalHotkeyListener", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(app_mod, "VramPressureMonitor", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(app_mod, "query_nvidia_vram_mb", lambda: None)
+
+    copied: list[str] = []
+    confirm_calls: list[dict] = []
+    monkeypatch.setattr(app_mod, "write_clipboard_text", lambda txt: copied.append(txt) or True)
+    monkeypatch.setattr(app_mod, "capture_focused_target", lambda: None)
+
+    ctrl = app_mod.PTaterApp(qt_app)
+    try:
+        monkeypatch.setattr(ctrl, "_paste_into_target", lambda *_a, **_kw: False)
+        monkeypatch.setattr(
+            ctrl._overlay,
+            "show_confirm_delivery",
+            lambda **kw: confirm_calls.append(kw),
+        )
+        dead_target = TargetSnapshot(
+            hwnd=12345,
+            process_name="notepad.exe",
+            app_name="Notepad",
+            window_title="notes.txt",
+            control_type="Edit",
+            is_text_input=True,
+        )
+        ctrl._deliver_async(
+            target=dead_target,
+            text="Keep this dictated text safe.",
+            need_refocus=False,
+            success_msg="Pasted",
+            release_targets=(dead_target,),
+        )
+        deadline = time.monotonic() + 2.0
+        while not confirm_calls and time.monotonic() < deadline:
+            qt_app.processEvents()
+            time.sleep(0.01)
+
+        assert copied == ["Keep this dictated text safe."]
+        assert len(confirm_calls) == 1
+        assert confirm_calls[0]["final_text"] == "Keep this dictated text safe."
+        assert confirm_calls[0]["copied_to_clipboard"] is True
+        assert confirm_calls[0]["can_paste_original"] is False
+    finally:
+        ctrl._idle_timer.stop()
+        ctrl._vram_monitor.stop()
+        ctrl._overlay.close()
+
+
+def test_finalize_done_saves_history_on_capture_error_and_autocopies_closed_target(monkeypatch) -> None:
+    import ptater.app as app_mod
+    from ptater.targeting import TargetSnapshot
+    from PySide6.QtWidgets import QApplication
+
+    qt_app = QApplication.instance() or QApplication([])
+    store = MagicMock()
+    monkeypatch.setattr(app_mod, "load_config", lambda: app_mod.AppConfig())
+    monkeypatch.setattr(app_mod, "HistoryStore", lambda: store)
+    monkeypatch.setattr(app_mod, "ContextualGlossaryStore", lambda: MagicMock())
+    monkeypatch.setattr(app_mod, "create_asr_engine", lambda *_a, **_kw: MagicMock(is_loaded=False, model_name="m"))
+    monkeypatch.setattr(app_mod, "TwoStageCleanupPipeline", lambda *_a, **_kw: MagicMock(is_loaded=False, is_hardware_eligible=lambda: False))
+    monkeypatch.setattr(app_mod, "NoiseSuppressor", lambda: MagicMock(is_loaded=False))
+    monkeypatch.setattr(app_mod, "GlobalHotkeyListener", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(app_mod, "VramPressureMonitor", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(app_mod, "query_nvidia_vram_mb", lambda: None)
+
+    copied: list[str] = []
+    confirm_calls: list[dict] = []
+    monkeypatch.setattr(app_mod, "write_clipboard_text", lambda txt: copied.append(txt) or True)
+    monkeypatch.setattr(app_mod, "is_target_alive", lambda _s: False)
+
+    def _boom():
+        raise RuntimeError("window vanished during UIA query")
+
+    monkeypatch.setattr(app_mod, "capture_focused_target", _boom)
+
+    ctrl = app_mod.PTaterApp(qt_app)
+    try:
+        monkeypatch.setattr(
+            ctrl._overlay,
+            "show_confirm_delivery",
+            lambda **kw: confirm_calls.append(kw),
+        )
+        ctrl._start_target = TargetSnapshot(
+            hwnd=555,
+            process_name="notepad.exe",
+            app_name="Notepad",
+            window_title="vanished.txt",
+            control_type="Edit",
+            is_text_input=True,
+        )
+        ctrl._on_finalize_done("raw words", "Clean words.", 5.0, "cleaned", "tier:high")
+        assert store.add_entry.call_count == 1
+        assert store.add_entry.call_args.kwargs["cleaned_text"] == "Clean words."
+        assert copied == ["Clean words."]
+        assert len(confirm_calls) == 1
+        assert confirm_calls[0]["copied_to_clipboard"] is True
+        assert confirm_calls[0]["can_paste_original"] is False
+        assert confirm_calls[0]["can_paste_current"] is False
+    finally:
+        ctrl._idle_timer.stop()
+        ctrl._vram_monitor.stop()
+        ctrl._overlay.close()
     assert cuda_env._matches_target_binary(
         "cudnn_engines_tensor_ir64_9.dll", cuda_env.WIN_CUDNN_WHEEL_PATTERNS
     ) is True

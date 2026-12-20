@@ -316,3 +316,87 @@ def test_bounded_uia_worker_skips_expired_tasks_and_send_ctrl_shift_v():
             assert targeting.paste_text_preserving_clipboard("hi", is_terminal=True, use_ctrl_shift_v=True) is True
             assert targeting.paste_text_preserving_clipboard("hi", is_terminal=True, use_ctrl_shift_v=False) is True
         assert sent_counts == [6, 4]
+
+
+def test_is_target_alive_rejects_hidden_and_cloaked_windows_without_com():
+    if sys.platform != "win32":
+        return
+    from unittest.mock import patch
+    from ptater import targeting, win32_api
+
+    class _ForbiddenCOM:
+        def __getattr__(self, name):
+            raise AssertionError(f"COM property {name} must not be accessed in is_target_alive")
+
+    snap = TargetSnapshot(
+        hwnd=4242,
+        process_name="code.exe",
+        app_name="VS Code",
+        window_title="Editor",
+        uia_element=_ForbiddenCOM(),
+    )
+    with (
+        patch.object(win32_api.user32, "IsWindow", return_value=1),
+        patch.object(win32_api.user32, "IsWindowVisible", return_value=0),
+        patch.object(win32_api, "is_window_cloaked", return_value=False),
+    ):
+        assert is_target_alive(snap) is False
+
+    with (
+        patch.object(win32_api.user32, "IsWindow", return_value=1),
+        patch.object(win32_api.user32, "IsWindowVisible", return_value=1),
+        patch.object(win32_api, "is_window_cloaked", return_value=True),
+    ):
+        assert is_target_alive(snap) is False
+
+    with (
+        patch.object(win32_api.user32, "IsWindow", return_value=1),
+        patch.object(win32_api.user32, "IsWindowVisible", return_value=1),
+        patch.object(win32_api, "is_window_cloaked", return_value=False),
+    ):
+        assert is_target_alive(snap) is True
+
+
+def test_refocus_target_returns_false_when_input_vanished_inside_open_window():
+    if sys.platform != "win32":
+        return
+    from unittest.mock import patch
+    from ptater import targeting, win32_api
+
+    class _DeadElement:
+        def SetFocus(self):
+            raise OSError("element destroyed")
+
+    snap = TargetSnapshot(
+        hwnd=7777,
+        process_name="chrome.exe",
+        app_name="Google Chrome",
+        window_title="App",
+        control_type="Edit",
+        control_name="Chat input",
+        runtime_id=(1, 777),
+        uia_element=_DeadElement(),
+        is_text_input=True,
+    )
+    non_input_live = TargetSnapshot(
+        hwnd=7777,
+        process_name="chrome.exe",
+        app_name="Google Chrome",
+        window_title="App",
+        control_type="Button",
+        control_name="OK",
+        runtime_id=(1, 999),
+        is_text_input=False,
+    )
+    with (
+        patch.object(targeting, "is_target_alive", return_value=True),
+        patch.object(win32_api.user32, "IsIconic", return_value=0),
+        patch.object(win32_api.user32, "GetForegroundWindow", return_value=7777),
+        patch.object(win32_api.user32, "GetWindowThreadProcessId", return_value=1),
+        patch.object(win32_api.user32, "AttachThreadInput", return_value=0),
+        patch.object(win32_api.user32, "BringWindowToTop", return_value=1),
+        patch.object(win32_api.user32, "SetForegroundWindow", return_value=1),
+        patch.object(targeting, "capture_focused_target", return_value=non_input_live),
+        patch.object(targeting.time, "sleep", lambda _s: None),
+    ):
+        assert targeting.refocus_target(snap) is False
