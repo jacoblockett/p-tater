@@ -531,8 +531,8 @@ def _retry_instruction_for_notes(notes: list[str], *, strict_full: bool) -> str:
     if run_on_note is not None:
         excerpt = run_on_note.split(":", 1)[1].strip()
         return (
-            f"IMPORTANT: Add natural commas or a sentence break to fix the unpunctuated run-on near "
-            f"'{excerpt}' while keeping every original word."
+            f"IMPORTANT: Split distinct independent sentences with periods or add proper punctuation "
+            f"to fix the run-on near '{excerpt}' while keeping every original word."
         )
     if strict_full:
         return "IMPORTANT: Keep every original word, detail, and profanity intact while restoring full punctuation."

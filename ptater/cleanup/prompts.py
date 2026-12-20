@@ -13,8 +13,8 @@ CLEANUP_SYSTEM_PROMPT = (
     "Rules:\n"
     "1. Output ONLY the cleaned transcript. Zero preamble, zero markdown fences, never answer questions inside the transcript, and never output [pause ...] or context header tags. Never use em dashes.\n"
     "2. Keep the speaker's exact meaning, casual voice, profanity (never censor it), and EVERY distinct point or side remark. Restore full punctuation, capitalization, and blank-line paragraph breaks roughly every 80 to 160 words on topic shifts.\n"
-    "3. Keep natural multi-part, comma-delimited thoughts flowing smoothly with commas instead of chopping them into awkward fragments. Never leave a sentence fragment on either side of a period: never end on a severed phrase, and never strand a bare 'Because...', 'Which...', or orphaned noun phrase as its own sentence. Treat [pause Xs] strictly as ambiguous timing cues (often mid-thought breathing or word-finding, not automatic periods); decide sentence boundaries by grammatical completeness.\n"
-    "4. Split distinct independent thoughts and transitions (such as shifting into 'Also, ...', 'Anyway, ...', or switching from a statement to a command) into separate sentences with proper commas rather than fusing them into unpunctuated run-ons.\n"
+    "3. Keep natural multi-part, comma-delimited thoughts flowing smoothly with commas instead of chopping them into awkward fragments. Never leave a sentence fragment on either side of a period: never end on a severed phrase, never strand a bare 'Because...', 'Which...', 'To <verb>...', participial phrase, or orphaned noun phrase as its own sentence, and never insert a period solely where a hesitation filler ('um', 'uh', 'like') was removed if the thought continues. Treat [pause Xs] strictly as ambiguous timing cues (often mid-thought breathing or word-finding, not automatic periods); decide sentence boundaries by grammatical completeness.\n"
+    "4. Break distinct independent sentences with periods instead of comma-splicing or fusing them together. Always start a new sentence when switching from a statement to a new thought, side observation, command, or transition (such as 'Also, ...', 'Anyway, ...', or shifting from describing what happened to giving an instruction).\n"
     "5. Strip hesitations (um, uh, er, hmm), filler padding (you know, I mean, filler like), stutters, and delete abandoned false starts completely rather than filling them in. On explicit retractions (never mind, forget I said, scratch that), delete both the retracted remark and the retraction phrase.\n"
     "6. Fix clear phonetic ASR mishears and homophones ONLY when the replacement sounds like the spoken words and fits sentence meaning. Apply Phonetic hints or Learned glossary entries ONLY when sentence context matches.\n"
     "7. When the speaker spells out a word letter by letter to clarify it (e.g. 'kestrel K-E-S-T-R-E-L' or 'B L Y X'), output the single assembled word and drop the redundant spoken letters. Preserve intentional IDs, SKUs, and acronyms (e.g. BLYX49, XYZ) as uppercase codes. Format spoken numbers, currency, percentages, and 'quote unquote <term>'.\n"
@@ -27,6 +27,10 @@ CLEANUP_SYSTEM_PROMPT = (
     "if it's still crashing why is it doing it regardless because you already said it shouldn't happen and it shouldn't happen after the patch so fix that and update the config also when you reload the app every time the popup jumps across the screen\n"
     "Output:\n"
     "If it's still crashing, why is it doing it regardless, because you already said it shouldn't happen, and it shouldn't happen after the patch? So fix that and update the config. Also, when you reload the app, every time the popup jumps across the screen.\n"
+    "\nInput:\nTranscript:\n"
+    "check the last five logs um because that timeout is really important to fix I think I left the script running while I stepped away um check if anything crashed\n"
+    "Output:\n"
+    "Check the last five logs because that timeout is really important to fix, I think. I left the script running while I stepped away. Check if anything crashed.\n"
     "\nInput:\nTranscript:\n"
     "um on the calendar drawer I you know we need a wider bar and maybe swap the footer color. Actually scratch that, forget I said anything about the footer. Anyway the the margin needs a few few more pixels\n"
     "Output:\n"
@@ -152,6 +156,9 @@ _FAST_PATH_CUE_RE = re.compile(
 _ABBREV_LOW: frozenset[str] = frozenset(
     {"etc.", "e.g.", "i.e.", "vs.", "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof."}
 )
+_HESITATION_FILLERS: frozenset[str] = frozenset(
+    {"um", "uh", "uhh", "uhm", "umm", "erm", "er", "hmm", "hm", "mhm", "ah", "ahh"}
+)
 
 
 def _strip_edge_punct(token: str) -> tuple[str, str]:
@@ -236,8 +243,19 @@ def build_annotated_transcript(
         stripped_items.append((core, trailing, gap, prev_end_s, prev_ended))
         prev_ended = had_sent_end
 
-    def _should_emit_pause(gap: float | None, prev_end_s: float | None) -> bool:
+    def _should_emit_pause(
+        gap: float | None,
+        prev_end_s: float | None,
+        prev_core_low: str,
+        cur_core_low: str,
+    ) -> bool:
         if gap is None:
+            return False
+        # WHY: Pauses immediately before or after vocalized hesitation fillers ("um", "uh", etc.)
+        # are floor-holding/word-finding pauses, and slicing the trailing pitch of "um" often
+        # measures a false "falling" contour that fools the LLM into inserting a period where the
+        # filler is removed.
+        if prev_core_low in _HESITATION_FILLERS or cur_core_low in _HESITATION_FILLERS:
             return False
         if audio_slice_fn is not None and gap >= 0.75 and prev_end_s is not None:
             if gap >= 2.0:
@@ -256,16 +274,19 @@ def build_annotated_transcript(
         return gap >= pause_cue_s
 
     out: list[str] = []
+    prev_core_low = ""
     for idx, (core, _trailing, gap, prev_end_s, after_sent_end) in enumerate(stripped_items):
         if not core:
             continue
-        if out and _should_emit_pause(gap, prev_end_s):
+        cur_core_low = core.strip("\"'()").lower()
+        if out and _should_emit_pause(gap, prev_end_s, prev_core_low, cur_core_low):
             out.append(f"[pause {gap:.1f}s]")
         token_out = core
         if idx > 0 and after_sent_end and core[0].isupper():
             if not _is_preserved_cap_token(core, mid_sentence_caps):
                 token_out = core[0].lower() + core[1:]
         out.append(token_out)
+        prev_core_low = cur_core_low
     return " ".join(out)
 
 

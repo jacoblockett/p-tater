@@ -500,6 +500,9 @@ class PurposeBuiltCleaner:
         last_was_sentence_end = True
         pending_pause: tuple[str, float] | None = None
         saw_stripped_ellipsis = False
+        # WHY: Pauses surrounding a dropped hesitation filler ("um", "uh", etc.) are
+        # word-finding hesitations and must not trigger period insertion on the CPU path.
+        saw_dropped_hesitation = False
         attach_next_no_space = False
 
         for i, tok in enumerate(tokens):
@@ -511,6 +514,9 @@ class PurposeBuiltCleaner:
             if drop[i]:
                 if i in stripped_ellipsis_indices:
                     saw_stripped_ellipsis = True
+                elif tok.lower_ in _HESITATION_FILLERS:
+                    pending_pause = None
+                    saw_dropped_hesitation = True
                 continue
 
             if i in replace_with_period_indices:
@@ -520,6 +526,10 @@ class PurposeBuiltCleaner:
                 continue
 
             is_punct = self._is_punct_tok(tok)
+
+            if not is_punct and saw_dropped_hesitation:
+                pending_pause = None
+                saw_dropped_hesitation = False
 
             if not is_punct and pending_pause is not None and out_pieces and last_kept_tok is not None:
                 kind, _gap = pending_pause
