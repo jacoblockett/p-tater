@@ -247,3 +247,119 @@ def test_cleaner_dep_arc_guard_blocks_id160_period(cleaner: PurposeBuiltCleaner)
     res = cleaner.clean(" ".join(w.text for w in words), words=words)
     assert "life. Session" not in res.text
     assert "life session and tell" in res.text.lower()
+
+
+def test_build_annotated_transcript_suppresses_filler_adjacent_pauses() -> None:
+    sr = 16000
+    audio = np.zeros(int(sr * 10.0), dtype=np.float32)
+    # 1.2s..1.65s: falling pitch right before "um" -> still suppressed because next word is filler
+    audio[int(sr * 1.20) : int(sr * 1.65)] = _synth_glide(195.0, 130.0)
+    # 2.85s..3.30s: falling pitch on "um" before 1.2s pause -> suppressed because prev word is filler
+    audio[int(sr * 2.85) : int(sr * 3.30)] = _synth_glide(195.0, 125.0)
+    # 4.50s..4.95s: falling pitch on "um," before 2.5s pause -> suppressed even when gap >= 2.0s
+    audio[int(sr * 4.50) : int(sr * 4.95)] = _synth_glide(195.0, 125.0)
+    # 7.45s..7.90s: falling pitch on normal word before 1.0s pause -> kept
+    audio[int(sr * 7.45) : int(sr * 7.90)] = _synth_glide(195.0, 125.0)
+
+    words = [
+        WordSpan("so", 1.20, 1.65),
+        WordSpan("um", 2.85, 3.30),
+        WordSpan("um,", 4.50, 4.95),
+        WordSpan("noticed", 7.45, 7.90),
+        WordSpan("later", 8.90, 9.30),
+    ]
+    slice_fn = make_array_slice_fn(audio, sr)
+    out = build_annotated_transcript(" ".join(w.text for w in words), words=words, audio_slice_fn=slice_fn)
+    assert "[pause" not in out.split("noticed")[0]
+    assert "noticed [pause 1.0s] later" in out
+
+    # Also suppressed without audio_slice_fn
+    no_audio = build_annotated_transcript(" ".join(w.text for w in words), words=words)
+    assert "[pause" not in no_audio.split("noticed")[0]
+    assert "noticed [pause 1.0s] later" in no_audio
+
+
+def test_cleaner_does_not_break_sentence_across_hesitation_pause(cleaner: PurposeBuiltCleaner) -> None:
+    words = [
+        WordSpan("take", 0.0, 0.2),
+        WordSpan("a", 0.2, 0.3),
+        WordSpan("look", 0.3, 0.5),
+        WordSpan("at", 0.5, 0.6),
+        WordSpan("the", 0.6, 0.7),
+        WordSpan("last", 0.7, 0.9),
+        WordSpan("five", 0.9, 1.2),
+        WordSpan("or", 1.2, 1.3),
+        WordSpan("so", 1.3, 1.5),
+        WordSpan("um", 2.8, 3.2),  # 1.3s pause before filler
+        WordSpan("I", 5.2, 5.3),   # 2.0s pause after filler
+        WordSpan("noticed", 5.3, 5.7),
+        WordSpan("that", 5.7, 5.9),
+        WordSpan("still", 5.9, 6.2),
+        WordSpan("happens", 6.2, 6.6),
+    ]
+    res = cleaner.clean(" ".join(w.text for w in words), words=words)
+    assert "so. I" not in res.text
+    assert "um" not in res.text.lower().split()
+    assert "so I noticed" in res.text or "so, I noticed" in res.text
+
+
+def test_detect_boundary_issues_new_fragments_and_run_ons(cleaner: PurposeBuiltCleaner) -> None:
+    nlp = cleaner._nlp
+    assert nlp is not None
+
+    # ID 177: dangling infinitive fragment with trailing epistemic hedge
+    id177 = "Yes, please add that as well because that's incredibly important. To automate, I think."
+    issues_177 = detect_boundary_issues(id177, nlp=nlp)
+    assert any(k == "broken_fragment" for k, _ in issues_177), issues_177
+
+    # ID 172: negated participle fragment with quoted question inside
+    id172 = (
+        'And ideally, whatever I just prompted would be halted if things got caught. '
+        'Not thrown away, but paused, like a teacher looking over your shoulder and saying, '
+        '"Are you sure?" before I start wasting time.'
+    )
+    issues_172 = detect_boundary_issues(id172, nlp=nlp)
+    assert any(k == "broken_fragment" for k, _ in issues_172), issues_172
+
+    # ID 166: "Because" parsed as prep before adverb/clause
+    id166_because = (
+        "Okay, can you make sure the math is matching here? "
+        "Because yesterday I was told my total budget was 8.1% per day, but now I'm being told it's 7.6% per day, "
+        "which tells me that it's suffering from the same flaw."
+    )
+    issues_166_b = detect_boundary_issues(id166_because, nlp=nlp)
+    assert any(k == "broken_fragment" for k, _ in issues_166_b), issues_166_b
+
+    # ID 162: comma-spliced run-on
+    id162 = (
+        "It needs to be licensed under the new MIT no-claud license, brand new, "
+        "you have no idea what that is, so tell the new session to look it up, grab it, "
+        "and use it as the license for this project."
+    )
+    issues_162 = detect_boundary_issues(id162, nlp=nlp)
+    assert any(k == "run_on_clause" for k, _ in issues_162), issues_162
+
+    # ID 166: 50-word chained run-on with >=2 comma-coordinated independent clauses
+    id166_runon = (
+        "It's just doing some kind of hard-line constant usage averaged math against the current point "
+        "in time and the end point in time, and that doesn't make any sense because then that number "
+        "is going to change every second of every day, and that's not accurate."
+    )
+    issues_166_r = detect_boundary_issues(id166_runon, nlp=nlp)
+    assert any(k == "run_on_clause" for k, _ in issues_166_r), issues_166_r
+
+    # False-positive guards
+    clean_samples = [
+        "We delayed the launch. Because of the rain yesterday, we stayed home and finished the build.",
+        "The pipeline needs cleanup. To automate this cleanly, we need a small script.",
+        (
+            "For instance, if I specifically state that I want a feature to be done this way rather than "
+            "that way, then anytime a discussion surrounding the idea of that feature comes up, "
+            "that information should hit short-term memory."
+        ),
+        "Looking pretty good so far.",
+        "Okay, testing the new updated version of the application.",
+    ]
+    for sample in clean_samples:
+        found = detect_boundary_issues(sample, nlp=nlp)
+        assert not found, f"False positive on {sample!r}: {found}"
