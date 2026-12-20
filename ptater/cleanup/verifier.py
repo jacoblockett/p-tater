@@ -717,6 +717,18 @@ _HANGING_PERIOD_WORDS: frozenset[str] = frozenset(
 _SUBORDINATOR_START_WORDS: frozenset[str] = frozenset(
     {"because", "since", "although", "though", "unless", "whereas", "while", "whenever", "which"}
 )
+_HEDGE_VERBS: frozenset[str] = frozenset({"think", "guess", "suppose", "believe", "assume", "hope", "mean", "know"})
+_FINITE_VERB_TAGS: frozenset[str] = frozenset({"VBP", "VBZ", "VBD", "MD"})
+_SUBORD_CLAUSE_WORDS: frozenset[str] = frozenset(
+    {
+        "if", "when", "while", "because", "since", "although", "though", "unless",
+        "whereas", "whenever", "before", "after", "until", "once", "as", "whether",
+        "that", "which", "who",
+    }
+)
+_SPLICE_PRON_SUBJECTS: frozenset[str] = frozenset(
+    {"i", "you", "we", "they", "he", "she", "it", "this", "that", "there"}
+)
 _MID_SENT_TRANSITION_RE = re.compile(
     r"\b(?:also|anyway)\s+(?:when|if|i|we|you|the|it|they|there)\b",
     re.IGNORECASE,
@@ -808,6 +820,8 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                 prev_text = sents[idx - 1].text.strip() if idx > 0 else ""
 
                 # 3a. Dangling subordinate clause (e.g. "Because you've already said...").
+                # WHY: spaCy sometimes tags sentence-initial "Because" before an adverb/clause as
+                # dep_="prep" (ID 166: "Because yesterday I was told..."). Exclude "Because of".
                 if (
                     n_words >= 6
                     and first_low in _SUBORDINATOR_START_WORDS
@@ -815,6 +829,7 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                     and (
                         first.dep_ == "mark"
                         or (first_low == "which" and first.dep_ in {"nsubj", "dobj", "pobj"})
+                        or (first_low == "because" and first.dep_ == "prep" and word_toks[1].lower_ != "of")
                     )
                     and first.head.i == sent.root.i
                 ):
@@ -872,6 +887,114 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                     and not any(t.pos_ in {"VERB", "AUX"} for t in word_toks)
                 ):
                     _add("broken_fragment", s_text)
+                    continue
+
+                # 3e. Dangling infinitive fragment (e.g. ID 177 "To automate, I think." or ID 14 "To fix.").
+                if (
+                    first_low == "to"
+                    and first.pos_ == "PART"
+                    and n_words >= 2
+                    and word_toks[1].pos_ == "VERB"
+                    and s_text.endswith(".")
+                ):
+                    root = sent.root
+                    is_bare_inf = root.tag_ == "VB" and not any(
+                        ch.dep_ == "aux" and ch.tag_ in _FINITE_VERB_TAGS for ch in root.children
+                    )
+                    is_hedge_inf = (
+                        root.lemma_.lower() in _HEDGE_VERBS
+                        and root.i >= word_toks[-1].i - 1
+                        and not any(ch.dep_ in {"ccomp", "dobj", "obj", "xcomp"} for ch in root.children)
+                    )
+                    if is_bare_inf or is_hedge_inf:
+                        _add("broken_fragment", s_text)
+                        continue
+
+                # 3f. Negated participle fragment without a finite auxiliary (e.g. ID 172 "Not thrown away, but paused...").
+                # WHY: Do not require trailing "." because quoted questions inside the fragment can split sents on "?".
+                if (
+                    first_low == "not"
+                    and n_words >= 4
+                    and word_toks[1].tag_ in {"VBN", "VBG"}
+                    and sent.root.i == word_toks[1].i
+                    and not any(ch.pos_ == "AUX" and ch.tag_ in _FINITE_VERB_TAGS for ch in sent.root.children)
+                ):
+                    _add("broken_fragment", s_text)
+
+        # 3g. Strict comma-spliced and overlong chained run-on sentences (runs even for single-sentence output).
+        for sent in sents:
+            s_text = sent.text.strip()
+            word_toks = [t for t in sent if not t.is_space and not t.is_punct]
+            n_words = len(word_toks)
+            if n_words < 28:
+                continue
+            st = [t for t in sent if not t.is_space]
+
+            if n_words >= 45:
+                coord_indep = 0
+                for k, tok in enumerate(st):
+                    if (
+                        tok.lower_ in {"and", "but", "so"}
+                        and tok.pos_ in {"CCONJ", "ADV", "SCONJ"}
+                        and 4 < k < len(st) - 2
+                        and st[k - 1].text == ","
+                    ):
+                        nxt = st[k + 1]
+                        if nxt.dep_ in {"nsubj", "nsubjpass", "expl"} or (
+                            nxt.pos_ in {"ADV", "DET"}
+                            and k + 3 < len(st)
+                            and st[k + 2].dep_ in {"nsubj", "nsubjpass"}
+                        ):
+                            coord_indep += 1
+                if coord_indep >= 2:
+                    _add("run_on_clause", s_text)
+                    continue
+
+            for k, tok in enumerate(st):
+                if tok.text != "," or k < 5 or k + 2 >= len(st):
+                    continue
+                nxt = st[k + 1]
+                nxt2 = st[k + 2]
+                if not (
+                    nxt.lower_ in _SPLICE_PRON_SUBJECTS
+                    and nxt.dep_ in {"nsubj", "nsubjpass", "expl"}
+                    and nxt2.tag_ in _FINITE_VERB_TAGS
+                ):
+                    continue
+                nxt_head = nxt.head
+                if nxt_head.lemma_.lower() in _HEDGE_VERBS:
+                    continue
+                if nxt_head.dep_ not in {"ROOT", "parataxis", "ccomp", "conj"} or any(
+                    ch.dep_ == "mark" for ch in nxt_head.children
+                ):
+                    continue
+                prev_c = max((i2 for i2 in range(k - 1, -1, -1) if st[i2].text in {",", ":", ";"}), default=-1)
+                span_toks = [t for t in st[prev_c + 1 : k] if not t.is_punct]
+                left_all = [t for t in st[:k] if not t.is_punct]
+                if not span_toks or not left_all:
+                    continue
+                if left_all[0].lower_ in _SUBORD_CLAUSE_WORDS:
+                    continue
+                if span_toks[0].pos_ in {"ADP", "ADV", "SCONJ"}:
+                    continue
+                if any(t.lower_ in _SUBORD_CLAUSE_WORDS for t in span_toks[:3]):
+                    continue
+                if span_toks[-1].lower_ in {"know", "mean", "like", "is", "was", "says", "said", "told"}:
+                    continue
+                has_indep_left = any(
+                    t.tag_ in _FINITE_VERB_TAGS
+                    and t.dep_ in {"ROOT", "ccomp", "conj"}
+                    and any(ch.dep_ in {"nsubj", "nsubjpass", "expl"} for ch in t.children)
+                    and not any(ch.dep_ == "mark" for ch in t.children)
+                    for t in left_all
+                )
+                span_has_verb_or_adj = any(t.tag_ in _FINITE_VERB_TAGS or t.pos_ == "ADJ" for t in span_toks)
+                if has_indep_left and span_has_verb_or_adj:
+                    ex_start = max(0, k - 4)
+                    ex_end = min(len(st), k + 5)
+                    excerpt = " ".join(t.text for t in st[ex_start:ex_end] if not t.is_space)
+                    _add("run_on_clause", excerpt)
+                    break
 
     return issues
 
@@ -913,6 +1036,7 @@ def verify_cleaned_transcript(
         or ("important: do not drop" in out_low and "important: do not drop" not in raw_low)
         or ("important: fix the sentence fragment" in out_low and "important: fix the sentence fragment" not in raw_low)
         or ("important: add natural commas or a sentence break" in out_low and "important: add natural commas or a sentence break" not in raw_low)
+        or ("important: split distinct independent sentences" in out_low and "important: split distinct independent sentences" not in raw_low)
     ):
         return VerificationResult(ok=False, text=raw_clean, notes=["prompt_leak"], drift_ratio=1.0)
     if _META_PREAMBLE_RE.search(out) and not _META_PREAMBLE_RE.search(raw_clean):
