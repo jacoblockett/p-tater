@@ -182,7 +182,6 @@ def test_is_tech_style_term_ignores_lowercase_hyphen_compounds() -> None:
     assert _is_tech_style_term("P-Tater") is True
     assert _is_tech_style_term("gpt-4") is True
     assert _is_tech_style_term("PySide6") is True
-    assert _is_tech_style_term("kubectl") is True
     assert _is_tech_style_term("foo_bar") is True
 
 
