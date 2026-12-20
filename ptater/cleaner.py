@@ -525,12 +525,14 @@ class PurposeBuiltCleaner:
                 kind, _gap = pending_pause
                 prev_piece = out_pieces[-1]
                 already_ended = prev_piece.endswith((".", "?", "!", "—"))
+                _tight_arc_deps = (
+                    "pobj", "dobj", "iobj", "amod", "compound", "nmod", "prep",
+                    "det", "aux", "neg", "prt", "cc", "case", "mark", "relcl",
+                    "acl", "appos", "poss", "attr", "acomp", "npadvmod",
+                )
                 arc_crosses = (
                     last_kept_tok.head.i >= tok.i
-                    or (
-                        tok.head.i < tok.i
-                        and tok.dep_ not in {"ROOT", "conj", "parataxis", "ccomp", "advcl", "dep"}
-                    )
+                    or (tok.head.i < tok.i and tok.dep_ in _tight_arc_deps)
                 )
                 bare_noun_before_cconj = (
                     tok.pos_ in {"NOUN", "PROPN"}

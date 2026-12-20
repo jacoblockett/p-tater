@@ -714,11 +714,11 @@ _ABBREV_END_LOW: frozenset[str] = frozenset(
 _HANGING_PERIOD_WORDS: frozenset[str] = frozenset(
     {
         "to", "be", "of", "in", "for", "with", "on", "at", "by", "from", "into",
-        "that", "which", "who", "whom", "whose", "where", "when",
+        "which", "who", "whom", "whose", "where", "when",
         "and", "or", "but", "so", "if", "as", "than",
-        "the", "a", "an", "my", "your", "our", "their", "this", "these", "those",
+        "the", "a", "an", "my", "your", "our", "their",
         "is", "are", "was", "were", "have", "has", "had",
-        "will", "would", "can", "could", "should", "not", "just", "very",
+        "will", "would", "can", "could", "should",
     }
 )
 _SUBORDINATOR_START_WORDS: frozenset[str] = frozenset(
@@ -858,7 +858,15 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                             and subj_tok.pos_ == "PRON"
                             and subj_tok.dep_ in {"nsubj", "nsubjpass"}
                             and verb_tok.pos_ in {"AUX", "VERB"}
-                            and noun_tok.head.i == verb_tok.i
+                            and (
+                                noun_tok.head.i == verb_tok.i
+                                or noun_tok.head.i == subj_tok.head.i
+                                or (
+                                    noun_tok.dep_ == "ROOT"
+                                    and subj_tok.head.dep_ == "relcl"
+                                    and subj_tok.head.head.i == noun_tok.i
+                                )
+                            )
                         ):
                             _add("broken_fragment", s_text)
                             continue
@@ -868,6 +876,7 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                     n_words >= 5
                     and s_text.endswith(".")
                     and ":" not in s_text
+                    and sum(1 for t in word_toks if t.is_alpha and len(t.text) >= 2) >= 5
                     and not any(t.pos_ in {"VERB", "AUX"} for t in word_toks)
                 ):
                     _add("broken_fragment", s_text)
