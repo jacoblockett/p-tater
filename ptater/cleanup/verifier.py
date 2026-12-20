@@ -228,7 +228,6 @@ def _is_tech_style_term(replace: str) -> bool:
         or any(c.isdigit() for c in replace)
         or "_" in replace
         or ("-" in replace and any(c.isupper() or c.isdigit() for c in replace))
-        or replace in {"kubectl", "pytest", "spaCy"}
     )
 
 

@@ -13,7 +13,7 @@ CLEANUP_SYSTEM_PROMPT = (
     "2. Keep the speaker's exact meaning, casual voice, profanity (never censor it), and EVERY distinct point or side remark. Restore full punctuation, capitalization, and blank-line paragraph breaks roughly every 80 to 160 words on topic shifts. Never split a noun phrase or put a period before a subordinate clause (that, which, because, and, so) just because a pause tag appears there.\n"
     "3. Strip hesitations (um, uh, er, hmm), filler padding (you know, I mean, filler like), stutters, and delete abandoned false starts completely rather than filling them in. On explicit retractions (never mind, forget I said, scratch that), delete both the retracted remark and the retraction phrase.\n"
     "4. Fix clear phonetic ASR mishears and homophones ONLY when the replacement sounds like the spoken words and fits sentence meaning. Apply Phonetic hints or Learned glossary entries ONLY when sentence context matches.\n"
-    "5. When the speaker spells out a word letter by letter to clarify it (e.g. 'Svelte kit S-V-E-L-T-E-K-I-T' or 'L U C I D E'), output the single assembled word and drop the redundant spoken letters. Preserve intentional IDs, SKUs, and acronyms (e.g. BLYX49, XYZ) as uppercase codes. Format spoken numbers, currency, percentages, and 'quote unquote <term>'.\n"
+    "5. When the speaker spells out a word letter by letter to clarify it (e.g. 'kestrel K-E-S-T-R-E-L' or 'B L Y X'), output the single assembled word and drop the redundant spoken letters. Preserve intentional IDs, SKUs, and acronyms (e.g. BLYX49, XYZ) as uppercase codes. Format spoken numbers, currency, percentages, and 'quote unquote <term>'.\n"
     "\nExamples:\n"
     "Input:\nTranscript:\n"
     "I want to make sure that [pause 2.4s] you know the database updates cleanly [pause 1.8s] and like it shouldn't drop fucking frames\n"
@@ -23,10 +23,10 @@ CLEANUP_SYSTEM_PROMPT = (
     "um on the calendar drawer I you know we need a wider bar and maybe swap the footer color. Actually scratch that, forget I said anything about the footer. Anyway the the margin needs a few few more pixels\n"
     "Output:\n"
     "On the calendar drawer, we need a wider bar. Anyway, the margin needs a few more pixels.\n"
-    "\nInput:\nPhonetic hints (use ONLY if sentence meaning matches): \"spell kit\" -> SvelteKit (web framework)\n\nTranscript:\n"
-    "why we wouldn't be using uh why are we using Go with the spell kit and cube control [pause 0.8s] my order ID is B L Y X 4 9\n"
+    "\nInput:\nPhonetic hints (use ONLY if sentence meaning matches): \"kes trail\" -> Kestrel (vendor name)\n\nTranscript:\n"
+    "we ordered cedar from uh we ordered cedar from kes trail before checking the bench [pause 0.8s] my order ID is B L Y X 4 9\n"
     "Output:\n"
-    "Why are we using Go with SvelteKit and kubectl? My order ID is BLYX49."
+    "We ordered cedar from Kestrel before checking the bench. My order ID is BLYX49."
 )
 
 GLOSSARY_EXTRACT_SYSTEM_PROMPT = (
@@ -36,9 +36,9 @@ GLOSSARY_EXTRACT_SYSTEM_PROMPT = (
     "For each term, provide an accurate 3 to 7 word domain hint describing what it actually is.\n"
     "Strict rules:\n"
     "- Output ONLY valid JSON matching the schema.\n"
-    "- When the raw transcript contains a letter-by-letter spelling (such as 'L U C I D E' or 'S-V-E-L-T-E-K-I-T' or 'K-E-S-T-R-E-L'), assemble those exact spoken letters in order with canonical capitalization ('Lucide', 'SvelteKit', 'Kestrel') and NEVER revert to an ordinary English look-alike word. Respect explicit casing instructions from the speaker (e.g. 'lowercase I-G-O-T-I-T' -> 'igotit').\n"
-    "- Give well-known public libraries, frameworks, and tools accurate technical hints (e.g. 'JavaScript web framework' for SvelteKit, 'icon library' for Lucide, 'Kubernetes CLI tool' for kubectl) and NEVER generically label them 'custom project name'.\n"
-    "- If a term sounds like an everyday English phrase (e.g. 'igotit' vs 'I got it'), make the hint explicitly specify its narrow technical context (e.g. 'project graph tool') so normal English speech is never overwritten.\n"
+    "- When the raw transcript contains a letter-by-letter spelling (such as 'K-E-S-T-R-E-L' or 'B L Y X'), assemble those exact spoken letters in order with canonical capitalization ('Kestrel', 'Blyx') and NEVER revert to an ordinary English look-alike word. Respect explicit casing instructions from the speaker (e.g. 'lowercase B-L-Y-X' -> 'blyx').\n"
+    "- Give well-known public organizations, products, brands, and tools accurate domain-neutral hints rather than generically labeling them 'custom project name'.\n"
+    "- If a term sounds like an everyday English phrase, make the hint explicitly specify its narrow context so normal English speech is never overwritten.\n"
     "- NEVER extract ordinary lowercase English words, generic UI nouns (button, tooltip, modal, chat, icon, window, menu), or unverified ASR mishears.\n"
     "- Return {\"entries\": []} if the speaker did not clarify any niche proper term."
 )
