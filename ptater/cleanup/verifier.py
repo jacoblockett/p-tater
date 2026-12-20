@@ -712,14 +712,7 @@ _ABBREV_END_LOW: frozenset[str] = frozenset(
     {"etc.", "e.g.", "i.e.", "vs.", "mr.", "mrs.", "ms.", "dr.", "jr.", "sr.", "st.", "prof."}
 )
 _HANGING_PERIOD_WORDS: frozenset[str] = frozenset(
-    {
-        "to", "be", "of", "in", "for", "with", "on", "at", "by", "from", "into",
-        "which", "who", "whom", "whose", "where", "when",
-        "and", "or", "but", "so", "if", "as", "than",
-        "the", "a", "an", "my", "your", "our", "their",
-        "is", "are", "was", "were", "have", "has", "had",
-        "will", "would", "can", "could", "should",
-    }
+    {"the", "a", "an", "my", "your", "our", "their", "and", "or", "but", "if", "than", "of", "into", "whose"}
 )
 _SUBORDINATOR_START_WORDS: frozenset[str] = frozenset(
     {"because", "since", "although", "though", "unless", "whereas", "while", "whenever", "which"}
@@ -782,10 +775,10 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                     tail = " ".join(s.split()[-5:])
                     _add("broken_fragment", tail)
 
-    # 2. Unpunctuated run-on clause (>= 28 words between punctuation, or unpunctuated mid-sentence topic transition).
+    # 2. Unpunctuated run-on clause (>= 38 words between punctuation, or unpunctuated mid-sentence topic transition).
     for span in _CLAUSE_PUNCT_SPLIT_RE.split(text):
         words = span.split()
-        if len(words) >= 28:
+        if len(words) >= 38:
             _add("run_on_clause", " ".join(words[:8]))
         elif len(words) >= 8:
             for m in _MID_SENT_TRANSITION_RE.finditer(span):
@@ -824,7 +817,6 @@ def detect_boundary_issues(cleaned_text: str, *, nlp: Any | None = None) -> list
                         or (first_low == "which" and first.dep_ in {"nsubj", "dobj", "pobj"})
                     )
                     and first.head.i == sent.root.i
-                    and not any(t.text == "," for t in sent)
                 ):
                     _add("broken_fragment", s_text)
                     continue
