@@ -39,149 +39,12 @@ _STOP_WORDS: frozenset[str] = frozenset(
     }
 )
 
-# Compact lexicon of distinctive proper nouns, libraries, frameworks, CLIs, and tools.
-# Intentionally excludes ordinary everyday English words (e.g. Cursor, Linear, Resend,
-# Slack, Discord, Docker, Unity, Swift, Rust, Stripe, Whisper, Notion, Astro, Remix, Go, Excel).
-BUILTIN_PHONETIC_LEXICON: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    # Web / JS
-    ("SvelteKit", "web framework", ("svelte kit", "svelt kit")),
-    ("Svelte", "JS UI framework", ("svelt",)),
-    ("Lucide", "icon library", ("lucid",)),
-    ("Tailwind", "CSS framework", ("tail wind",)),
-    ("TypeScript", "typed JavaScript", ("type script",)),
-    ("JavaScript", "programming language", ("java script",)),
-    ("Next.js", "React web framework", ("next js", "nextjs")),
-    ("Nuxt", "Vue web framework", ()),
-    ("Node.js", "JavaScript runtime", ("node js", "nodejs")),
-    ("Vite", "frontend build tool", ("veet",)),
-    ("pnpm", "JS package manager", ("p npm",)),
-    ("SolidJS", "JS UI framework", ("solid js",)),
-    ("HTMX", "HTML library", ("html x", "h t m x")),
-    ("Shadcn", "UI component library", ("shad cn", "chad cn")),
-    ("Radix", "UI primitive library", ()),
-    ("Playwright", "browser test tool", ("play right",)),
-    ("Vitest", "JS test runner", ("v test",)),
-    ("ESLint", "JS linter", ("es lint",)),
-    ("Prettier", "code formatter", ()),
-    ("Webpack", "JS bundler", ("web pack",)),
-    ("Turborepo", "monorepo build tool", ("turbo repo",)),
-    ("Three.js", "3D JS library", ("three js",)),
-    ("WebGL", "browser 3D API", ("web gl",)),
-    ("WebGPU", "browser GPU API", ("web gpu",)),
-    ("WebSocket", "realtime web protocol", ("web socket",)),
-    ("Bun", "JS runtime", ()),
-    ("Deno", "JS runtime", ()),
-    ("React", "UI library", ()),
-    ("Preact", "lightweight React", ("pre act",)),
-    ("Qwik", "web framework", ()),
-    ("tRPC", "TypeScript RPC", ("t rpc",)),
-    ("Zod", "schema validation library", ()),
-    ("Storybook", "UI component workbench", ("story book",)),
-    ("Cypress", "E2E test tool", ()),
-    ("Puppeteer", "browser automation library", ()),
-    ("Rollup", "JS bundler", ("roll up",)),
-    ("esbuild", "JS bundler", ("es build",)),
-    ("TanStack", "web state libraries", ("tan stack",)),
-    # Backend / Data / Infra
-    ("PostgreSQL", "SQL database", ("postgres", "post gress", "postgres ql")),
-    ("Postgres", "SQL database", ("post gress",)),
-    ("SQLite", "embedded SQL database", ("sql lite", "sequel lite")),
-    ("MySQL", "SQL database", ("my sql", "my sequel")),
-    ("Supabase", "Postgres backend platform", ("super base", "supa base")),
-    ("Prisma", "TypeScript ORM", ()),
-    ("Drizzle", "TypeScript ORM", ()),
-    ("GraphQL", "API query language", ("graph ql",)),
-    ("FastAPI", "Python web framework", ("fast api",)),
-    ("Django", "Python web framework", ()),
-    ("Golang", "Go programming language", ("go lang",)),
-    ("Redis", "in-memory datastore", ()),
-    ("MongoDB", "document database", ("mongo db",)),
-    ("DynamoDB", "AWS NoSQL database", ("dynamo db",)),
-    ("ClickHouse", "analytics database", ("click house",)),
-    ("DuckDB", "embedded analytics DB", ("duck db",)),
-    ("Kafka", "event streaming platform", ()),
-    ("RabbitMQ", "message broker", ("rabbit mq",)),
-    ("Kubernetes", "container orchestrator", ()),
-    ("kubectl", "Kubernetes CLI", ("kube control", "cube control", "kube cuddle")),
-    ("Helm", "Kubernetes package manager", ()),
-    ("Nginx", "web server", ("engine x",)),
-    ("Caddy", "web server", ()),
-    ("Cloudflare", "edge cloud platform", ("cloud flare",)),
-    ("Vercel", "web hosting platform", ()),
-    ("Netlify", "web hosting platform", ()),
-    ("Railway", "cloud app platform", ()),
-    ("Terraform", "infrastructure tool", ("terra form",)),
-    ("Ansible", "automation tool", ()),
-    ("Grafana", "observability dashboard", ()),
-    ("Prometheus", "metrics monitoring", ()),
-    ("Datadog", "observability platform", ("data dog",)),
-    ("Sentry", "error tracking platform", ()),
-    ("PostHog", "product analytics", ("post hog",)),
-    ("gRPC", "RPC framework", ("g rpc",)),
-    ("OAuth", "auth protocol", ("o auth",)),
-    ("JWT", "auth token format", ()),
-    ("JSON", "data format", ()),
-    ("YAML", "config format", ()),
-    ("TOML", "config format", ()),
-    ("Graphviz", "graph visualization tool", ("graph viz",)),
-    # Python / AI / Desktop / OS
-    ("PySide6", "Python Qt library", ("pie side six", "pyside six", "pie side 6")),
-    ("PyQt6", "Python Qt library", ("pie qt six", "py qt 6")),
-    ("PyTorch", "ML framework", ("pie torch",)),
-    ("TensorFlow", "ML framework", ("tensor flow",)),
-    ("spaCy", "Python NLP library", ("spacey",)),
-    ("pytest", "Python test runner", ("pie test",)),
-    ("Pydantic", "Python validation library", ("pi dantic",)),
-    ("SQLAlchemy", "Python ORM", ("sql alchemy", "sequel alchemy")),
-    ("NumPy", "Python math library", ("num pie",)),
-    ("SciPy", "Python science library", ("sigh pie",)),
-    ("ONNX", "ML runtime format", ("onyx",)),
-    ("CUDA", "NVIDIA GPU platform", ()),
-    ("cuDNN", "NVIDIA deep learning lib", ("cu dnn",)),
-    ("Vulkan", "GPU graphics API", ("vulcan",)),
-    ("DirectX", "Windows graphics API", ("direct x",)),
-    ("GGUF", "quantized model format", ()),
-    ("llama.cpp", "local LLM runtime", ("llama cpp",)),
-    ("Ollama", "local LLM runner", ("o llama",)),
-    ("vLLM", "LLM inference engine", ("v llm",)),
-    ("Qwen", "Alibaba LLM family", ("quin", "quinn")),
-    ("Parakeet", "NVIDIA speech model", ("parakit",)),
-    ("OpenAI", "AI lab", ("open ai",)),
-    ("Anthropic", "AI lab", ()),
-    ("ChatGPT", "OpenAI chat model", ("chat gpt",)),
-    ("DeepSeek", "AI model family", ("deep seek",)),
-    ("Mistral", "AI model family", ()),
-    ("Hugging Face", "ML model hub", ("hugging face",)),
-    ("LangChain", "LLM framework", ("lang chain",)),
-    ("Antigravity", "AI coding app", ("anti gravity",)),
-    ("CachyOS", "Arch Linux distro", ("cashy os", "catchy os")),
-    ("NixOS", "declarative Linux distro", ("nix os",)),
-    ("GitHub", "code hosting platform", ("git hub",)),
-    ("GitLab", "code hosting platform", ("git lab",)),
-    ("Figma", "UI design tool", ()),
-    ("Obsidian", "note-taking app", ()),
-    ("UserJot", "feedback platform", ("user jot",)),
-    ("Tauri", "Rust desktop framework", ("tory",)),
-    ("Neovim", "code editor", ("neo vim",)),
-    ("PyCharm", "Python IDE", ("pie charm",)),
-    ("WebStorm", "JS IDE", ("web storm",)),
-    ("Xcode", "Apple IDE", ("x code",)),
-    ("PowerShell", "Windows shell", ("power shell",)),
-    ("MuJoCo", "physics simulator", ()),
-    ("FFmpeg", "media processing CLI", ("f f mpeg", "ff mpeg")),
-    ("OpenCV", "computer vision library", ("open cv",)),
-    ("WASM", "WebAssembly format", ()),
-)
-
-_LEXICON_NORM_SKIP_SHORT: frozenset[str] = frozenset({"bun", "zod", "jwt", "qwik"})
-_LEXICON_REJECT_WORDS: frozenset[str] = frozenset(
-    {
-        "pretty", "done", "doing", "catch", "there", "theres", "words", "word",
-        "try", "open", "vote", "next", "three", "spelt", "spelled", "say", "saying",
-        "message", "post", "page", "violation", "violin",
-        "graph", "project", "space", "send", "user", "might",
-    }
-)
+# WHY: P-Tater is a domain-agnostic dictation app. Hardcoded developer/AI lexicons
+# caused unrelated ordinary speech to be hijacked (e.g. "patch" -> PyTorch,
+# "opened" -> OpenAI, "web app" -> WebGPU). Phonetic matching must draw strictly from
+# user-derived sources: personal glossary, active window context, and earlier terms
+# spoken in the same dictation. Keep this empty tuple exported for import compatibility.
+BUILTIN_PHONETIC_LEXICON: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -190,7 +53,7 @@ class PhoneticCandidate:
     term: str
     hint: str
     score: float
-    source: str  # "glossary" | "context" | "lexicon"
+    source: str  # "glossary" | "context"
 
 
 def normalize_spoken_digits(text: str) -> str:
@@ -444,9 +307,6 @@ def _build_candidate_pool(
         if t and (_is_distinctive_token(t) or len(t.split()) >= 2):
             _add(t, "earlier in dictation", (), "context", 2)
 
-    for term, hint, aliases in BUILTIN_PHONETIC_LEXICON:
-        _add(term, hint, aliases, "lexicon", 1)
-
     return pool
 
 
@@ -545,26 +405,18 @@ def retrieve_phonetic_candidates(
 
             for pool_idx in cand_indices:
                 term, hint, source, term_compact, priority, form_entries = indexed_pool[pool_idx]
-                if source != "glossary" and all_stop:
+                if all_stop:
                     continue
                 if source == "context" and span_text.lower() == term.lower():
                     continue
-                if source == "glossary":
-                    # Avoid forcing -> arrows on normal everyday words/phrases (e.g. "I got it", "violin", "violation");
-                    # glossary entries already live in Learned glossary with their context hint.
+                if source == "glossary" and width == 1:
+                    # WHY: For single ordinary lowercase words, avoid forcing -> arrows on everyday
+                    # look-alikes (e.g. "violin" vs "Votlin"); only emit when ASR looks garbled
+                    # (internal uppercase like "iGATIC"), confidence is low, or compact spelling matches.
                     is_garbled = any(c.isupper() for c in span_text[1:])
-                    if not is_garbled and not has_low_conf:
+                    is_exact_compact = span_compact == term_compact and span_text != term
+                    if not is_garbled and not has_low_conf and not is_exact_compact:
                         continue
-                if source == "lexicon":
-                    if width == 1 and re.sub(r"[^a-z]", "", low_toks[0]) in _LEXICON_REJECT_WORDS:
-                        continue
-                    if width >= 2 and "'" in span_text:
-                        continue
-                    if width >= 2 and all(re.sub(r"[^a-z]", "", t) in _LEXICON_REJECT_WORDS for t in low_toks):
-                        continue
-                    if width == 1 and term_compact in _LEXICON_NORM_SKIP_SHORT:
-                        if low_toks[0] != term_compact:
-                            continue
                 if width >= 2 and source != "glossary":
                     if any(_compact_alnum(t) == term_compact for t in span_toks):
                         continue
@@ -602,28 +454,24 @@ def retrieve_phonetic_candidates(
                 if best_form_score <= 0.0:
                     continue
 
-                if source == "lexicon" and best_form_score < 0.96:
-                    if width >= 2 and any(re.sub(r"[^a-z]", "", t) in _LEXICON_REJECT_WORDS for t in low_toks):
-                        continue
+                # WHY: Apply character-ratio and length sanity universally so ordinary words
+                # cannot hijack multi-syllable user glossary terms (e.g. "patch" -> PyTorch or
+                # "opened" -> OpenAI).
+                if best_form_score < 0.96:
                     if best_ch_ratio < 0.62:
                         continue
                     if len(term_compact) <= 5 and best_ch_ratio < 0.80:
                         continue
-                    if (
-                        width == 1
-                        and term_compact.startswith(span_compact)
-                        and len(term_compact) - span_len >= 2
-                        and best_ch_ratio < 0.78
-                    ):
+                    if width == 1 and abs(len(term_compact) - span_len) >= 2 and best_ch_ratio < 0.78:
                         continue
 
-                if source == "lexicon" and width == 1:
+                if source == "glossary" and width >= 2:
+                    threshold = 0.80 - conf_bonus
+                elif width == 1:
                     threshold = 0.78 - conf_bonus
                 else:
                     threshold = 0.74 - conf_bonus
 
-                if source == "lexicon" and width == 1 and span_len <= 4 and best_form_score < 0.88:
-                    continue
                 if width == 3 and low_toks[-1] in _STOP_WORDS and best_form_score < 0.88:
                     continue
                 if width == 2 and low_toks[0] in _STOP_WORDS and source != "glossary" and best_form_score < 0.90:
