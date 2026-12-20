@@ -56,7 +56,11 @@ if (-not (Test-Path $Marker)) {
 }
 
 Write-Host "Relaunching $InstalledExe..."
-Start-Process -FilePath $InstalledExe -WorkingDirectory (Split-Path -Parent $InstalledExe)
+# WHY: Bare Start-Process gets killed by Windows Job Object teardown when run from an agent shell.
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = "`"$InstalledExe`""
+    CurrentDirectory = (Split-Path -Parent $InstalledExe)
+} | Out-Null
 Start-Sleep -Seconds 2
 
 $Proc = Get-Process -Name "P-Tater" -ErrorAction SilentlyContinue | Select-Object -First 1
