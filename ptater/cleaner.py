@@ -525,6 +525,23 @@ class PurposeBuiltCleaner:
                 kind, _gap = pending_pause
                 prev_piece = out_pieces[-1]
                 already_ended = prev_piece.endswith((".", "?", "!", "—"))
+                arc_crosses = (
+                    last_kept_tok.head.i >= tok.i
+                    or (
+                        tok.head.i < tok.i
+                        and tok.dep_ not in {"ROOT", "conj", "parataxis", "ccomp", "advcl", "dep"}
+                    )
+                )
+                bare_noun_before_cconj = (
+                    tok.pos_ in {"NOUN", "PROPN"}
+                    and i + 2 < n
+                    and not drop[i + 1]
+                    and not drop[i + 2]
+                    and tokens[i + 1].pos_ == "CCONJ"
+                    and tokens[i + 1].lower_ in {"and", "or", "but"}
+                    and tokens[i + 2].pos_ == "VERB"
+                )
+                dep_blocks_period = arc_crosses or bare_noun_before_cconj
                 if kind == "LONG":
                     incomplete = (
                         last_kept_tok.pos_ in _INCOMPLETE_END_POS
@@ -534,7 +551,7 @@ class PurposeBuiltCleaner:
                         tok.pos_ in {"ADP", "SCONJ", "CCONJ", "PART"}
                         or tok.lower_ in _CONTINUATION_START_WORDS
                     )
-                    if not already_ended and not incomplete and not next_continues:
+                    if not already_ended and not incomplete and not next_continues and not dep_blocks_period:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "."
                         last_was_sentence_end = True
                     elif already_ended:
@@ -546,7 +563,12 @@ class PurposeBuiltCleaner:
                     )
                     if incomplete and tok.lower_ in _PIVOT_CUES:
                         out_pieces[-1] = prev_piece.rstrip(",;:") + ","
-                    elif not incomplete and tok.lower_ in _SENTENCE_START_SUBJECTS and tok.dep_ in {"nsubj", "nsubjpass", "expl"}:
+                    elif (
+                        not incomplete
+                        and not dep_blocks_period
+                        and tok.lower_ in _SENTENCE_START_SUBJECTS
+                        and tok.dep_ in {"nsubj", "nsubjpass", "expl"}
+                    ):
                         out_pieces[-1] = prev_piece.rstrip(",;:") + "."
                         last_was_sentence_end = True
                 pending_pause = None
