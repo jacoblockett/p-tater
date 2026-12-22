@@ -217,6 +217,163 @@ def evdev_code_to_key_name(code: int) -> str | None:
     return _VK_TO_NAME.get(vk) if vk is not None else None
 
 
+# Canonical PS/2 Set 1 (scan_code, extended) -> Win32 VK table matching kbdus.dll.
+# Used as a fallback when an IME or layout maps a standard physical key to an unmapped/IME VK.
+# Dedicated CJK scan codes (0xF1, 0xF2, 0x70, 0x79, 0x7B) and non-extended numpad codes (0x47..0x53)
+# are intentionally excluded so native CJK keys and NumLock keep working untouched.
+_WIN_SCAN_TO_VK: dict[tuple[int, bool], int] = {
+    # Modifiers & controls
+    (0x1D, False): 0xA2,  # lctrl
+    (0x1D, True): 0xA3,   # rctrl
+    (0x38, False): 0xA4,  # lalt
+    (0x38, True): 0xA5,   # ralt
+    (0x2A, False): 0xA0,  # lshift
+    (0x36, False): 0xA1,  # rshift
+    (0x36, True): 0xA1,   # rshift (some drivers/Qt report extended bit)
+    (0x5B, True): 0x5B,   # lwin
+    (0x5C, True): 0x5C,   # rwin
+    (0x3A, False): 0x14,  # capslock
+    (0x39, False): 0x20,  # space
+    (0x0F, False): 0x09,  # tab
+    (0x1C, False): 0x0D,  # enter
+    (0x1C, True): 0x0D,   # numpad enter
+    (0x0E, False): 0x08,  # backspace
+    (0x46, False): 0x91,  # scrolllock
+    (0x37, True): 0x2C,   # printscreen
+    (0x54, False): 0x2C,  # printscreen (SysRq)
+    # Extended navigation keys (E0 only so non-extended numpad keys respect NumLock)
+    (0x52, True): 0x2D,   # insert
+    (0x53, True): 0x2E,   # delete
+    (0x47, True): 0x24,   # home
+    (0x4F, True): 0x23,   # end
+    (0x49, True): 0x21,   # pageup
+    (0x51, True): 0x22,   # pagedown
+    (0x48, True): 0x26,   # up
+    (0x50, True): 0x28,   # down
+    (0x4B, True): 0x25,   # left
+    (0x4D, True): 0x27,   # right
+    # Function keys F1-F24
+    (0x3B, False): 0x70,  # f1
+    (0x3C, False): 0x71,  # f2
+    (0x3D, False): 0x72,  # f3
+    (0x3E, False): 0x73,  # f4
+    (0x3F, False): 0x74,  # f5
+    (0x40, False): 0x75,  # f6
+    (0x41, False): 0x76,  # f7
+    (0x42, False): 0x77,  # f8
+    (0x43, False): 0x78,  # f9
+    (0x44, False): 0x79,  # f10
+    (0x57, False): 0x7A,  # f11
+    (0x58, False): 0x7B,  # f12
+    (0x64, False): 0x7C,  # f13
+    (0x65, False): 0x7D,  # f14
+    (0x66, False): 0x7E,  # f15
+    (0x67, False): 0x7F,  # f16
+    (0x68, False): 0x80,  # f17
+    (0x69, False): 0x81,  # f18
+    (0x6A, False): 0x82,  # f19
+    (0x6B, False): 0x83,  # f20
+    (0x6C, False): 0x84,  # f21
+    (0x6D, False): 0x85,  # f22
+    (0x6E, False): 0x86,  # f23
+    (0x76, False): 0x87,  # f24
+    # Main-block digits
+    (0x02, False): 0x31,  # 1
+    (0x03, False): 0x32,  # 2
+    (0x04, False): 0x33,  # 3
+    (0x05, False): 0x34,  # 4
+    (0x06, False): 0x35,  # 5
+    (0x07, False): 0x36,  # 6
+    (0x08, False): 0x37,  # 7
+    (0x09, False): 0x38,  # 8
+    (0x0A, False): 0x39,  # 9
+    (0x0B, False): 0x30,  # 0
+    # Main-block letters
+    (0x10, False): 0x51,  # q
+    (0x11, False): 0x57,  # w
+    (0x12, False): 0x45,  # e
+    (0x13, False): 0x52,  # r
+    (0x14, False): 0x54,  # t
+    (0x15, False): 0x59,  # y
+    (0x16, False): 0x55,  # u
+    (0x17, False): 0x49,  # i
+    (0x18, False): 0x4F,  # o
+    (0x19, False): 0x50,  # p
+    (0x1E, False): 0x41,  # a
+    (0x1F, False): 0x53,  # s
+    (0x20, False): 0x44,  # d
+    (0x21, False): 0x46,  # f
+    (0x22, False): 0x47,  # g
+    (0x23, False): 0x48,  # h
+    (0x24, False): 0x4A,  # j
+    (0x25, False): 0x4B,  # k
+    (0x26, False): 0x4C,  # l
+    (0x2C, False): 0x5A,  # z
+    (0x2D, False): 0x58,  # x
+    (0x2E, False): 0x43,  # c
+    (0x2F, False): 0x56,  # v
+    (0x30, False): 0x42,  # b
+    (0x31, False): 0x4E,  # n
+    (0x32, False): 0x4D,  # m
+    # OEM punctuation
+    (0x29, False): 0xC0,  # grave
+    (0x0C, False): 0xBD,  # minus
+    (0x0D, False): 0xBB,  # equal
+    (0x1A, False): 0xDB,  # lbracket
+    (0x1B, False): 0xDD,  # rbracket
+    (0x2B, False): 0xDC,  # backslash
+    (0x27, False): 0xBA,  # semicolon
+    (0x28, False): 0xDE,  # apostrophe
+    (0x33, False): 0xBC,  # comma
+    (0x34, False): 0xBE,  # period
+    (0x35, False): 0xBF,  # slash
+}
+
+
+def normalize_win32_vk(vk_code: int, scan_code: int = 0, flags: int = 0) -> int | None:
+    """Normalize a Win32 keyboard event VK using physical scan code when layout/IME remaps it."""
+    # WHY: Windows IME/layout drivers remap standard physical keys to IME VKs (e.g. Korean
+    # 101-key Type 1/2 maps E0+1D/E0+38 to VK_HANJA/VK_HANGUL, Japanese 106/109 maps CapsLock/
+    # Grave to 0xF0/0xF3/0xF4, UK maps Grave to VK_OEM_8) and synthesize AltGr LCtrl (0x21D).
+    # Only normalize unmapped/IME VKs and generic modifiers so Latin layouts (AZERTY/QWERTZ/
+    # Dvorak/Colemak), native Korean 103/106 Hanja/Hangul (0xF1/0xF2), NumLock, and VK remappers
+    # keep their intended virtual key semantics.
+    vk = int(vk_code)
+    sc_full = int(scan_code)
+    sc = sc_full & 0xFF
+    extended = bool(int(flags) & 0x01) or bool(sc_full & 0x100)
+
+    if vk == 0xA2 and sc_full == 0x21D:
+        return None
+    if vk == 0x11:
+        if sc == 0x1D:
+            return 0xA3 if extended else 0xA2
+        return vk
+    if vk == 0x12:
+        if sc == 0x38:
+            return 0xA5 if extended else 0xA4
+        return vk
+    if vk == 0x10:
+        if sc == 0x36:
+            return 0xA1
+        if sc == 0x2A:
+            return 0xA0
+        return vk
+    if vk in _VK_TO_NAME:
+        return vk
+    if vk in (0x15, 0x19):
+        if sc == 0x1D:
+            return 0xA3
+        if sc == 0x38:
+            return 0xA5
+        return vk
+    if sc:
+        mapped = _WIN_SCAN_TO_VK.get((sc, extended))
+        if mapped is not None:
+            return mapped
+    return vk
+
+
 def normalize_hotkey_mode(mode: str | None) -> str:
     """Normalize activation mode string to double_tap, single_key, or chord."""
     if not isinstance(mode, str):
@@ -439,7 +596,9 @@ class GlobalHotkeyListener:
         double_tap_ms: int,
         on_trigger: Callable[[], None],
     ) -> None:
-        self._vk_probe = _win_is_vk_down if os.name == "nt" else None
+        self._raw_vk_probe = _win_is_vk_down if os.name == "nt" else None
+        self._down_raw_vk: dict[int, int] = {}
+        self._vk_probe = self._is_vk_down_with_raw if self._raw_vk_probe is not None else None
         self._detector = build_detector(
             hotkey_mode, hotkey_key, double_tap_ms, is_vk_down_fn=self._vk_probe
         )
@@ -454,8 +613,41 @@ class GlobalHotkeyListener:
         self._stop_event = threading.Event()
         self.last_error: str | None = None
 
+    def _is_vk_down_with_raw(self, vk: int) -> bool:
+        """Check whether vk (or the raw IME-mapped VK that initiated its hold) is still down."""
+        # Called under self._lock from process_event; do not re-acquire self._lock here.
+        if self._raw_vk_probe is None:
+            return False
+        if self._raw_vk_probe(vk):
+            return True
+        raw = self._down_raw_vk.get(vk)
+        return bool(raw is not None and raw != vk and self._raw_vk_probe(raw))
+
+    def _handle_win32_key_event(
+        self,
+        raw_vk: int,
+        scan_code: int,
+        flags: int,
+        is_down: bool,
+        now_s: float,
+    ) -> bool:
+        """Normalize a raw Win32 LL hook event and feed it into the active detector."""
+        vk = normalize_win32_vk(raw_vk, scan_code, flags)
+        if vk is None:
+            return False
+        with self._lock:
+            if self._suspended:
+                return False
+            if is_down:
+                self._down_raw_vk[vk] = int(raw_vk)
+            triggered = self._detector.process_event(vk, is_down, now_s)
+            if not is_down:
+                self._down_raw_vk.pop(vk, None)
+        return triggered
+
     def reconfigure(self, hotkey_mode: str, hotkey_key: str, double_tap_ms: int) -> None:
         with self._lock:
+            self._down_raw_vk.clear()
             self._detector = build_detector(
                 hotkey_mode, hotkey_key, double_tap_ms, is_vk_down_fn=self._vk_probe
             )
@@ -464,6 +656,7 @@ class GlobalHotkeyListener:
         """Pause or resume hook dispatch (used while capturing keybinds in Settings)."""
         with self._lock:
             self._suspended = bool(suspended)
+            self._down_raw_vk.clear()
             self._detector.reset()
 
     def start(self) -> None:
@@ -516,11 +709,9 @@ class GlobalHotkeyListener:
                 ):
                     is_down = w_param in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN)
                     now_s = time.monotonic()
-                    with self._lock:
-                        if self._suspended:
-                            triggered = False
-                        else:
-                            triggered = self._detector.process_event(int(kb.vkCode), is_down, now_s)
+                    triggered = self._handle_win32_key_event(
+                        int(kb.vkCode), int(kb.scanCode), int(kb.flags), is_down, now_s
+                    )
                     if triggered:
                         try:
                             self._on_trigger()

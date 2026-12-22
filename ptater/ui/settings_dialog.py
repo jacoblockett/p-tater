@@ -33,6 +33,7 @@ from ptater.hotkey import (
     format_key_chip,
     join_hotkey_keys,
     normalize_hotkey_mode,
+    normalize_win32_vk,
     split_hotkey_keys,
     vk_to_key_name,
 )
@@ -221,7 +222,13 @@ def _resolve_qt_key_press(
 
     if vk in (0x5B, 0x5C):
         return "rwin" if vk == 0x5C else "lwin"
-    return vk_to_key_name(vk)
+    name = vk_to_key_name(vk)
+    if name is not None:
+        return name
+    # WHY: Korean 101-key layouts remap RCtrl/RAlt to VK_HANJA/VK_HANGUL and Japanese/UK layouts
+    # map CapsLock/Grave to IME or OEM_8 VKs; fall back to scan-code normalization for those.
+    norm_vk = normalize_win32_vk(int(vk), int(scan), 0)
+    return vk_to_key_name(norm_vk) if norm_vk is not None else None
 
 
 def _resolve_qt_key_release(

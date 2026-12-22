@@ -193,3 +193,30 @@ def test_settings_persists_mic_by_stable_name_and_keeps_disconnected_entry(tmp_p
         assert cfg_missing.input_device == "Unplugged Headset"
     finally:
         dlg_missing.close()
+
+
+def test_win32_settings_capture_normalizes_ime_and_uk_keys():
+    from ptater.ui.settings_dialog import _resolve_qt_key_press, _resolve_qt_key_release
+
+    probe = lambda _vk: False  # noqa: E731
+
+    # Korean 101-key Type 1 (extended and stripped scan codes)
+    assert _resolve_qt_key_press(0x19, 0x11D, [], is_vk_down=probe) == "rctrl"
+    assert _resolve_qt_key_release(0x19, 0x11D, ["rctrl"], is_vk_down=probe) == "rctrl"
+    assert _resolve_qt_key_press(0x19, 0x1D, [], is_vk_down=probe) == "rctrl"
+    assert _resolve_qt_key_press(0x15, 0x138, [], is_vk_down=probe) == "ralt"
+    assert _resolve_qt_key_release(0x15, 0x138, ["ralt"], is_vk_down=probe) == "ralt"
+    assert _resolve_qt_key_press(0x15, 0x38, [], is_vk_down=probe) == "ralt"
+
+    # Korean 101-key Type 2 (swapped)
+    assert _resolve_qt_key_press(0x15, 0x1D, [], is_vk_down=probe) == "rctrl"
+    assert _resolve_qt_key_press(0x19, 0x38, [], is_vk_down=probe) == "ralt"
+
+    # Dedicated 106-key Korean Hanja/Hangul remain unmapped
+    assert _resolve_qt_key_press(0x19, 0xF1, [], is_vk_down=probe) is None
+    assert _resolve_qt_key_press(0x15, 0xF2, [], is_vk_down=probe) is None
+
+    # Japanese CapsLock/Grave and UK VK_OEM_8
+    assert _resolve_qt_key_press(0xF0, 0x3A, [], is_vk_down=probe) == "capslock"
+    assert _resolve_qt_key_press(0xF3, 0x29, [], is_vk_down=probe) == "grave"
+    assert _resolve_qt_key_press(0xDF, 0x29, [], is_vk_down=probe) == "grave"
