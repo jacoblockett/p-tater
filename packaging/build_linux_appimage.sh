@@ -44,7 +44,7 @@ exec "$HERE/usr/bin/P-Tater" "$@"
 EOF
 chmod +x "$BUILD_DIR/AppRun"
 
-VERSION="$("$PYTHON_BIN" -c 'import pathlib, re; m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("ptater/__init__.py").read_text(encoding="utf-8")); print(m.group(1) if m else "1.3.3")')"
+VERSION="$("$PYTHON_BIN" -c 'import pathlib, re; m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("ptater/__init__.py").read_text(encoding="utf-8")); print(m.group(1) if m else "1.3.4")')"
 OUT_APPIMAGE="$OUT_DIR/P-Tater-${VERSION}-x86_64.AppImage"
 ARCH=x86_64 appimagetool "$BUILD_DIR" "$OUT_APPIMAGE"
 echo "Built AppImage: $OUT_APPIMAGE"
